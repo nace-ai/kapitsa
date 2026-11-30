@@ -1,0 +1,104 @@
+{
+  "schema": 1,
+  "kind": "kapitsa-bench",
+  "mode": "quick",
+  "time_utc": "2026-11-30T15:53:03Z",
+  "kapitsa": {
+    "version": "0.2.40",
+    "commit": "d1861ef"
+  },
+  "mac": {
+    "identifier": "MacBookPro18,1",
+    "name": "MacBook Pro (16-inch, 2021)",
+    "year": 2021,
+    "chip": "Apple M1 Pro",
+    "cpu_cores": 10,
+    "gpu_cores": 16,
+    "memory_gb": 16,
+    "macos": "26.7.3",
+    "macos_build": "25G342"
+  },
+  "model": {
+    "name": "qwen3.5-9b",
+    "title": "Qwen3.5-9B",
+    "variant": "4bit",
+    "precision": "4-bit",
+    "catalog": true,
+    "revision": "867adaa",
+    "decoding": "KFlash",
+    "decoding_detail": "KFlash speculative decoding (DFlash2 lattice, tree verify), KFlash (DFlash2)",
+    "drafter": "z-lab/Qwen3.5-9B-DFlash@5fc3b3d",
+    "drafter_kind": "DFlash",
+    "drafter_source": "dflash2",
+    "drafter_reason": "found in the model's folder"
+  },
+  "protocol": {
+    "corpus_sha256": "58a7756fd94fc48a7b7306d330b2c44663bdf22faa943f82430966c2878081b2",
+    "decode_tokens": 512,
+    "decode_runs": 3,
+    "greedy_runs": 3,
+    "sizes": [
+      4000
+    ],
+    "temperature": 0.6
+  },
+  "results": {
+    "decode": {
+      "median_tps": 68.76,
+      "runs_tps": [
+        68.76,
+        58.53,
+        69.99
+      ],
+      "median_accepted_draft_tps": 51.17,
+      "median_accepted_draft_share": 0.7441
+    },
+    "decode_greedy": {
+      "median_tps": 73.6,
+      "runs_tps": [
+        73.52,
+        75.65,
+        73.6
+      ],
+      "median_accepted_draft_tps": 56.06,
+      "median_accepted_draft_share": 0.7617
+    },
+    "prefill": [
+      {
+        "size": 4000,
+        "prompt_tokens": 4134,
+        "ttft_s": 18.1156,
+        "tps": 228.2,
+        "followup_s": [
+          0.1481,
+          0.2136,
+          0.1511
+        ],
+        "followup_median_s": 0.1511,
+        "followup_suffix_tps": 132.3
+      }
+    ],
+    "tool_calls": "pass",
+    "peak_memory_gb": 8.21
+  },
+  "conditions": {
+    "power_source": "ac",
+    "power_mode": "automatic",
+    "low_power_mode": false,
+    "thermal_state": "nominal",
+    "swapouts": 14460,
+    "gpu_quiet_wait_s": 18.1,
+    "gpu_other_mean_pct": 0.72,
+    "gpu_other_max_pct": 4.0,
+    "gpu_ambient_mean_pct": 0.0,
+    "gpu_users": [
+      "iTerm"
+    ],
+    "contention": []
+  },
+  "flags": [
+    "decode: repetition loop (distinct-4-gram 0.4572)",
+    "decode: 14460 pages swapped out during the phase"
+  ],
+  "invalid": []
+}
