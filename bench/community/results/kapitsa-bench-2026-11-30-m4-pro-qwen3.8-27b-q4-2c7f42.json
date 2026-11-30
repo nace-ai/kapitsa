@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "kind": "kapitsa-bench",
+  "mode": "full",
+  "time_utc": "2026-11-30T17:51:27Z",
+  "kapitsa": {
+    "version": "0.2.40",
+    "commit": "d1861ef"
+  },
+  "mac": {
+    "identifier": "Mac16,11",
+    "name": "Mac mini (2024)",
+    "year": 2024,
+    "chip": "Apple M4 Pro",
+    "cpu_cores": 14,
+    "gpu_cores": 20,
+    "memory_gb": 64,
+    "macos": "26.6.2",
+    "macos_build": "25G83"
+  },
+  "model": {
+    "name": "qwen3.8-27b",
+    "title": "Qwen3.8-27B",
+    "variant": "q4",
+    "precision": "Nace Q4",
+    "catalog": true,
+    "revision": "8e62e9e",
+    "decoding": "KFlash",
+    "decoding_detail": "KFlash speculative decoding (DFlash2 lattice, tree verify), KFlash (DFlash2)",
+    "drafter": "nace-ai/Qwen3.8-27B-DFlash2-Kapitsa@4f95046",
+    "drafter_kind": "DFlash2",
+    "drafter_source": "dflash2",
+    "drafter_reason": "found in the model's folder"
+  },
+  "protocol": {
+    "corpus_sha256": "58a7756fd94fc48a7b7306d330b2c44663bdf22faa943f82430966c2878081b2",
+    "decode_tokens": 512,
+    "decode_runs": 5,
+    "greedy_runs": 5,
+    "sizes": [
+      4000,
+      16000
+    ],
+    "temperature": 0.6
+  },
+  "results": {
+    "decode": {
+      "median_tps": 56.04,
+      "runs_tps": [
+        57.29,
+        53.73,
+        60.11,
+        56.04,
+        49.38
+      ],
+      "median_accepted_draft_tps": 44.99,
+      "median_accepted_draft_share": 0.793
+    },
+    "decode_greedy": {
+      "median_tps": 62.66,
+      "runs_tps": [
+        64.25,
+        55.06,
+        55.72,
+        64.56,
+        62.66
+      ],
+      "median_accepted_draft_tps": 51.4,
+      "median_accepted_draft_share": 0.8203
+    },
+    "prefill": [
+      {
+        "size": 4000,
+        "prompt_tokens": 4131,
+        "ttft_s": 11.0605,
+        "tps": 373.5,
+        "followup_s": [
+          0.267,
+          0.329,
+          0.2475
+        ],
+        "followup_median_s": 0.267,
+        "followup_suffix_tps": 85.1
+      },
+      {
+        "size": 16000,
+        "prompt_tokens": 16286,
+        "ttft_s": 49.1147,
+        "tps": 331.6,
+        "followup_s": [
+          0.2826,
+          0.3554,
+          0.2848
+        ],
+        "followup_median_s": 0.2848,
+        "followup_suffix_tps": 78.8
+      }
+    ],
+    "tool_calls": "pass",
+    "peak_memory_gb": 19.92
+  },
+  "conditions": {
+    "power_source": "ac",
+    "power_mode": "automatic",
+    "low_power_mode": false,
+    "thermal_state": "nominal",
+    "swapouts": 0,
+    "gpu_quiet_wait_s": 18.0,
+    "gpu_other_mean_pct": 0.66,
+    "gpu_other_max_pct": 7.62,
+    "gpu_ambient_mean_pct": 0.82,
+    "gpu_users": [],
+    "contention": []
+  },
+  "flags": [],
+  "invalid": []
+}
