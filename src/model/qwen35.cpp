@@ -1289,8 +1289,8 @@ static size_t st_bytes(const std::string& path, bool mtp, double expert_share = 
   size_t total = 0;
   for (auto& [name, v] : j.items()) {
     if (name == "__metadata__") continue;
-    if (mtp != Qwen35::is_mtp(name) || name.find("vision_tower") != std::string::npos ||
-        name.find("visual.") != std::string::npos)
+    if ((mtp ? !Qwen35::is_mtp_head_tensor(name) : Qwen35::is_mtp(name)) ||
+        name.find("vision_tower") != std::string::npos || name.find("visual.") != std::string::npos)
       continue;
     size_t b = v["data_offsets"][1].get<size_t>() - v["data_offsets"][0].get<size_t>();
     if (mtp && (v["dtype"] == "BF16" || v["dtype"] == "F16" || v["dtype"] == "F32") && v["shape"].size() == 2 &&

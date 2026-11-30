@@ -262,6 +262,8 @@ class Qwen35 : public Model {
   // A tensor of the MTP head: mtp.* (Hugging Face checkpoints, mtp.safetensors) or language_model.mtp.* (MLX packs of
   // the vision-language checkpoints that keep the head, as Jundot's oQ "-mtp" packs)
   static bool is_mtp(const std::string& n) { return n.rfind("mtp.", 0) == 0 || n.rfind("language_model.mtp.", 0) == 0; }
+  // True only for the MTP head tensors load_mtp() actually reads, so extra checkpoint tensors under mtp.* are skipped.
+  static bool is_mtp_head_tensor(const std::string& n);
   // The Neural Engine split this Mac would build for the model (dense FFN): its share in units of 512 channels
   // (0 = none), where it comes from, and its memory (surfaces + the engine's rerun checkpoint), as init_ane decides.
   struct AnePlan {

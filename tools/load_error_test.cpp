@@ -239,6 +239,79 @@ static void unsupported_dtypes(const std::filesystem::path& parent) {
   std::filesystem::remove_all(dir);
   std::cout << "PASS unsupported dtypes rejected, tensor filters and header-only plans preserved\n";
 }
+// Extra checkpoint modules placed under mtp.* / language_model.mtp.* (issue #1442) must not trigger
+// checked_dtype() when load_mtp() filters to the tensors it reads, while unsupported dtypes on selected
+// MTP head tensors remain rejected.
+static void mtp_unused_tensor_filter(const std::filesystem::path& parent) {
+  const std::string extra =
+      "language_model.mtp.veriloop_engram_registry.black_hole_information_paradox.memory.capsule_priority";
+  CHECK(Qwen35::is_mtp(extra) && !Qwen35::is_mtp_head_tensor(extra));
+  for (const char* valid : {
+           "mtp.fc.weight",
+           "language_model.mtp.fc.scales",
+           "language_model.mtp.fc.biases",
+           "mtp.pre_fc_norm_embedding.weight",
+           "mtp.pre_fc_norm_hidden.weight",
+           "mtp.norm.weight",
+           "language_model.mtp.layers.0.input_layernorm.weight",
+           "language_model.mtp.layers.0.post_attention_layernorm.weight",
+           "mtp.layers.0.self_attn.q_proj.weight",
+           "mtp.layers.0.self_attn.q_norm.weight",
+           "mtp.layers.0.self_attn.k_norm.weight",
+           "mtp.layers.0.mlp.gate_proj.weight",
+           "language_model.mtp.layers.0.mlp.switch_mlp.gate_proj.scales",
+           "mtp.layers.0.mlp.experts.0.gate_proj.weight",
+           "mtp.layers.0.mlp.experts.127.down_proj.biases",
+       }) {
+    CHECK(Qwen35::is_mtp(valid) && Qwen35::is_mtp_head_tensor(valid));
+  }
+  for (const char* invalid : {
+           "model.layers.0.self_attn.q_proj.weight",
+           "mtp.layers.1.input_layernorm.weight",
+           "mtp.layers.0.mlp.experts.bad.gate_proj.weight",
+           "mtp.layers.0.mlp.experts..gate_proj.weight",
+           "mtp.fc.extra",
+       }) {
+    CHECK(!Qwen35::is_mtp_head_tensor(invalid));
+  }
+
+  const auto dir = parent / "mtp-unused-i16";
+  std::filesystem::create_directory(dir);
+  const auto path = dir / "model.safetensors";
+  using J = nlohmann::json;
+  auto write_pair = [&](const std::string& head_dtype, const std::string& extra_dtype) {
+    const J hdr_j = {
+        {"language_model.mtp.fc.weight", {{"dtype", head_dtype}, {"shape", {1}}, {"data_offsets", {0, 2}}}},
+        {extra, {{"dtype", extra_dtype}, {"shape", {1}}, {"data_offsets", {2, 4}}}},
+    };
+    const std::string hdr = hdr_j.dump();
+    const uint64_t len = hdr.size();
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&len), 8);
+    f << hdr << std::string(4, '\0');
+  };
+
+  write_pair("BF16", "I16");
+  {
+    WeightStore mtp_ws;
+    mtp_ws.open_dir(dir, Qwen35::is_mtp_head_tensor);
+    CHECK(mtp_ws.all().size() == 1 && mtp_ws.has("language_model.mtp.fc.weight"));
+    CHECK(!mtp_ws.has(extra));
+  }
+  {
+    WeightStore trunk_ws;
+    trunk_ws.open_dir(dir, [](const std::string& n) { return !Qwen35::is_mtp(n); });
+    CHECK(trunk_ws.all().empty());
+  }
+  write_pair("I16", "BF16");
+  {
+    FatalRecovery recover;
+    fails([&] { WeightStore mtp_ws; mtp_ws.open_dir(dir, Qwen35::is_mtp_head_tensor); },
+          path.string() + ": tensor language_model.mtp.fc.weight has unsupported dtype I16");
+  }
+  std::filesystem::remove_all(dir);
+  std::cout << "PASS Qwen3.5 MTP head filter skips unused I16 tensors while rejecting unsupported head dtypes\n";
+}
 // Tensor ranges are checked before import or reads, including sums that wrap uint64_t.
 static void gguf_ranges(const std::filesystem::path& parent) {
   const auto dir = parent / "gguf-ranges";
@@ -449,6 +522,7 @@ static void cpu(const char* self) {
   safetensors_read_bounds();
   tensor_entries(dir);
   unsupported_dtypes(dir);
+  mtp_unused_tensor_filter(dir);
   gguf_ranges(dir);
   gguf_split_cleanup_test::run();
   uncached_reads(dir);

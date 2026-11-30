@@ -213,6 +213,41 @@ QLinear Qwen35::stack_experts(const WeightStore& w, const std::string& prefix, c
   return L;
 }
 
+bool Qwen35::is_mtp_head_tensor(const std::string& n) {
+  std::string_view rest = n;
+  if (rest.rfind("language_model.", 0) == 0) rest.remove_prefix(15);
+  if (rest.rfind("mtp.", 0) != 0) return false;
+  rest.remove_prefix(4);
+  for (const std::string_view norm :
+       {"pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight", "norm.weight", "layers.0.input_layernorm.weight",
+        "layers.0.post_attention_layernorm.weight", "layers.0.self_attn.q_norm.weight",
+        "layers.0.self_attn.k_norm.weight"}) {
+    if (rest == norm) return true;
+  }
+  std::string_view mod = rest;
+  if (mod.size() > 7 && mod.compare(mod.size() - 7, 7, ".weight") == 0) mod.remove_suffix(7);
+  else if (mod.size() > 7 && mod.compare(mod.size() - 7, 7, ".scales") == 0) mod.remove_suffix(7);
+  else if (mod.size() > 7 && mod.compare(mod.size() - 7, 7, ".biases") == 0) mod.remove_suffix(7);
+  else return false;
+  for (const std::string_view lin :
+       {"fc", "layers.0.self_attn.q_proj", "layers.0.self_attn.k_proj", "layers.0.self_attn.v_proj",
+        "layers.0.self_attn.o_proj", "layers.0.mlp.gate_proj", "layers.0.mlp.up_proj", "layers.0.mlp.down_proj",
+        "layers.0.mlp.gate", "layers.0.mlp.shared_expert_gate", "layers.0.mlp.shared_expert.gate_proj",
+        "layers.0.mlp.shared_expert.up_proj", "layers.0.mlp.shared_expert.down_proj",
+        "layers.0.mlp.switch_mlp.gate_proj", "layers.0.mlp.switch_mlp.up_proj",
+        "layers.0.mlp.switch_mlp.down_proj"}) {
+    if (mod == lin) return true;
+  }
+  constexpr std::string_view kExp = "layers.0.mlp.experts.";
+  if (mod.rfind(kExp, 0) != 0) return false;
+  mod.remove_prefix(kExp.size());
+  size_t digits = 0;
+  while (digits < mod.size() && mod[digits] >= '0' && mod[digits] <= '9') ++digits;
+  if (digits == 0) return false;
+  mod.remove_prefix(digits);
+  return mod == ".gate_proj" || mod == ".up_proj" || mod == ".down_proj";
+}
+
 void Qwen35::load_mtp(const std::string& dir) {
   WeightStore w;
   // Kapitsa's sidecar (mtp.safetensors next to the model: MLX conventions), else the head inside the checkpoint's
@@ -222,9 +257,9 @@ void Qwen35::load_mtp(const std::string& dir) {
   {
     std::ifstream sidecar(dir + "/mtp.safetensors");
     if (sidecar) {
-      w.open_dir(dir, nullptr, [](const std::string& f) { return f == "mtp.safetensors"; });
+      w.open_dir(dir, is_mtp_head_tensor, [](const std::string& f) { return f == "mtp.safetensors"; });
     } else {
-      w.open_dir(dir, is_mtp);
+      w.open_dir(dir, is_mtp_head_tensor);
       in_shards = true;
     }
   }
