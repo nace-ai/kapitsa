@@ -1981,7 +1981,8 @@ int ni::server::run_service(Options o) {
     ojson body;
     try { body = ojson::parse(req.body); } catch (...) { body = ojson::object(); }
     if (!body.is_object()) body = ojson::object();
-    const std::string req_model = body.value("model", "");
+    const std::string req_model =
+        (body.contains("model") && body["model"].is_string()) ? body["model"].get<std::string>() : std::string();
     if (req_model.empty()) {
       // No model named: show the running model
       const std::string cur_id = model_mgr->current_model_id();
@@ -2034,7 +2035,8 @@ int ni::server::run_service(Options o) {
       return;
     }
     if (!body.is_object()) { res.status = 400; res.set_content(ollama_err("request body must be a JSON object"), "application/json"); return; }
-    const std::string req_model = api::ollama_resolve_model(body.value("model", ""));
+    const std::string req_model = api::ollama_resolve_model(
+        (body.contains("model") && body["model"].is_string()) ? body["model"].get<std::string>() : std::string());
     ModelManager::Error err;
     if (reject_while_switching(*model_mgr, res, ollama_err("the server is switching models; retry shortly"))) return;
     auto guard = model_mgr->acquire_request(req_model, &err);
@@ -2118,7 +2120,8 @@ int ni::server::run_service(Options o) {
       return;
     }
     if (!body.is_object()) { res.status = 400; res.set_content(ollama_err("request body must be a JSON object"), "application/json"); return; }
-    const std::string req_model = api::ollama_resolve_model(body.value("model", ""));
+    const std::string req_model = api::ollama_resolve_model(
+        (body.contains("model") && body["model"].is_string()) ? body["model"].get<std::string>() : std::string());
     ModelManager::Error err;
     if (reject_while_switching(*model_mgr, res, ollama_err("the server is switching models; retry shortly"))) return;
     auto guard = model_mgr->acquire_request(req_model, &err);
