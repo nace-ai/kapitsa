@@ -2809,6 +2809,72 @@ void norm_layout_unit() {
   check(!Qwen35::zero_centred_norm(hf.data(), DType::U32, hf.size()), "norm layout: a quantized norm is not decided");
 }
 
+static void chat_request_unit() {
+  using namespace ni;
+  using namespace ni::api;
+  using json = nlohmann::ordered_json;
+
+  // Null optional fields sent by SDKs (seed, cache_salt, stop) count as absent
+  {
+    json body{{"messages", json::array({{{"role", "developer"}, {"content", "be brief"}},
+                                        {{"role", "user"}, {"content", nullptr}}})},
+              {"seed", nullptr},
+              {"cache_salt", nullptr},
+              {"stop", nullptr}};
+    auto r = chat_request(body);
+    check(r.messages.size() == 2 && r.messages[0]["role"] == "system" && r.messages[1]["content"] == "",
+          "chat_request: developer->system and null content->empty string");
+    check(!r.splash_seed.has_value() && !r.splash_seed_invalid,
+          "chat_request: null seed counts as absent (not splash_seed_invalid)");
+    check(r.cache_salt.empty(), "chat_request: null cache_salt ignored");
+    check(r.stop.empty(), "chat_request: null stop ignored");
+  }
+  // Non-null invalid seed still flags splash_seed_invalid; -1 stays random
+  {
+    json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"seed", 5.5}};
+    auto r = chat_request(body);
+    check(r.splash_seed_invalid, "chat_request: float seed sets splash_seed_invalid");
+  }
+  {
+    json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"seed", -1}};
+    auto r = chat_request(body);
+    check(!r.splash_seed.has_value() && !r.splash_seed_invalid, "chat_request: seed -1 stays random");
+  }
+  // stop ignores empty strings and non-string entries without throwing
+  {
+    json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+              {"stop", json::array({"", "END", nullptr, 42, "STOP"})}};
+    auto r = chat_request(body);
+    check(r.stop.size() == 2 && r.stop[0] == "END" && r.stop[1] == "STOP",
+          "chat_request: stop array filters empty and non-string items");
+  }
+  {
+    json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"stop", ""}};
+    auto r = chat_request(body);
+    check(r.stop.empty(), "chat_request: empty stop string ignored");
+  }
+  // tool_calls normalization parses JSON arguments and guards malformed entries
+  {
+    json tc_ok{{"id", "c1"}, {"type", "function"}, {"function", {{"name", "f"}, {"arguments", "{\"x\": 1.0}"}}}};
+    json tc_bad = "not-an-object";
+    json body{{"messages", json::array({{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", json::array({tc_ok, tc_bad})}}})}};
+    auto r = chat_request(body);
+    check(r.messages[0]["tool_calls"][0]["function"]["arguments"].is_object() &&
+              r.messages[0]["tool_calls"][0]["function"]["arguments"]["x"] == 1.0,
+          "chat_request: parses stringified tool_calls arguments into object");
+  }
+  // Missing or malformed messages throws ApiError(400)
+  for (const json& bad_body : {json::object(), json{{"messages", "not-an-array"}}, json{{"messages", json::array({42})}}}) {
+    bool caught = false;
+    try {
+      chat_request(bad_body);
+    } catch (const ApiError& e) {
+      caught = e.status == 400 && e.param == "messages";
+    }
+    check(caught, "chat_request: malformed messages throws 400 ApiError");
+  }
+}
+
 static void ollama_unit() {
   using namespace ni;
   using namespace ni::api;
@@ -4078,6 +4144,7 @@ int main(int argc, char** argv) {
   clover_unit();
   inkling2_unit();
   norm_layout_unit();
+  chat_request_unit();
   ollama_unit();
   drafter_report_unit();
   draft_conversation_unit();

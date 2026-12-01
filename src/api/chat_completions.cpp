@@ -1,9 +1,39 @@
 #include "api/chat_completions.h"
+#include "engine/tool_args.h"
 
 #include <cmath>
 #include <limits>
 
 namespace ni::api {
+
+namespace {
+
+ojson normalize_chat_messages(const ojson& in) {
+  ojson out = ojson::array();
+  for (auto m : in) {
+    if (!m.is_object())
+      throw ApiError(400, "invalid_request_error", "messages: each message must be an object", "", "messages");
+    if (m.contains("role") && m["role"].is_string() && m["role"] == "developer") m["role"] = "system";
+    if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+      for (auto& tc : m["tool_calls"]) {
+        if (tc.is_object() && tc.contains("function") && tc["function"].is_object() &&
+            tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
+          const std::string text = tc["function"]["arguments"].get<std::string>();
+          try {
+            tc["function"]["arguments"] = ojson::parse(text);
+            tool_args::note_raw(tc["function"], text);  // each value's spelling, for the template to write as it was generated
+          } catch (...) {
+          }
+        }
+      }
+    }
+    if (m.contains("content") && m["content"].is_null()) m["content"] = "";
+    out.push_back(std::move(m));
+  }
+  return out;
+}
+
+}  // namespace
 
 ojson chat_usage(const ChatResult& res) {
   ojson u{{"prompt_tokens", res.prompt_tokens},
@@ -129,6 +159,60 @@ std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tool
         spec.strict_tools.push_back(str(f, "name"));
     }
   return request_grammar(spec, tools);
+}
+
+ChatRequest chat_request(const ojson& b, const ChatRequest& defaults) {
+  if (!b.is_object()) throw ApiError(400, "invalid_request_error", "the request body must be a JSON object");
+  if (!b.contains("messages") || !b["messages"].is_array())
+    throw ApiError(400, "invalid_request_error", "messages: Field required (an array of messages)", "", "messages");
+  ChatRequest r = defaults;
+  r.messages = normalize_chat_messages(b["messages"]);
+  chat_tools(b, r);  // (the ones marked "defer_loading" in deferred_tools)
+  r.max_tokens = chat_max_tokens(b);
+  if (b.contains("temperature") && b["temperature"].is_number()) r.temperature = b["temperature"];
+  if (b.contains("top_p") && b["top_p"].is_number()) r.top_p = b["top_p"];
+  if (b.contains("top_k") && b["top_k"].is_number()) r.top_k = clamp_top_k(b["top_k"]);
+  for (auto [name, field] : {std::pair<const char*, float*>{"presence_penalty", &r.presence_penalty},
+                             {"frequency_penalty", &r.frequency_penalty},
+                             {"repetition_penalty", &r.repetition_penalty},
+                             {"min_p", &r.min_p}})
+    if (b.contains(name) && b[name].is_number()) *field = b[name];
+  if (b.contains("ignore_eos") && b["ignore_eos"].is_boolean()) r.ignore_eos = b["ignore_eos"];
+  if (b.contains("cache_salt") && b["cache_salt"].is_string()) r.cache_salt = b["cache_salt"];
+  if (b.contains("prompt_cache_key") && b["prompt_cache_key"].is_string()) r.cache_key = b["prompt_cache_key"];
+  if (b.contains("seed") && b["seed"].is_number()) r.seed = extract_seed_u32(b["seed"]);
+  // the Splash backend's seed, as Splash's frontend.py:1153-1162 reads it: absent, null or -1 random, another integer
+  // in [-2^63, 2^64) its 64 bits, anything else refused. JSON integers outside that range parse here as floats, as do
+  // 5.0 and 1e3.
+  if (b.contains("seed") && !b["seed"].is_null()) {
+    const ojson& s = b["seed"];
+    if (s.is_number_unsigned()) r.splash_seed = s.get<uint64_t>();
+    else if (s.is_number_integer() && s.get<int64_t>() != -1) r.splash_seed = uint64_t(s.get<int64_t>());
+    else if (!s.is_number_integer()) r.splash_seed_invalid = true;
+  }
+  if (b.contains("stop")) {
+    if (b["stop"].is_string()) {
+      const std::string s = b["stop"].get<std::string>();
+      if (!s.empty()) r.stop.push_back(s);
+    } else if (b["stop"].is_array()) {
+      for (const auto& s : b["stop"])
+        if (s.is_string() && !s.get<std::string>().empty()) r.stop.push_back(s.get<std::string>());
+    }
+  }
+  if (b.contains("chat_template_kwargs") && b["chat_template_kwargs"].is_object())
+    r.template_kwargs = b["chat_template_kwargs"];
+  if (b.contains("reasoning_effort") && b["reasoning_effort"].is_string()) {
+    // none/minimal: thinking off; low/medium: the template's level; high/xhigh/max: its default (Qwen3.8's highest;
+    // it raises on "high")
+    const std::string e = b["reasoning_effort"];
+    if (e == "none" || e == "minimal" || !r.template_kwargs.contains("reasoning_effort")) apply_effort(e, r.template_kwargs);
+    r.effort = e;  // looped models: the loop count (Engine::request_loops)
+  }
+  r.loops = request_loops_field(b);
+  request_think_field(b, r);
+  // structured output: response_format, tool_choice required or named, strict tools
+  r.grammar = chat_grammar(b, r.call_tools());
+  return r;
 }
 
 std::string ChatCompletionsStream::chunk(const ojson& delta, const ojson& finish, const ojson* usage,

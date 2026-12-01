@@ -101,83 +101,15 @@ const char* const ni::kVersion = KAPITSA_VERSION;
 using namespace ni;
 using json = nlohmann::ordered_json;
 
-static json normalize_messages(const json& in) {
-  json out = json::array();
-  for (auto m : in) {
-    if (m.value("role", "") == "developer") m["role"] = "system";
-    if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
-      for (auto& tc : m["tool_calls"]) {
-        if (tc.contains("function") && tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
-          const std::string text = tc["function"]["arguments"].get<std::string>();
-          try {
-            tc["function"]["arguments"] = json::parse(text);
-            tool_args::note_raw(tc["function"], text);  // each value's spelling, for the template to write as it was generated
-          } catch (...) {
-          }
-        }
-      }
-    }
-    if (m.contains("content") && m["content"].is_null()) m["content"] = "";
-    out.push_back(m);
-  }
-  return out;
-}
-
 // /v1/messages and /v1/responses build their ChatRequest from the body alone (src/api); under --engine splash the sampling
-// a body leaves out is Splash's own default (temperature 1.0, top_p 0.95, top_k 20), as parse_request gives chat completions.
-// The native engines keep these routes' defaults as they were.
+// a body leaves out is Splash's own default (temperature 1.0, top_p 0.95, top_k 20), as api::chat_request gives chat
+// completions. The native engines keep these routes' defaults as they were.
 static void splash_sampling_defaults(const json& b, const Engine& e, ChatRequest& r) {
   if (!e.splash_mode()) return;
   const ChatRequest d = e.request_defaults();
   if (!(b.contains("temperature") && b["temperature"].is_number())) r.temperature = d.temperature;
   if (!(b.contains("top_p") && b["top_p"].is_number())) r.top_p = d.top_p;
   if (!(b.contains("top_k") && b["top_k"].is_number())) r.top_k = d.top_k;
-}
-
-static ChatRequest parse_request(const json& b, const ChatRequest& defaults) {
-  ChatRequest r = defaults;
-  r.messages = normalize_messages(b.at("messages"));
-  api::chat_tools(b, r);  // (the ones marked "defer_loading" in deferred_tools)
-  r.max_tokens = api::chat_max_tokens(b);
-  if (b.contains("temperature") && b["temperature"].is_number()) r.temperature = b["temperature"];
-  if (b.contains("top_p") && b["top_p"].is_number()) r.top_p = b["top_p"];
-  if (b.contains("top_k") && b["top_k"].is_number()) r.top_k = api::clamp_top_k(b["top_k"]);
-  for (auto [name, field] : {std::pair<const char*, float*>{"presence_penalty", &r.presence_penalty},
-                             {"frequency_penalty", &r.frequency_penalty},
-                             {"repetition_penalty", &r.repetition_penalty},
-                             {"min_p", &r.min_p}})
-    if (b.contains(name) && b[name].is_number()) *field = b[name];
-  if (b.contains("ignore_eos") && b["ignore_eos"].is_boolean()) r.ignore_eos = b["ignore_eos"];
-  if (b.contains("cache_salt")) r.cache_salt = b["cache_salt"];
-  if (b.contains("prompt_cache_key") && b["prompt_cache_key"].is_string()) r.cache_key = b["prompt_cache_key"];
-  if (b.contains("seed") && b["seed"].is_number()) r.seed = api::extract_seed_u32(b["seed"]);
-  // the Splash backend's seed, as Splash's frontend.py:1153-1162 reads it: absent or -1 random, another integer in
-  // [-2^63, 2^64) its 64 bits, anything else refused. JSON integers outside that range parse here as floats, as do 5.0 and 1e3.
-  if (b.contains("seed")) {
-    const json& s = b["seed"];
-    if (s.is_number_unsigned()) r.splash_seed = s.get<uint64_t>();
-    else if (s.is_number_integer() && s.get<int64_t>() != -1) r.splash_seed = uint64_t(s.get<int64_t>());
-    else if (!s.is_number_integer()) r.splash_seed_invalid = true;
-  }
-  if (b.contains("stop")) {
-    if (b["stop"].is_string()) r.stop.push_back(b["stop"]);
-    else if (b["stop"].is_array())
-      for (auto& s : b["stop"]) r.stop.push_back(s);
-  }
-  if (b.contains("chat_template_kwargs") && b["chat_template_kwargs"].is_object())
-    r.template_kwargs = b["chat_template_kwargs"];
-  if (b.contains("reasoning_effort") && b["reasoning_effort"].is_string()) {
-    // none/minimal: thinking off; low/medium: the template's level; high/xhigh/max: its default (Qwen3.8's highest;
-    // it raises on "high")
-    const std::string e = b["reasoning_effort"];
-    if (e == "none" || e == "minimal" || !r.template_kwargs.contains("reasoning_effort")) api::apply_effort(e, r.template_kwargs);
-    r.effort = e;  // looped models: the loop count (Engine::request_loops)
-  }
-  r.loops = api::request_loops_field(b);
-  api::request_think_field(b, r);
-  // structured output: response_format, tool_choice required or named, strict tools (src/api/chat_completions.cpp)
-  r.grammar = api::chat_grammar(b, r.call_tools());
-  return r;
 }
 
 // ---------------------------------------------------------------- command line
@@ -1701,7 +1633,7 @@ int ni::server::run_service(Options o) {
     }
     ChatRequest r;
     try {
-      r = parse_request(body, guard->engine().request_defaults());
+      r = api::chat_request(body, guard->engine().request_defaults());
     } catch (const api::ApiError& e) {
       res.status = e.status;
       res.set_content(api::dump(api::chat_error(e.what(), e.type, e.code, e.param)), "application/json");
