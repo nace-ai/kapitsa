@@ -100,12 +100,17 @@ static void parse_think(const ojson& body, ojson& kwargs) {
   }
 }
 
+static std::string string_field(const ojson& j, const char* key) {
+  return j.contains(key) && j[key].is_string() ? j[key].get<std::string>() : std::string();
+}
+
 static ojson normalize_ollama_messages(const ojson& messages) {
   ojson out = ojson::array();
   for (const auto& m : messages) {
     if (!m.is_object()) continue;
     ojson msg = ojson::object();
-    msg["role"] = (m.contains("role") && m["role"].is_string()) ? m["role"].get<std::string>() : std::string("user");
+    const std::string role = (m.contains("role") && m["role"].is_string()) ? m["role"].get<std::string>() : std::string("user");
+    msg["role"] = role;
     // Handle images: Ollama puts them as a list of base64 strings in the message
     if (m.contains("images") && m["images"].is_array() && !m["images"].empty()) {
       ojson parts = ojson::array();
@@ -120,33 +125,41 @@ static ojson normalize_ollama_messages(const ojson& messages) {
       msg["content"] = parts;
     } else {
       // content may be null, absent, or non-string: treat all as ""
-      msg["content"] = (m.contains("content") && m["content"].is_string()) ? m["content"].get<std::string>() : std::string();
+      msg["content"] = string_field(m, "content");
     }
+    // Preserve assistant reasoning (Ollama sends it in "thinking"; OpenAI-compat clients use "reasoning_content")
+    if (role == "assistant") {
+      std::string reasoning = string_field(m, "thinking");
+      if (reasoning.empty()) reasoning = string_field(m, "reasoning_content");
+      if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
+    }
+    // Preserve tool metadata (Ollama uses "tool_name"; OpenAI-compat clients use "name" / "tool_call_id")
+    std::string name = string_field(m, "name");
+    if (name.empty()) name = string_field(m, "tool_name");
+    if (!name.empty()) msg["name"] = name;
+    const std::string tool_call_id = string_field(m, "tool_call_id");
+    if (!tool_call_id.empty()) msg["tool_call_id"] = tool_call_id;
     // Handle tool_calls from assistant messages
     if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
       ojson tcs = ojson::array();
       for (const auto& tc : m["tool_calls"]) {
-        if (tc.contains("function") && tc["function"].is_object()) {
-          // Ollama's wire format sends arguments as an object.  Keep it as is;
-          // if a client sends a string, parse it (as normalize_messages does).
-          ojson args = ojson::object();
-          std::string raw_text;
-          if (tc["function"].contains("arguments")) {
-            const auto& a = tc["function"]["arguments"];
-            if (a.is_object()) {
-              args = a;
-            } else if (a.is_string()) {
-              raw_text = a.get<std::string>();
-              try { args = ojson::parse(raw_text); } catch (...) {}
-            }
-          }
-          ojson call{{"id", new_id("call_")}, {"type", "function"},
-                     {"function", {{"name", tc["function"].value("name", "")},
-                                   {"arguments", args}}}};
-          if (!raw_text.empty())
-            tool_args::note_raw(call["function"], raw_text);
-          tcs.push_back(call);
+        if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+        const auto& fn = tc["function"];
+        // Ollama's wire format sends arguments as an object; string or non-object values are normalized to an object.
+        ojson args = ojson::object();
+        std::string raw_text;
+        if (fn.contains("arguments")) {
+          const auto& a = fn["arguments"];
+          if (a.is_string()) raw_text = a.get<std::string>();
+          args = arguments_object(a);
         }
+        std::string id = string_field(tc, "id");
+        if (id.empty()) id = new_id("call_");
+        ojson call{{"id", id}, {"type", "function"},
+                   {"function", {{"name", string_field(fn, "name")}, {"arguments", args}}}};
+        if (!raw_text.empty())
+          tool_args::note_raw(call["function"], raw_text);
+        tcs.push_back(call);
       }
       if (!tcs.empty()) msg["tool_calls"] = tcs;
     }

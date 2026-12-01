@@ -3102,6 +3102,52 @@ static void ollama_unit() {
     check(args.is_object(), "ollama: string arguments parsed into object");
     check(args["n"] == 42, "ollama: parsed string arguments have correct value");
   }
+  // ollama_chat_request: assistant thinking/reasoning_content and tool metadata round-trip
+  {
+    json body{{"model", "m"}, {"messages", json::array({
+      {{"role", "user"}, {"content", "Weather in Paris?"}},
+      {{"role", "assistant"}, {"content", ""}, {"thinking", "Need to call get_weather."},
+       {"tool_calls", json::array({{{"id", "call_weather_1"}, {"function", {{"name", "get_weather"}, {"arguments", {{"city", "Paris"}}}}}}})}},
+      {{"role", "tool"}, {"tool_name", "get_weather"}, {"tool_call_id", "call_weather_1"}, {"content", "18C"}},
+      {{"role", "assistant"}, {"content", "It is 18C."}, {"reasoning_content", "Already have result."}}
+    })}};
+    auto r = ollama_chat_request(body, ChatRequest{});
+    check(r.messages.size() == 4, "ollama: thinking and tool metadata round-trip keeps 4 messages");
+    check(r.messages[1].value("reasoning_content", "") == "Need to call get_weather.",
+          "ollama: assistant message.thinking maps to reasoning_content");
+    check(r.messages[1]["tool_calls"][0].value("id", "") == "call_weather_1",
+          "ollama: existing tool_call id is preserved");
+    check(r.messages[2].value("name", "") == "get_weather",
+          "ollama: tool message.tool_name maps to name");
+    check(r.messages[2].value("tool_call_id", "") == "call_weather_1",
+          "ollama: tool message.tool_call_id is preserved");
+    check(r.messages[3].value("reasoning_content", "") == "Already have result.",
+          "ollama: assistant reasoning_content fallback is preserved");
+  }
+  // ollama_chat_request: malformed tool_calls entries and non-object string arguments do not throw
+  {
+    json body{{"model", "m"}, {"messages", json::array({
+      {{"role", "assistant"}, {"content", ""},
+       {"tool_calls", json::array({
+         nullptr,
+         42,
+         {{"function", {{"name", nullptr}, {"arguments", "[1, 2]"}}}},
+         {{"id", ""}, {"function", {{"name", "ok_fn"}, {"arguments", "42"}}}}
+       })}}
+    })}};
+    auto r = ollama_chat_request(body, ChatRequest{});
+    check(r.messages.size() == 1 && r.messages[0]["tool_calls"].size() == 2,
+          "ollama: non-object tool_calls entries are skipped without throwing");
+    const auto& tc0 = r.messages[0]["tool_calls"][0];
+    check(tc0["function"]["name"] == "" && tc0["function"]["arguments"].is_object() &&
+              tc0["function"]["arguments"]["arguments"] == "[1, 2]",
+          "ollama: non-string function.name becomes empty and non-object string arguments stay wrapped as an object");
+    const auto& tc1 = r.messages[0]["tool_calls"][1];
+    check(tc1["id"].is_string() && !tc1["id"].get<std::string>().empty() &&
+              tc1["function"]["name"] == "ok_fn" && tc1["function"]["arguments"].is_object() &&
+              tc1["function"]["arguments"]["arguments"] == "42",
+          "ollama: empty tool_call id gets a generated id and scalar string arguments stay wrapped as an object");
+  }
 }
 
 // chat_template_source's rewrite of Python's one-placeholder str.format, which minja does not have (Hy4-flash's
