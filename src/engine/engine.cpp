@@ -4449,6 +4449,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         dfl_->encode_cycle_verify(*e2, s, P, K, sp);
         s.mask_rows = 0;
         s.mask_event = nullptr;
+        // Repair stays inside trees and greedy chains (#1457): a sampled chain scores a row against the draw it
+        // carried, and the verify's embed holds a handle on s.tok (Encoder::buf), so a rewrite here is a race whenever
+        // the verify is not committed after the walk (NI_PROFILE commits per dispatch).
         if (masked && g_repair) {
           // the rows' tokens are the drafting half's: it completes before they change, and the verify, which reads
           // them, is committed after (the GPU waits for the host's walk between the two: tens of us a cycle)
