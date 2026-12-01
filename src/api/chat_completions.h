@@ -38,8 +38,9 @@ void chat_tools(const ojson& body, ChatRequest& r);
 std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tools);
 
 // Parse a /v1/chat/completions JSON body into a ChatRequest starting from `defaults`. Normalizes "developer" roles to
-// "system", parses stringified tool_calls[].function.arguments into objects while recording raw value spellings, and
-// treats null optional fields (seed, cache_salt, stop) as absent. Throws ApiError (400) for invalid bodies/fields.
+// "system", parses stringified tool_calls[].function.arguments into objects while recording raw value spellings,
+// preserves raw cache_salt and Splash seed validation semantics, and guards malformed stop/message fields. Throws
+// ApiError (400) for invalid bodies/fields.
 ChatRequest chat_request(const ojson& body, const ChatRequest& defaults = ChatRequest{});
 
 // The stream: a chat.completion.chunk with the assistant's role at begin(), one per delta's reasoning

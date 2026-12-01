@@ -178,13 +178,13 @@ ChatRequest chat_request(const ojson& b, const ChatRequest& defaults) {
                              {"min_p", &r.min_p}})
     if (b.contains(name) && b[name].is_number()) *field = b[name];
   if (b.contains("ignore_eos") && b["ignore_eos"].is_boolean()) r.ignore_eos = b["ignore_eos"];
-  if (b.contains("cache_salt") && b["cache_salt"].is_string()) r.cache_salt = b["cache_salt"];
+  if (b.contains("cache_salt")) r.cache_salt = b["cache_salt"];
   if (b.contains("prompt_cache_key") && b["prompt_cache_key"].is_string()) r.cache_key = b["prompt_cache_key"];
   if (b.contains("seed") && b["seed"].is_number()) r.seed = extract_seed_u32(b["seed"]);
-  // the Splash backend's seed, as Splash's frontend.py:1153-1162 reads it: absent, null or -1 random, another integer
-  // in [-2^63, 2^64) its 64 bits, anything else refused. JSON integers outside that range parse here as floats, as do
+  // the Splash backend's seed, as Splash's frontend.py:1153-1162 reads it: absent or -1 random, another integer in
+  // [-2^63, 2^64) its 64 bits, anything else refused. JSON integers outside that range parse here as floats, as do
   // 5.0 and 1e3.
-  if (b.contains("seed") && !b["seed"].is_null()) {
+  if (b.contains("seed")) {
     const ojson& s = b["seed"];
     if (s.is_number_unsigned()) r.splash_seed = s.get<uint64_t>();
     else if (s.is_number_integer() && s.get<int64_t>() != -1) r.splash_seed = uint64_t(s.get<int64_t>());

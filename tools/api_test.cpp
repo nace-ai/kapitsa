@@ -2814,31 +2814,43 @@ static void chat_request_unit() {
   using namespace ni::api;
   using json = nlohmann::ordered_json;
 
-  // Null optional fields sent by SDKs (seed, cache_salt, stop) count as absent
+  // Omitted seed and null cache_salt/stop count as absent; developer role and null content are normalized
   {
     json body{{"messages", json::array({{{"role", "developer"}, {"content", "be brief"}},
                                         {{"role", "user"}, {"content", nullptr}}})},
-              {"seed", nullptr},
               {"cache_salt", nullptr},
               {"stop", nullptr}};
     auto r = chat_request(body);
     check(r.messages.size() == 2 && r.messages[0]["role"] == "system" && r.messages[1]["content"] == "",
           "chat_request: developer->system and null content->empty string");
     check(!r.splash_seed.has_value() && !r.splash_seed_invalid,
-          "chat_request: null seed counts as absent (not splash_seed_invalid)");
-    check(r.cache_salt.empty(), "chat_request: null cache_salt ignored");
+          "chat_request: omitted seed stays random (not splash_seed_invalid)");
+    check(r.cache_salt.is_null(), "chat_request: null cache_salt stays null");
     check(r.stop.empty(), "chat_request: null stop ignored");
   }
-  // Non-null invalid seed still flags splash_seed_invalid; -1 stays random
-  {
-    json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"seed", 5.5}};
+  // Explicit null or non-integer seed flags splash_seed_invalid; -1 stays random; integers keep their 64 bits
+  for (const json& bad_seed : {json(nullptr), json(5.5), json(true), json("7")}) {
+    json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"seed", bad_seed}};
     auto r = chat_request(body);
-    check(r.splash_seed_invalid, "chat_request: float seed sets splash_seed_invalid");
+    check(!r.splash_seed.has_value() && r.splash_seed_invalid,
+          "chat_request: invalid/null seed sets splash_seed_invalid");
   }
   {
     json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"seed", -1}};
     auto r = chat_request(body);
     check(!r.splash_seed.has_value() && !r.splash_seed_invalid, "chat_request: seed -1 stays random");
+  }
+  {
+    json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"seed", 42}};
+    auto r = chat_request(body);
+    check(r.seed == 42u && r.splash_seed == 42ull && !r.splash_seed_invalid,
+          "chat_request: valid integer seed populates native and splash seeds");
+  }
+  // cache_salt preserves non-string and empty values so Splash rejects them before dispatch
+  for (const json& raw_salt : {json("tenant-a"), json(""), json(5), json::array({"x"})}) {
+    json body{{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"cache_salt", raw_salt}};
+    auto r = chat_request(body);
+    check(r.cache_salt == raw_salt, "chat_request: preserves raw cache_salt value for validation");
   }
   // stop ignores empty strings and non-string entries without throwing
   {
