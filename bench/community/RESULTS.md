@@ -31,7 +31,7 @@ Writing: tokens per second of a 512-token coding answer, median of the runs (5, 
 | [Mac mini (2024) · M4 10-core GPU · 24 GB](#mac-mini-2024--m4-10-core-gpu--24-gb) | 2 |
 | [Mac mini (2024) · M4 10-core GPU · 32 GB](#mac-mini-2024--m4-10-core-gpu--32-gb) | 1 |
 | [Mac mini (2024) · M4 Pro 16-core GPU · 48 GB](#mac-mini-2024--m4-pro-16-core-gpu--48-gb) | 2 |
-| [Mac mini (2024) · M4 Pro 20-core GPU · 64 GB](#mac-mini-2024--m4-pro-20-core-gpu--64-gb) | 4 |
+| [Mac mini (2024) · M4 Pro 20-core GPU · 64 GB](#mac-mini-2024--m4-pro-20-core-gpu--64-gb) | 6 |
 | [MacBook Pro (14-inch, 2024) · M4 10-core GPU · 16 GB](#macbook-pro-14-inch-2024--m4-10-core-gpu--16-gb) | 2 |
 | [MacBook Pro (14-inch, 2024) · M4 Max 40-core GPU · 64 GB](#macbook-pro-14-inch-2024--m4-max-40-core-gpu--64-gb) | 2 |
 | [MacBook Pro (14-inch, 2024) · M4 Max 40-core GPU · 128 GB](#macbook-pro-14-inch-2024--m4-max-40-core-gpu--128-gb) | 3 |
@@ -57,6 +57,7 @@ Writing: tokens per second of a 512-token coding answer, median of the runs (5, 
 | [MacBook Pro (14-inch, 2021) · M1 Pro 14-core GPU · 32 GB](#macbook-pro-14-inch-2021--m1-pro-14-core-gpu--32-gb) | 2 |
 | [MacBook Pro (16-inch, 2021) · M1 Max 32-core GPU · 32 GB](#macbook-pro-16-inch-2021--m1-max-32-core-gpu--32-gb) | 8 |
 | [MacBook Pro (16-inch, 2021) · M1 Max 32-core GPU · 64 GB](#macbook-pro-16-inch-2021--m1-max-32-core-gpu--64-gb) | 7 |
+| [MacBook Pro (16-inch, 2021) · M1 Pro 16-core GPU · 16 GB](#macbook-pro-16-inch-2021--m1-pro-16-core-gpu--16-gb) | 1 |
 | [Mac mini (M1, 2020) · M1 8-core GPU · 16 GB](#mac-mini-m1-2020--m1-8-core-gpu--16-gb) | 1 |
 
 ## Mac Studio (2026) · M5 Max 32-core GPU · 36 GB
@@ -556,6 +557,18 @@ Writing: tokens per second of a 512-token coding answer, median of the runs (5, 
 | [2026-10-23](results/kapitsa-bench-2026-10-23-m4-pro-qwen3.8-27b-4bit-333903.json) | 55.0 tok/s | 58.2 tok/s | 358 tok/s | 313 tok/s | 0.25 s | 0.27 s | 19.7 GB | pass | KFlash | 0.2.11 | 27.0.1 | – |
 | [2026-10-19](results/kapitsa-bench-2026-10-19-m4-pro-qwen3.8-27b-4bit-807730.json) | 58.2 tok/s | 62.4 tok/s | 396 tok/s | 350 tok/s | 0.25 s | 0.28 s | 19.4 GB | pass | DFlash2 | 0.1.37 | 26.5.2 | – |
 
+### Qwen3.8 27B · 6-bit
+
+| Run | Writing, T = 0.6 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- | --- |
+| [2026-11-30](results/kapitsa-bench-2026-11-30-m4-pro-qwen3.8-27b-6bit-e0a2e5.json) | 43.7 tok/s | 47.5 tok/s | 366 tok/s | 325 tok/s | 0.25 s | 0.29 s | 27.3 GB | pass | KFlash | 0.2.40 | 26.6.2 | – |
+
+### Qwen3.8 27B · Nace Q4
+
+| Run | Writing, T = 0.6 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- | --- |
+| [2026-11-30](results/kapitsa-bench-2026-11-30-m4-pro-qwen3.8-27b-q4-2c7f42.json) | 56.0 tok/s | 62.7 tok/s | 374 tok/s | 332 tok/s | 0.27 s | 0.28 s | 19.9 GB | pass | KFlash | 0.2.40 | 26.6.2 | – |
+
 ### Recursive Flint 40B-A2.5B · 4-bit
 
 | Run | Writing, T = 1.0 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
@@ -1005,6 +1018,14 @@ Writing: tokens per second of a 512-token coding answer, median of the runs (5, 
 | Run | Writing, T = 0.6 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- | --- |
 | [2026-10-22](results/kapitsa-bench-2026-10-22-m1-max-qwen3.6-35b-a3b-4bit-6d1e2e.json) | 145.1 tok/s | 163.5 tok/s | 1,012 tok/s | 874 tok/s | 0.07 s | 0.08 s | 20.8 GB | pass | KFlash | 0.2.3 | 27.0.1 | – |
+
+## MacBook Pro (16-inch, 2021) · M1 Pro 16-core GPU · 16 GB
+
+### Qwen3.5 9B · 4-bit
+
+| Run | Writing, T = 0.6 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- | --- |
+| [2026-11-30](results/kapitsa-bench-2026-11-30-m1-pro-qwen3.5-9b-4bit-quick-bbc31c.json) quick | 68.8 tok/s | 73.6 tok/s | 228 tok/s | – | 0.15 s | – | 8.2 GB | pass | KFlash | 0.2.40 | 26.7.3 | repetition loop, swap |
 
 ## Mac mini (M1, 2020) · M1 8-core GPU · 16 GB
 
