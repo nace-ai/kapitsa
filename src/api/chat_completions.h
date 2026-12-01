@@ -1,5 +1,5 @@
-// The OpenAI Chat Completions API's replies (POST /v1/chat/completions; main.cpp reads the request, which is a chat
-// request as it stands): a reply's usage and tool calls, its errors, and its stream's chunks.
+// The OpenAI Chat Completions API (POST /v1/chat/completions): request parsing, reply usage and tool calls,
+// errors, and stream chunks.
 #pragma once
 #include "api/common.h"
 
@@ -36,6 +36,12 @@ void chat_tools(const ojson& body, ChatRequest& r);
 // over `tools`, every tool a call may name (ChatRequest::call_tools: the declared ones and the deferred ones). Null when
 // nothing constrains the reply. Throws ApiError (400) for a malformed or unsupported one.
 std::shared_ptr<const Grammar> chat_grammar(const ojson& body, const ojson& tools);
+
+// Parse a /v1/chat/completions JSON body into a ChatRequest starting from `defaults`. Normalizes "developer" roles to
+// "system", parses stringified tool_calls[].function.arguments into objects while recording raw value spellings,
+// preserves raw cache_salt and Splash seed validation semantics, and guards malformed stop/message fields. Throws
+// ApiError (400) for invalid bodies/fields.
+ChatRequest chat_request(const ojson& body, const ChatRequest& defaults = ChatRequest{});
 
 // The stream: a chat.completion.chunk with the assistant's role at begin(), one per delta's reasoning
 // (reasoning_content), text (content) and tool calls (tool_calls, indexed across the reply), then one with
