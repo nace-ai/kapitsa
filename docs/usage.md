@@ -846,6 +846,11 @@ messages what the reply should contain.
   five JSON replies under schemas, 177 tok/s with KFlash cycles under masks against 88 tok/s one token per pass, the
   same greedy replies. A format that changes what the model writes changes how many drafts are accepted, and so the
   speed.
+  Before a masked verify runs, a drafted row whose token the grammar forbids after its path (it could never be accepted)
+  takes the drafter's best candidate at its depth that the grammar allows, else the token the grammar forces there (the
+  rest of a key's name): the same replies, more of each verify's rows usable (`NI_KFLASH_GREPAIR=0` leaves them as
+  drafted). Qwen3.5 4B with the v1 drafter on an M1 Pro, ~110-token JSON replies under a strict schema: 3.26 -> 3.65
+  tokens per cycle, 34.8 -> 31.0 verify passes per reply, decode 77.6 -> 87.9 tok/s.
   With the other drafters (MTP, LiLiCorr, DSpark, prompt lookup, Dory's own) the formatted part decodes one token per
   pass and takes turns on the GPU.
 
@@ -1443,6 +1448,7 @@ KFlash's knobs are `NI_KFLASH_<NAME>`; each was `NI_DFLASH_<NAME>` before #362 a
 | `NI_HISTORY_ANYSLOT` | on | When another request used the conversation's slot meanwhile (`--slots 1`: the other conversation's), the history prefill takes the slot a new conversation would take, saves that slot's conversation to the SSD first (it gives up if that save did not happen), reads its own conversation back and prefills there; `0` restores the earlier behaviour (give up). Not used with Dory, a LiLiCorr drafter or image requests. |
 | `NI_HISTORY_YIELD` | off | `1`: a history prefill stops at a chunk boundary when a request arrives. The rows done stay, the rest is not resumed, so the conversation's next question may read them again. Never yields with a DFlash2 or LiLiCorr drafter. |
 | `NI_GRAMMAR_SPEC` | on | [Structured output](#structured-output) with a DFlash2 draft model (the Qwen models): drafts are still verified, each verify row under its own mask; `0` decodes the formatted part one token per pass. |
+| `NI_KFLASH_GREPAIR` | on | [Structured output](#structured-output) with KFlash (the Qwen DFlash2 draft models): before a verify under the grammar's masks, a drafted row the grammar forbids takes the drafter's best allowed candidate at its depth, else the token the grammar forces there; only rows that could never be accepted change, so replies are the same. `0` verifies the rows as drafted. |
 | `NI_DISK_CACHE` | | As `--disk-cache` when the option is absent; tools that start an engine without `kapitsa serve` keep no SSD prefix cache unless it is set. |
 | `NI_DISK_CACHE_IDLE_MS` | `10000` | SSD prefix cache: how long the server is idle after a turn before it writes the conversation, in ms. |
 | `NI_DISK_CACHE_RETRY_MS` | `60000` | SSD prefix cache: after a save the cache had no room for, how long before a slot is written again, in ms (`0`: after every quiet spell). Until then the slot counts as unsaved. |

@@ -132,6 +132,12 @@ class GrammarMatcher {
   bool accepting(const GrammarState& s) const;
   // The tokens allowed next: bit t of words[t / 32] (TokenTable::words() words; the rest of the vocabulary 0)
   void fill_mask(const GrammarState& s, uint32_t* words) const;
+  // Jump-forward: the bytes that must come next when the grammar allows exactly one (a key's rest under a unique
+  // prefix, say: no other byte, no end, no tool-call token), up to kForcedMax of them, and the longest text token whose
+  // bytes lie wholly inside that run (-1: nothing is forced). A token reaching past the run may be the model's choice,
+  // so the run's own tokenization is only a guess: KFlash seeds it as a draft the verify still checks.
+  static constexpr int kForcedMax = 32;
+  int forced_token(const GrammarState& s, std::string* run = nullptr) const;
   const Grammar& grammar() const { return *g_; }
   const TokenTable* table() const { return t_.get(); }
 
@@ -142,5 +148,22 @@ class GrammarMatcher {
   std::shared_ptr<const Grammar> g_;
   std::shared_ptr<const TokenTable> t_;
 };
+
+// KFlash under a grammar (NI_KFLASH_GREPAIR, default on): before a masked verify runs, each of its live rows whose token
+// the grammar forbids after its parent's path is never accepted (the parent's masked sample is not that token). Such a
+// row takes the drafter's best candidate at its depth that the grammar allows and no sibling holds, else the token the
+// grammar forces there (forced_token: jump-forward as a draft). Only those rows change, and the verify still decides
+// every token under the masks, so the reply is masked plain decoding's.
+//   tokens: row r's token at tokens[r] (row 0: the anchor, its state `at`); parent: a tree's (null: a chain's, r - 1);
+//   depth: a tree's (null: r); cand: the drafting pass's ids, [depth - 1][topk], for depths 1 .. cand_depth
+struct GrammarRepair {
+  long rows = 0;    // rows checked (their parent's path allowed)
+  long cand = 0;    // forbidden rows that took a drafter candidate
+  long forced = 0;  // ... a forced token
+  long dead = 0;    // ... left as drafted (nothing allowed fits)
+  double ms = 0;    // host time (the caller's)
+};
+void grammar_repair_rows(const GrammarMatcher& gm, const GrammarState& at, int* tokens, int live, const int* parent,
+                         const int* depth, const int* cand, int cand_depth, int topk, GrammarRepair& st);
 
 }  // namespace ni
