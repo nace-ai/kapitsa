@@ -183,6 +183,24 @@ try:
         st, r = post(s.base, {"messages": MSG, "max_tokens": 1, "seed": v})
         check(st == 400 and "seed must be a 64-bit integer" in json.dumps(r), "seed %r is a 400: %s %s" % (v, st, r))
     check(len(s.prompts()) == n0, "refused seeds were not queued")
+
+    # non-object JSON bodies return 400 before dispatch, and null/non-string model falls back to the loaded model
+    n0 = len(s.prompts())
+    for path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"):
+        for bad_body in ([], None):
+            st, r = post(s.base, bad_body, path=path)
+            check(st == 400 and "must be a JSON object" in json.dumps(r),
+                  "%s non-object %r is 400: %s %s" % (path, bad_body, st, r))
+    check(len(s.prompts()) == n0, "non-object requests were not queued")
+    for path, body in (
+        ("/v1/chat/completions", {"messages": MSG, "max_tokens": 1}),
+        ("/v1/messages", {"messages": MSG, "max_tokens": 1}),
+        ("/v1/messages/count_tokens", {"messages": MSG}),
+        ("/v1/responses", {"input": "hello", "max_output_tokens": 1}),
+    ):
+        for model_val in (None, 123):
+            st, r = post(s.base, dict(body, model=model_val), path=path)
+            check(st == 200, "%s model=%r 200: %s %s" % (path, model_val, st, r))
 finally:
     s.close()
 

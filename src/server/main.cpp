@@ -112,6 +112,10 @@ static void splash_sampling_defaults(const json& b, const Engine& e, ChatRequest
   if (!(b.contains("top_k") && b["top_k"].is_number())) r.top_k = d.top_k;
 }
 
+static std::string request_model_field(const json& b) {
+  return b.is_object() && b.contains("model") && b["model"].is_string() ? b["model"].get<std::string>() : "";
+}
+
 // ---------------------------------------------------------------- command line
 
 [[noreturn]] void ni::usage_error(const std::string& msg, const char* help) {
@@ -1620,7 +1624,12 @@ int ni::server::run_service(Options o) {
       res.set_content(api::dump(api::chat_error(std::string("bad request: ") + ex.what())), "application/json");
       return;
     }
-    const std::string req_model = body.value("model", "");
+    if (!body.is_object()) {
+      res.status = 400;
+      res.set_content(api::dump(api::chat_error("the request body must be a JSON object")), "application/json");
+      return;
+    }
+    const std::string req_model = request_model_field(body);
     ModelManager::Error err;
     if (reject_while_switching(*model_mgr, res, api::dump(api::chat_error("The server is switching models; retry shortly.")))) return;
     auto guard = model_mgr->acquire_request(req_model, &err);
@@ -1695,7 +1704,13 @@ int ni::server::run_service(Options o) {
                       "application/json");
       return;
     }
-    const std::string req_model = body.value("model", "");
+    if (!body.is_object()) {
+      res.status = 400;
+      res.set_content(api::dump(api::messages_error("invalid_request_error", "the request body must be a JSON object")),
+                      "application/json");
+      return;
+    }
+    const std::string req_model = request_model_field(body);
     ModelManager::Error err;
     if (reject_while_switching(*model_mgr, res, api::dump(api::messages_error("overloaded_error", "The server is switching models; retry shortly.")))) return;
     auto guard = model_mgr->acquire_request(req_model, &err);
@@ -1745,7 +1760,13 @@ int ni::server::run_service(Options o) {
   srv.Post("/v1/messages/count_tokens", [&](const httplib::Request& req, httplib::Response& res) {
     try {
       json b = json::parse(req.body);
-      const std::string req_model = b.value("model", "");
+      if (!b.is_object()) {
+        res.status = 400;
+        res.set_content(api::dump(api::messages_error("invalid_request_error", "the request body must be a JSON object")),
+                        "application/json");
+        return;
+      }
+      const std::string req_model = request_model_field(b);
       if (reject_while_switching(*model_mgr, res, api::dump(api::messages_error("overloaded_error", "The server is switching models; retry shortly.")))) return;
       ModelManager::Error err;
       auto guard = model_mgr->acquire_request(req_model, &err);
@@ -1779,7 +1800,13 @@ int ni::server::run_service(Options o) {
                       "application/json");
       return;
     }
-    const std::string req_model = body.value("model", "");
+    if (!body.is_object()) {
+      res.status = 400;
+      res.set_content(api::dump(api::responses_error("the request body must be a JSON object", "invalid_request_error")),
+                      "application/json");
+      return;
+    }
+    const std::string req_model = request_model_field(body);
     ModelManager::Error err;
     if (reject_while_switching(*model_mgr, res, api::dump(api::responses_error("The server is switching models; retry shortly.", "server_error")))) return;
     auto guard = model_mgr->acquire_request(req_model, &err);
