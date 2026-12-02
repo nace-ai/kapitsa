@@ -165,5 +165,10 @@ struct GrammarRepair {
 };
 void grammar_repair_rows(const GrammarMatcher& gm, const GrammarState& at, int* tokens, int live, const int* parent,
                          const int* depth, const int* cand, int cand_depth, int topk, GrammarRepair& st);
+// Where repair may run: a tree round (kf_accept matches each row's token against the target's own masked sample) or a
+// greedy chain (against the masked argmax), where any allowed token is a valid proposal. Not a sampled chain (tree off,
+// T > 0): dfl_accept tests each row against the probability of the draw it carried (qprob / walk_k) and subtracts that
+// draw's distribution in its residual, so a rewritten token would move the output off the target distribution.
+inline bool grammar_repair_applies(bool tree, float temperature) { return tree || temperature <= 0; }
 
 }  // namespace ni

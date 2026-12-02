@@ -4446,12 +4446,14 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
           s.mask_event = mask_event_;
           s.mask_value = pending = ++mask_value_;
         }
-        dfl_->encode_cycle_verify(*e2, s, P, K, sp);
-        s.mask_rows = 0;
-        s.mask_event = nullptr;
-        if (masked && g_repair) {
-          // the rows' tokens are the drafting half's: it completes before they change, and the verify, which reads
-          // them, is committed after (the GPU waits for the host's walk between the two: tens of us a cycle)
+        // Grammar repair rewrites the drafted rows' tokens: trees and greedy chains only (grammar_repair_applies: a
+        // sampled chain's acceptance reads the probabilities of the draws it carried)
+        const bool repair = masked && g_repair && grammar_repair_applies(dfl_->tree(), sp.temperature);
+        if (repair) {
+          // before the verify is encoded, not just before it is committed: under NI_PROFILE every dispatch commits as
+          // it is encoded, so the verify's embedding would read the drafted tokens before the walk changed them. The
+          // rows are the drafting half's: it completes first (the GPU waits for the host's walk and the verify's
+          // encoding)
           draft->wait();
           const double tr = now_ms();
           const int* t = dfl_->tree() ? dfl_->tree_desc() : nullptr;
@@ -4460,6 +4462,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
                               dfl_->cand_ids(), dfl_->block() - 1, DFlash2::kTopK, rep);
           rep.ms += now_ms() - tr;
         }
+        dfl_->encode_cycle_verify(*e2, s, P, K, sp);
+        s.mask_rows = 0;
+        s.mask_event = nullptr;
         e2->commit();
         if (cyc_masked) {  // this cycle's masks, from its drafts, while the verify's layers run
           draft->wait();

@@ -727,6 +727,12 @@ int main(int argc, char** argv) {
       grammar_repair_rows(one, at2, tk2, 3, nullptr, nullptr, nullptr, 0, 4, st2);
       check(tk2[1] == 12 && tk2[2] == 5 && st2.rows == 1 && st2.dead == 1,
             "grammar_repair_rows: a row nothing allowed fits stays as drafted, its subtree unchecked");
+      // where repair runs: trees at any temperature, chains only when greedy (a sampled chain's acceptance reads the
+      // probabilities of the draws it carried, NI_KFLASH_TREE=0 at T > 0)
+      check(grammar_repair_applies(true, 0.0f) && grammar_repair_applies(true, 0.6f), "grammar_repair_applies: trees");
+      check(grammar_repair_applies(false, 0.0f), "grammar_repair_applies: a greedy chain");
+      check(!grammar_repair_applies(false, 0.6f) && !grammar_repair_applies(false, 1e-3f),
+            "grammar_repair_applies: not a sampled chain");
     }
   }
   if (!model.empty()) mask_tests(model, quick, grammars, instances);
