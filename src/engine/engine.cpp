@@ -4029,6 +4029,11 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   g_in_spec = gm && !g_direct && !g_on;
   double mask_ms = 0;  // the masks this request computed (host ms) and how many (the log line at its end)
   long mask_n = 0;
+  static const bool g_repair = [] {
+    const char* v = kenv("GREPAIR");
+    return !(v && v[0] == '0');
+  }();
+  GrammarRepair rep;  // NI_KFLASH_GREPAIR's counts (the log line at the request's end)
   // A DFlash2 cycle's masks (a tree's row r: tokens[P + r] under its parent; a chain's: tokens[P + 1 .. P + r])
   auto spec_masks = [&](int P, int rows, bool tree) {
     const int* t = tree ? dfl_->tree_desc() : nullptr;
@@ -4444,6 +4449,20 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         dfl_->encode_cycle_verify(*e2, s, P, K, sp);
         s.mask_rows = 0;
         s.mask_event = nullptr;
+        // Repair stays inside trees and greedy chains (#1457): a sampled chain scores a row against the draw it
+        // carried, and the verify's embed holds a handle on s.tok (Encoder::buf), so a rewrite here is a race whenever
+        // the verify is not committed after the walk (NI_PROFILE commits per dispatch).
+        if (masked && g_repair) {
+          // the rows' tokens are the drafting half's: it completes before they change, and the verify, which reads
+          // them, is committed after (the GPU waits for the host's walk between the two: tens of us a cycle)
+          draft->wait();
+          const double tr = now_ms();
+          const int* t = dfl_->tree() ? dfl_->tree_desc() : nullptr;
+          const int live = t ? std::clamp(t[kf::kN], 1, mrows) : mrows;
+          grammar_repair_rows(*gm, gst, s.tokens() + P, live, t ? t + kf::kPar : nullptr, t ? t + kf::kDep : nullptr,
+                              dfl_->cand_ids(), dfl_->block() - 1, DFlash2::kTopK, rep);
+          rep.ms += now_ms() - tr;
+        }
         e2->commit();
         if (cyc_masked) {  // this cycle's masks, from its drafts, while the verify's layers run
           draft->wait();
@@ -4904,6 +4923,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     logi("chat: structured output (%s), %s: %ld masks (batched passes' not counted), %.1f us each",
          grammar_summary(*r.grammar).c_str(), g_dfl ? "DFlash2 cycles under masks" : "plain steps", mask_n,
          1000 * mask_ms / double(mask_n));
+  if (rep.rows > 0)
+    logi("KFlash: grammar repair: %ld drafted rows checked, %ld forbidden: %ld took a candidate, %ld a forced token, %ld "
+         "left (%.1f us a cycle)", rep.rows, rep.cand + rep.forced + rep.dead, rep.cand, rep.forced, rep.dead,
+         req_cycles > 0 ? 1000 * rep.ms / double(req_cycles) : 0.0);
   if (tc.on()) {
     res.think_forced = tc.forced();
     res.think_tokens = tc.count();
