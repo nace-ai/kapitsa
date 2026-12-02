@@ -1,4 +1,5 @@
 #include "util/load_threads.h"
+#include "loader/weight_files.h"
 #include "model/sampler.h"
 #include "model/affine_coeff_fixed.h"
 #include "model/dflash2_lowrank_cache.h"
@@ -1202,7 +1203,7 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
   size_t w = 0;
   std::error_code ec;
   for (auto& de : fs::directory_iterator(dir, ec)) {
-    if (de.path().extension() != ".safetensors") continue;
+    if (!is_safetensors_name(de.path().filename().string())) continue;
     std::ifstream f(de.path(), std::ios::binary);
     uint64_t n = 0;
     if (!f.read(reinterpret_cast<char*>(&n), 8) || n > (64u << 20)) continue;

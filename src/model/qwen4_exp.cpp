@@ -1,4 +1,5 @@
 #include "model/qwen4_exp.h"
+#include "loader/weight_files.h"
 #include "model/hy4_flash.h"
 #include "engine/device_profile.h"
 #include "engine/profile.h"
@@ -1986,7 +1987,7 @@ std::vector<Qwen4Exp::LayerBytes> Qwen4Exp::layer_bytes(const std::string& dir, 
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string f = e->d_name;
-      if (f.size() <= 12 || f.compare(f.size() - 12, 12, ".safetensors") != 0 || f == "ple.safetensors") continue;
+      if (!is_safetensors_name(f) || f == "ple.safetensors") continue;
       std::ifstream in(dir + "/" + f, std::ios::binary);
       uint64_t n = 0;
       if (!in.read(reinterpret_cast<char*>(&n), 8) || n > (256u << 20)) continue;
@@ -2032,7 +2033,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string n = e->d_name;
-      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0 && n != "ple.safetensors") files.push_back(n);
+      if (is_safetensors_name(n) && n != "ple.safetensors") files.push_back(n);
     }
     closedir(d);
   }

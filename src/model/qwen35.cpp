@@ -1,4 +1,5 @@
 #include "ane/input_profile.h"
+#include "loader/weight_files.h"
 #include "model/sampler.h"
 #include "util/load_threads.h"
 #include "model/qwen35.h"
@@ -1331,7 +1332,7 @@ Qwen35::MemPlan Qwen35::plan(const std::string& dir, int chunk, bool rows16) {
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string n = e->d_name;
-      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) files.push_back(n);
+      if (is_safetensors_name(n)) files.push_back(n);
     }
     closedir(d);
   }
