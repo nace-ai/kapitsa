@@ -1925,48 +1925,6 @@ bool GrammarMatcher::advance(GrammarState& s, int token) const {
   return advance_text(s, t_->bytes_[size_t(token)]);
 }
 
-int GrammarMatcher::forced_token(const GrammarState& s, std::string* run) const {
-  if (run) run->clear();
-  if (!t_ || s.dead()) return -1;
-  const bool calls = grammar_calls(*g_);
-  std::string f;
-  GrammarState cur = s, c;
-  while (int(f.size()) < kForcedMax && !accepting(cur)) {
-    if (calls) {
-      c = cur;
-      if (advance_tool_open(c)) break;
-      c = cur;
-      if (advance_tool_close(c)) break;
-    }
-    int only = -1;
-    GrammarState next;
-    for (int b = 0; b < 256 && only != -2; ++b) {
-      c = cur;
-      step_state(*g_, c, b);
-      if (c.dead()) continue;
-      if (only >= 0) only = -2;
-      else only = b, next = std::move(c);
-    }
-    if (only < 0) break;
-    f.push_back(char(only));
-    cur = std::move(next);
-  }
-  // the longest text token whose bytes are a prefix of the run (the trie in preorder: node i's children start at i + 1,
-  // a child j's next sibling at end_[j])
-  const TokenTable& T = *t_;
-  uint32_t node = 0;
-  int best = -1;
-  for (const char ch : f) {
-    uint32_t j = node + 1;
-    while (j < T.end_[node] && T.byte_[j] != uint8_t(ch)) j = T.end_[j];
-    if (j >= T.end_[node]) break;
-    node = j;
-    if (T.tok_[node] >= 0) best = T.tok_[node];
-  }
-  if (run) *run = std::move(f);
-  return best;
-}
-
 bool GrammarMatcher::accepting(const GrammarState& s) const {
   for (const Thread& th : s.threads)
     if (can_end(*g_, th)) return true;
@@ -2074,56 +2032,6 @@ void GrammarMatcher::fill_mask(const GrammarState& s, uint32_t* words) const {
     }
     if (can_end(*g_, th))
       for (int id : T.eos_) set_bit(words, id);
-  }
-}
-
-void grammar_repair_rows(const GrammarMatcher& gm, const GrammarState& at, int* tk, int live, const int* parent,
-                         const int* depth, const int* cand, int cand_depth, int topk, GrammarRepair& st) {
-  if (live < 2) return;
-  thread_local std::vector<GrammarState> gs;
-  thread_local std::vector<char> ok;
-  thread_local std::vector<int> fwd;  // a row's forced token as a parent (-2: not computed yet)
-  gs.resize(size_t(live));
-  ok.assign(size_t(live), 0);
-  fwd.assign(size_t(live), -2);
-  gs[0] = at;
-  ok[0] = 1;
-  auto par_of = [&](int r) { return parent ? parent[r] : r - 1; };
-  for (int r = 1; r < live; ++r) {
-    const int par = par_of(r);
-    if (par < 0 || par >= r || !ok[size_t(par)]) continue;
-    ++st.rows;
-    gs[size_t(r)] = gs[size_t(par)];
-    if (gm.advance(gs[size_t(r)], tk[r])) {
-      ok[size_t(r)] = 1;
-      continue;
-    }
-    // (a sibling holding the token already covers it: the verify would accept at most one of the two)
-    auto sibling_holds = [&](int t) {
-      for (int q = 1; q < live; ++q)
-        if (q != r && par_of(q) == par && tk[q] == t) return true;
-      return false;
-    };
-    auto take = [&](int t) {
-      if (t < 0 || sibling_holds(t)) return false;
-      GrammarState c = gs[size_t(par)];
-      if (!gm.advance(c, t)) return false;
-      tk[r] = t;
-      gs[size_t(r)] = std::move(c);
-      ok[size_t(r)] = 1;
-      return true;
-    };
-    const int d = depth ? depth[r] : r;
-    bool done = false;
-    if (cand && d >= 1 && d <= cand_depth)
-      for (int k = 0; k < topk && !done; ++k) done = take(cand[(d - 1) * topk + k]);
-    if (done) {
-      ++st.cand;
-      continue;
-    }
-    if (fwd[size_t(par)] == -2) fwd[size_t(par)] = gm.forced_token(gs[size_t(par)]);
-    if (take(fwd[size_t(par)])) ++st.forced;
-    else ++st.dead;
   }
 }
 
