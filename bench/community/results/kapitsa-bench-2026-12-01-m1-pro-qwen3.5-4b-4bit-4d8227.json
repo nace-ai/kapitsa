@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "kind": "kapitsa-bench",
+  "mode": "full",
+  "time_utc": "2026-12-01T16:39:46Z",
+  "kapitsa": {
+    "version": "0.2.40",
+    "commit": "d1861ef"
+  },
+  "mac": {
+    "identifier": "MacBookPro18,3",
+    "name": "MacBook Pro (14-inch, 2021)",
+    "year": 2021,
+    "chip": "Apple M1 Pro",
+    "cpu_cores": 8,
+    "gpu_cores": 14,
+    "memory_gb": 16,
+    "macos": "27.0",
+    "macos_build": "26A5388g"
+  },
+  "model": {
+    "name": "qwen3.5-4b",
+    "title": "Qwen3.5-4B",
+    "variant": "4bit",
+    "precision": "4-bit",
+    "catalog": true,
+    "revision": "9f7d327",
+    "decoding": "KFlash",
+    "decoding_detail": "KFlash speculative decoding (DFlash2 lattice, tree verify), KFlash (DFlash2)",
+    "drafter": "z-lab/Qwen3.5-4B-DFlash@9a1996c",
+    "drafter_kind": "DFlash",
+    "drafter_source": "dflash2",
+    "drafter_reason": "found in the model's folder"
+  },
+  "protocol": {
+    "corpus_sha256": "58a7756fd94fc48a7b7306d330b2c44663bdf22faa943f82430966c2878081b2",
+    "decode_tokens": 512,
+    "decode_runs": 5,
+    "greedy_runs": 5,
+    "sizes": [
+      4000,
+      16000
+    ],
+    "temperature": 0.6
+  },
+  "results": {
+    "decode": {
+      "median_tps": 97.14,
+      "runs_tps": [
+        97.14,
+        83.97,
+        94.52,
+        117.08,
+        126.18
+      ],
+      "median_accepted_draft_tps": 70.01,
+      "median_accepted_draft_share": 0.7207
+    },
+    "decode_greedy": {
+      "median_tps": 102.2,
+      "runs_tps": [
+        102.65,
+        101.03,
+        102.2,
+        101.78,
+        102.9
+      ],
+      "median_accepted_draft_tps": 74.46,
+      "median_accepted_draft_share": 0.7285
+    },
+    "prefill": [
+      {
+        "size": 4000,
+        "prompt_tokens": 4134,
+        "ttft_s": 5.0975,
+        "tps": 811.0,
+        "followup_s": [
+          0.1041,
+          0.1375,
+          0.1036
+        ],
+        "followup_median_s": 0.1041,
+        "followup_suffix_tps": 196.4
+      },
+      {
+        "size": 16000,
+        "prompt_tokens": 16285,
+        "ttft_s": 24.3063,
+        "tps": 670.0,
+        "followup_s": [
+          0.1484,
+          0.1651,
+          0.1286
+        ],
+        "followup_median_s": 0.1484,
+        "followup_suffix_tps": 155.5
+      }
+    ],
+    "tool_calls": "pass",
+    "peak_memory_gb": 4.91
+  },
+  "conditions": {
+    "power_source": "ac",
+    "power_mode": "automatic",
+    "low_power_mode": false,
+    "thermal_state": "nominal",
+    "swapouts": 0,
+    "gpu_quiet_wait_s": 18.1,
+    "gpu_other_mean_pct": 0.0,
+    "gpu_other_max_pct": 0.0,
+    "gpu_ambient_mean_pct": 0.0,
+    "gpu_users": [],
+    "contention": []
+  },
+  "flags": [],
+  "invalid": []
+}
