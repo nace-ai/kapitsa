@@ -6,6 +6,7 @@
 // times, the peak memory, the tool check, and the conditions in brief (the phases other apps disturbed, the swap, the
 // thermal state, the power), with the harness's flags.
 #include "bench/bench.h"
+#include "loader/weight_files.h"
 
 #include <algorithm>
 #include <cmath>
@@ -62,7 +63,7 @@ std::string folder_precision(const std::string& dir, std::string* quant) {
     std::vector<std::string> files;
     while (dirent* e = readdir(d)) {
       const std::string n = e->d_name;
-      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) files.push_back(n);
+      if (is_safetensors_name(n)) files.push_back(n);
     }
     closedir(d);
     for (const std::string& f : files) {

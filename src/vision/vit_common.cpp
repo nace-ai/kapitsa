@@ -1,5 +1,6 @@
 // What the image encoders' towers share on the GPU (see vit_common.h).
 #include "vision/vit_common.h"
+#include "loader/weight_files.h"
 #include "model/kparams.h"
 #include "util/bf16.h"
 #include "util/log.h"
@@ -47,7 +48,7 @@ std::vector<std::string> vit_tensor_names(const std::string& dir) {
   if (DIR* d = opendir(dir.c_str())) {  // single-file models: the headers
     while (dirent* e = readdir(d)) {
       const std::string n = e->d_name;
-      if (n.size() <= 12 || n.compare(n.size() - 12, 12, ".safetensors") != 0) continue;
+      if (!is_safetensors_name(n)) continue;
       std::ifstream f(dir + "/" + n, std::ios::binary);
       uint64_t len = 0;
       if (!f.read(reinterpret_cast<char*>(&len), 8) || len > (256u << 20)) continue;
