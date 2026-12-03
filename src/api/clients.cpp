@@ -10,8 +10,8 @@ namespace ni::api {
 using ojson = nlohmann::ordered_json;
 
 bool known_agent(const std::string& name) {
-  return name == "claude" || name == "codex" || name == "opencode" || name == "pi" || name == "hermes" ||
-         name == "aider" || name == "goose" || name == "copilot";
+  return name == "claude" || name == "codex" || name == "opencode" || name == "pi" || name == "omp" ||
+         name == "hermes" || name == "aider" || name == "goose" || name == "copilot";
 }
 
 std::string agent_install_hint(const std::string& name) {
@@ -27,6 +27,9 @@ std::string agent_install_hint(const std::string& name) {
   if (name == "pi")
     return "Pi is not installed (no `pi` on the PATH). Install it:\n"
            "  npm install -g @earendil-works/pi-coding-agent";
+  if (name == "omp")
+    return "omp (Oh My Pi) is not installed (no `omp` on the PATH). Install it:\n"
+           "  bun install -g @oh-my-pi/pi-coding-agent";
   if (name == "hermes")
     return "Hermes is not installed (no `hermes` on the PATH). Install it:\n"
            "  curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash";
@@ -182,6 +185,16 @@ AgentLaunch opencode(const std::string& path, const AgentServer& s, const std::v
   return l;
 }
 
+// The server, for a provider extension that reads it from the environment (Pi's, omp's): <p>BASE_URL, <p>MODEL,
+// <p>CONTEXT, <p>MODELS (the served model first, then every other one a server started with --allow-switch loads, each
+// with its context) and KAPITSA_API_KEY
+std::vector<std::pair<std::string, std::string>> extension_env(const std::string& p, const AgentServer& s) {
+  ojson models = ojson::array({{{"id", s.model}, {"context", s.context}}});
+  for (const auto& [id, context] : s.switch_to) models.push_back({{"id", id}, {"context", context}});
+  return {{"KAPITSA_API_KEY", s.api_key.empty() ? "kapitsa" : s.api_key}, {p + "BASE_URL", s.base_url},
+          {p + "MODEL", s.model}, {p + "CONTEXT", std::to_string(s.context)}, {p + "MODELS", models.dump()}};
+}
+
 // Pi's provider for the server: an extension that `kapitsa pi` loads for that run (pi -e), so nothing in ~/.pi
 // changes. It reads the server from the environment, so the file stays the same and runs on other ports do not race.
 // Its models: the one served and, on a server `kapitsa pi` started (--allow-switch), every other downloaded one, each
@@ -228,17 +241,68 @@ AgentLaunch pi(const std::string& path, const AgentServer& s, const std::vector<
   AgentLaunch l;
   const std::string ext = (dir.empty() ? std::string(".") : dir) + "/pi-kapitsa.js";
   l.files = {{ext, kPiExtension}};
-  l.set = {{"KAPITSA_API_KEY", s.api_key.empty() ? "kapitsa" : s.api_key},
-           {"KAPITSA_PI_BASE_URL", s.base_url},
-           {"KAPITSA_PI_MODEL", s.model},
-           {"KAPITSA_PI_CONTEXT", std::to_string(s.context)}};
-  ojson models = ojson::array({{{"id", s.model}, {"context", s.context}}});
-  for (const auto& [id, context] : s.switch_to) models.push_back({{"id", id}, {"context", context}});
-  l.set.push_back({"KAPITSA_PI_MODELS", models.dump()});
+  l.set = extension_env("KAPITSA_PI_", s);
   if (!s.switch_to.empty())
     l.notes.push_back("Pi lists the other downloaded models too: picking one (/model) loads it in place of " + s.model +
                       ", which takes a moment.");
   l.argv = {path, "-e", ext, "--provider", "kapitsa", "--model", s.model};
+  l.argv.insert(l.argv.end(), args.begin(), args.end());
+  return l;
+}
+
+// omp's (Oh My Pi, a fork of Pi) provider for the server: an extension that `kapitsa omp` loads for that run (omp -e),
+// as Pi's, so nothing in ~/.omp changes. omp names its options differently: adaptive thinking comes from the model's
+// thinking mode, and a thinking block without a signature (a turn cut short) goes back as thinking only with
+// replayUnsignedThinking (else as text, which the server's cached prompt does not hold).
+const char* const kOmpExtension = R"JS(// Kapitsa as a provider for omp, written by `kapitsa omp`, which loads it for one run (omp -e): the server it
+// started or found, from the environment it gives omp (KAPITSA_OMP_BASE_URL, KAPITSA_OMP_MODEL, KAPITSA_OMP_CONTEXT,
+// KAPITSA_API_KEY; KAPITSA_OMP_MODELS: every model the server serves or switches to, [{"id", "context"}], the served
+// one first).
+export default function (omp) {
+  const env = process.env;
+  if (!env.KAPITSA_OMP_BASE_URL || !env.KAPITSA_OMP_MODEL) return;
+  let list = [{ id: env.KAPITSA_OMP_MODEL, context: env.KAPITSA_OMP_CONTEXT }];
+  try {
+    const all = JSON.parse(env.KAPITSA_OMP_MODELS || "[]");
+    if (Array.isArray(all) && all.length) list = all;
+  } catch {}
+  omp.registerProvider("kapitsa", {
+    baseUrl: env.KAPITSA_OMP_BASE_URL,
+    api: "anthropic-messages",
+    apiKey: "KAPITSA_API_KEY",  // the name of the environment variable that holds it
+    models: list.map((m) => {
+      const context = Number(m.context) || 32768;
+      return {
+        id: m.id,
+        name: m.id + " (Kapitsa)",
+        reasoning: true,
+        // adaptive thinking with output_config.effort, which the server maps; thinking off sends no thinking
+        thinking: { mode: "anthropic-adaptive", efforts: ["low", "medium", "high", "xhigh", "max"] },
+        input: ["text", "image"],
+        contextWindow: context,
+        // omp fits max_tokens to the room the prompt leaves: the window is the ceiling
+        maxTokens: context,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        compat: { replayUnsignedThinking: true },
+      };
+    }),
+  });
+}
+)JS";
+
+AgentLaunch omp(const std::string& path, const AgentServer& s, const std::vector<std::string>& args,
+                const std::string& dir) {
+  AgentLaunch l;
+  const std::string ext = (dir.empty() ? std::string(".") : dir) + "/omp-kapitsa.js";
+  l.files = {{ext, kOmpExtension}};
+  l.set = extension_env("KAPITSA_OMP_", s);
+  if (!s.switch_to.empty())
+    l.notes.push_back("omp lists the other downloaded models too: picking one (/model) loads it in place of " +
+                      s.model + ", which takes a moment.");
+  // --models, not --model: omp resolves a --model with a ':' in it (qwen3.6-35b-a3b:6bit) before it loads extensions,
+  // and fails; --models is resolved after them, and the session starts on its first model. It also limits Ctrl+P's
+  // cycling to that model.
+  l.argv = {path, "-e", ext, "--models", "kapitsa/" + s.model};
   l.argv.insert(l.argv.end(), args.begin(), args.end());
   return l;
 }
@@ -338,6 +402,7 @@ AgentLaunch agent_launch(const std::string& name, const std::string& path, const
   if (name == "codex") return codex(path, s, args);
   if (name == "opencode") return opencode(path, s, args, env, major);
   if (name == "pi") return pi(path, s, args, dir);
+  if (name == "omp") return omp(path, s, args, dir);
   if (name == "hermes") return hermes(path, s, args);
   if (name == "aider") return aider(path, s, args);
   if (name == "copilot") return copilot(path, s, args, env);

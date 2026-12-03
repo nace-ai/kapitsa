@@ -949,6 +949,21 @@ void clients() {
             q.files[0].second.find("KAPITSA_PI_MODELS") != std::string::npos,
         "pi: a server started with --allow-switch: Pi lists every downloaded model, the served one first");
 
+  // omp: Pi's extension in omp's terms, the model through --models (a ':' in a --model fails before extensions load)
+  AgentLaunch om = agent_launch("omp", "/bin/omp", sw, {"-p", "hi"}, {}, -1, "/k/agents");
+  check(known_agent("omp") &&
+            om.argv == std::vector<std::string>{"/bin/omp", "-e", "/k/agents/omp-kapitsa.js", "--models",
+                                                "kapitsa/qwen3.6-35b-a3b:6bit", "-p", "hi"} &&
+            has(om, "KAPITSA_OMP_BASE_URL", "http://127.0.0.1:8000") &&
+            has(om, "KAPITSA_OMP_MODEL", "qwen3.6-35b-a3b:6bit") && has(om, "KAPITSA_OMP_CONTEXT", "131072") &&
+            has(om, "KAPITSA_OMP_MODELS", R"([{"id":"qwen3.6-35b-a3b:6bit","context":131072},)"
+                                          R"({"id":"flint:4bit","context":65536},{"id":"qwen3.8-27b:4bit","context":262144}])") &&
+            has(om, "KAPITSA_API_KEY", "kapitsa") && om.notes.size() == 1 && om.files.size() == 1 &&
+            om.files[0].first == "/k/agents/omp-kapitsa.js" &&
+            om.files[0].second.find("replayUnsignedThinking: true") != std::string::npos &&
+            om.files[0].second.find("mode: \"anthropic-adaptive\"") != std::string::npos,
+        "omp: its provider as an extension for the run (omp -e), the served model first through --models");
+
   // hermes: OPENAI_BASE_URL and OPENAI_API_KEY for the openai-api provider, --provider and -m on the CLI
   AgentLaunch h = agent_launch("hermes", "/bin/hermes", s, {"--yolo"}, {}, -1);
   check(has(h, "OPENAI_API_KEY", "kapitsa") && has(h, "OPENAI_BASE_URL", "http://127.0.0.1:8000/v1"),
