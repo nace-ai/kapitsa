@@ -124,8 +124,13 @@ class Qwen4Exp : public Qwen35 {
   void save(Encoder& e, const Seq& s, Checkpoint& c, int pos) override;
   void restore(Encoder& e, Seq& s, const Checkpoint& c) override;
   void set_rope_positions(Seq& s, int n, const std::vector<vision::ImageSpan>& spans) override;
-  // not on the SSD prefix cache yet: its indexer keys and n-gram window are state Qwen35's layout does not name
-  std::string disk_format() const override { return ""; }
+  // not on the SSD prefix cache on multi-Mac --split (partial layers across hosts)
+  std::string disk_format() const override;
+  void disk_rows(const Seq& s, bool mtp, std::vector<KvRows>& out) const override;
+  void disk_state(const Seq& s, const Checkpoint* c, std::vector<Buffer>& out) const override;
+  void disk_restored(Seq& s) override {
+    if (pend_.s == &s) pend_ = Pending{};
+  }
   bool copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) override;
 
   // ---- passes ----
