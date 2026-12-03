@@ -31,6 +31,7 @@ struct LiliSeq {
   Buffer anchor;          // fp32 [kAnchors][H]: projected context features; slot = position % kAnchors
   int ctx = 0;            // committed context positions [0, ctx)
   int hi = 0;             // one past the highest position written since the reset: the ring holds [hi - window, hi)
+  int valid_lo = 0;       // lowest position whose ring entry is valid (> 0 after restoring a prefix without a ring)
   // Batched decode (NhDrafter::stage_init): the target captures of rows not yet committed, positions ctx ..
   // ctx + staged - 1, fp32 [8][n_slots * H]; the hook a batched verify writes them with (by row)
   Buffer stage;
@@ -57,10 +58,10 @@ class LiliCorr : public NhDrafter {
   const char* name() const override { return "LiLiCorr"; }
   int window() const override { return cfg_.window; }
   std::unique_ptr<LiliSeq> new_seq() override;
-  static void reset(LiliSeq& d) { d.ctx = d.hi = 0; }
+  static void reset(LiliSeq& d) { d.ctx = d.hi = d.valid_lo = 0; }
   // prefix reuse: context back to pos (ring entries of positions >= pos are dead; the draft reads
-  // [max(pos - window, hi - window), pos))
-  static void rewind(LiliSeq& d, int pos) { d.ctx = pos; }
+  // [max(pos - window, hi - window, valid_lo), pos))
+  static void rewind(LiliSeq& d, int pos) { NhDrafter::rewind(d, pos); }
   void encode_copy(Encoder& e, const LiliSeq& src, LiliSeq& dst) override;
 
   // ---- context ----

@@ -373,6 +373,7 @@ void DSpark::encode_copy(Encoder& e, const LiliSeq& src, LiliSeq& dst) {
   }
   dst.ctx = src.ctx;
   dst.hi = src.hi;
+  dst.valid_lo = src.valid_lo;
 }
 
 // ---- context ----
@@ -517,7 +518,8 @@ void DSpark::encode_draft(Encoder& e, Seq& s, LiliSeq& d, int P) {
 // rows' K/V (the GEMMs' rows are independent; the ring takes the accepted ones), the drafting pass from the anchor.
 void DSpark::encode_draft_chained(Encoder& e, Seq& s, LiliSeq& d, int P) {
   if (d.ctx != P) fatal("DSpark: chained drafting behind a verify at %d with context %d", P, d.ctx);
-  const CycP cp{uint32_t(P),     uint32_t(d.hi),  uint32_t(window_),  uint32_t(H_), uint32_t(hq_), uint32_t(hkv_),
+  const uint32_t hi = uint32_t(std::max(d.hi, d.valid_lo > 0 ? d.valid_lo + window_ : 0));
+  const CycP cp{uint32_t(P),     hi,              uint32_t(window_),  uint32_t(H_), uint32_t(hq_), uint32_t(hkv_),
                 kB,              kB - 1,          uint32_t(K_),       uint32_t(rank_), kAttnSplit, dl_[0].qkv.N,
                 eps_,            theta_,          1.0f / std::sqrt(128.0f), w2_.gs};
   e.use(pipe("nh_dsp_cycle"));
@@ -546,8 +548,8 @@ void DSpark::enc_draft(Encoder& e, Seq& s, LiliSeq& d, int P, bool chained, bool
     gemm_q8(e, L.qkv, xh_, q_, R, 0);  // q|k|v [R][(Hq + 2 Hkv) 128]
     // the block attention (q / k norm + RoPE inside): the context in kAttnSplit pieces, then the pieces with the
     // block's keys and the sinks, into half rows for o
-    const AttnP ap{uint32_t(P), uint32_t(std::max({0, P - window_, d.hi - window_})), uint32_t(window_), uint32_t(hq_),
-                   uint32_t(hkv_), B, kAttnSplit, L.qkv.N, 1.0f / std::sqrt(128.0f), eps_, theta_};
+    const AttnP ap{uint32_t(P), uint32_t(std::max({0, P - window_, d.hi - window_, d.valid_lo})), uint32_t(window_),
+                   uint32_t(hq_), uint32_t(hkv_), B, kAttnSplit, L.qkv.N, 1.0f / std::sqrt(128.0f), eps_, theta_};
     if (l == 0) {  // the block's RoPE table (positions P..P+7), for every layer
       e.use(pipe("nh_dsp_rope_tab"));
       e.buf(0, rope_);
