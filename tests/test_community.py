@@ -170,6 +170,30 @@ def prompts(r, sizes):
         p.update(prompt_tokens=n, tps=round(n / p["ttft_s"], 1))
 
 
+# src/bench/protocol.cpp reference_prompt_tokens("hy4"), not the Qwen fallback (kapitsa#1473).
+for mode, source, counts in (("full", full, (4175, 16065)), ("quick", quick, (4175,))):
+    hy4 = copy.deepcopy(source)
+    hy4["model"].update(name="hy4-flash", title=cat["hy4-flash"]["title"], variant="4bit",
+                        precision=cat["hy4-flash"]["variants"]["4bit"])
+    prompts(hy4, counts)
+    e = cc.check_result(hy4, cat, macs, versions)[0]
+    check(not e, f"Hy4's {mode} prompts pass against its runtime reference", str(e))
+    r = copy.deepcopy(hy4)
+    prompts(r, (4133, 16286))
+    e = cc.check_result(r, cat, macs, versions)[0]
+    check(any("not within 1% of 4175" in x for x in e), f"refused: Hy4 {mode} with Qwen's prompt sizes", str(e))
+    for i, count in enumerate(counts):
+        for sign in (-1, 1):
+            for delta, accepted in ((int(count * 0.01), True), (int(count * 0.01) + 1, False)):
+                changed = list(counts)
+                changed[i] += sign * delta
+                r = copy.deepcopy(hy4)
+                prompts(r, changed)
+                e = cc.check_result(r, cat, macs, versions)[0]
+                check((not e) == accepted, f"Hy4 {mode} {r['results']['prefill'][i]['size']}: {sign * delta:+} tokens "
+                      f"{'passes' if accepted else 'is refused'} at the 1% limit", str(e))
+
+
 flint = copy.deepcopy(full)  # what kapitsa bench writes for Flint: its prompts as Flint's own tokenizer counts them, T = 1.0
 flint["model"].update(name="flint", title=cat["flint"]["title"], variant="4bit", precision=cat["flint"]["variants"]["4bit"])
 flint["protocol"]["temperature"] = 1.0
