@@ -517,6 +517,7 @@ class Engine {
     // prompt and tools restores it however early it diverges. It has no drafter snapshot (the ring starts empty).
     bool prefix = false;
     bool temporary = false;  // an intermediate prefill checkpoint used only in this slot
+    uint8_t prod = 0;        // Nemotron-H SSD producer tag (0 unset, 1 GPU, 2 ANE, 3 mixed)
   };
   struct Slot {
     std::unique_ptr<Seq> seq;
@@ -551,6 +552,7 @@ class Engine {
     std::vector<std::pair<int32_t, uint64_t>> fills;
     uint64_t version = 0, disk_version = 0;
     bool live_ok = false;
+    uint8_t prod = 0;        // Nemotron-H SSD producer tag (0 unset, 1 GPU, 2 ANE, 3 mixed)
   };
   // A free slot for a request (nullptr: every slot is busy). `arrival`: the request's number (requests_ when it
   // arrived); mm: the prompt's images (null for text), when `prompt` holds its prefix-reuse keys; key: its
@@ -619,6 +621,8 @@ class Engine {
   bool disk_restore(Slot& slot, const pcache::Hit& hit);
   // rows [start, end) of slot were computed now (by a request or a history prefill, which is done)
   void disk_filled(Slot& slot, int start, int end);
+  // rows [0, n) of dst were copied from src (prefix reuse), so dst inherits src's compute attribution up to n
+  void disk_copied_fills(Slot& dst, const Slot& src, int n);
   std::unique_ptr<DiskPlan> disk_plan(const Slot& slot) const;
   // Writes slot i's state if it changed since it was last saved. held: the caller holds the GPU turn throughout;
   // otherwise each chunk is copied under a turn taken while the engine is idle, and the save stops when a request
@@ -715,6 +719,7 @@ class Engine {
   std::unique_ptr<DFlash2> dfl_;
   std::string dfl_dir_;              // its folder
   std::unique_ptr<NhDrafter> lili_;  // Nemotron-H: the block drafter (LiLiCorr, DSpark)
+  std::string lili_dir_;             // its folder
   // KFlash on the Nemotron-H block drafters (on dense targets; MoE targets keep the chain unless NI_KFLASH=1; src/model/kflash_budget.h): best-first trees of the drafter's
   // lattice under a measured budget instead of its walk's chain
   std::unique_ptr<KfBudget> kf_budget_;

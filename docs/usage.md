@@ -561,8 +561,8 @@ restarted) reads that state back and prefills only what follows it. `usage.promp
   `--disk-cache 16G` caps it at 16 GiB within the same rule; `--disk-cache 0` turns it off. Other models' caches that
   no server uses count against the limit too and go first; one no server has used for 14 days is removed when a server
   starts.
-- **Models.** The Qwen3.5 family (the 4B, 9B, 35B-A3B and 27B) and Qwen3.8-Flash-Next (except multi-Mac `--split`), with their draft models or the MTP head; Flint; and Dory (a state is read back only for the loop count that computed it).
-  Nemotron-H models run without it (the log says so, and so does the screen when `--disk-cache`
+- **Models.** The Qwen3.5 family (the 4B, 9B, 35B-A3B and 27B) and Qwen3.8-Flash-Next (except multi-Mac `--split`), with their draft models or the MTP head; Flint; Nemotron-H (such as Super-VL, Bolt, Lightning, and Nano); and Dory (a state is read back only for the loop count that computed it).
+  Other models and multi-Mac `--split` run without it (the log says so, and so does the screen when `--disk-cache`
   or `NI_DISK_CACHE` asks for it).
 
 The server says at start where the cache is, its limit and how many conversations it took back; each read and write

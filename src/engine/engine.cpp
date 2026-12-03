@@ -43,6 +43,11 @@
 
 namespace ni {
 
+static uint8_t merge_prod(uint8_t cur, bool split_ok, bool ane_on) {
+  const uint8_t mode = split_ok ? 2 : (ane_on ? (cur ? cur : 2) : 1);
+  return !cur ? mode : cur == mode ? cur : 3;
+}
+
 static std::string read_file(const std::string& p) {
   std::ifstream f(p);
   if (!f) return "";
@@ -591,6 +596,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
       logi("Nemotron-H: no block drafter found next to %s", opts_.model_dir.c_str());
     } else {
       lili_ = NhDrafter::open(*nh_, lp.dflash);
+      lili_dir_ = lp.dflash;
       // KFlash's one rule, as on the Qwen draft models: trees on every target (the budget picks 1 .. 8 live rows per
       // cycle; the verify runs those alone); NI_KFLASH=0 keeps the drafter's chains
       const char* kfv = getenv("NI_KFLASH");
@@ -1541,10 +1547,12 @@ void Engine::drop_slot(Slot& slot) {
   for (auto& c : slot.ckpts) {
     c.pos = -1;
     c.query = false;
+    c.prod = 0;
   }
   ++slot.gen;  // an idle history prefill for it gives up
   slot.fills.clear();
   slot.live_ok = false;
+  slot.prod = 0;
   slot.disk_version = ++slot.version;  // (nothing left to save)
 }
 
@@ -3139,13 +3147,24 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // leaves it behind (another conversation; with the loop count it was computed with), under the slot's key as it was.
   // A new conversation that took the slot for its prompt_cache_key and resumes nothing from the SSD either retires that
   // key's conversation: what the SSD has of the key goes first when room is needed (disk_replaced)
+  const bool live_cont = common > 0 && common == slot.tokens.size() && int(common) < n;
+  int donor_pos = 0;
+  if (prefix_ckpt_ && prefix_copy_ && !mmp && !live_cont && common < size_t(n))
+    for (const auto& o : slots_) {
+      if (&o == &slot || o.busy || o.seq->cap == 0) continue;
+      const size_t l = common_rows(o, keys, nullptr);
+      for (const auto& c : o.ckpts)
+        if (c.prefix && c.pos >= 64 && c.pos <= int(l) && c.pos < n && c.pos <= o.seq->cap && c.pos > donor_pos)
+          donor_pos = c.pos;
+    }
+  auto disk_tag = [&] { return dory_ ? uint32_t(loops) : nh_ ? uint32_t(model_->ane_split_on() ? 2 : 1) : 0u; };
+  const int disk_ram = reuse_start(slot, common, n);
   pcache::Hit disk_hit;
   if (disk_) {
-    const int ram = reuse_start(slot, common, n);
-    disk_hit = disk_lookup(keys, n, ram, dory_ ? uint32_t(loops) : 0, mmp);
+    disk_hit = disk_lookup(keys, n, std::max(disk_ram, donor_pos), disk_tag(), mmp);
     const bool replaced = by_key && !disk_hit;
     if (replaced) disk_replaced(slot);
-    disk_leaving(slot, disk_hit ? 0 : ram, false, replaced);
+    disk_leaving(slot, disk_hit ? 0 : disk_ram, false, replaced);
     if (disk_hit) {  // the slot's own state is not reused
       common = 0;
       slot.tokens.clear();
@@ -3234,12 +3253,38 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
          fit, used / 1e9, budget_ / 1e9, res.prompt_limit);
     return res;
   }
+  auto apply_disk_hit = [&](const pcache::Hit& hit) {
+    common = 0;
+    slot.tokens.clear();
+    slot.fills.clear();
+    for (auto& c : slot.ckpts) c.pos = -1;
+    if (disk_restore(slot, hit)) {
+      common = slot.tokens.size();
+      return true;
+    }
+    model_->reset(s);
+    slot.prod = 0;
+    return false;
+  };
   double disk_ms = 0;  // (the SSD read: its own log line, not the template's time)
   bool from_disk = false;
+  if (!disk_hit && disk_ && donor_pos > disk_ram && !live_cont) {
+    // KV reservation may have evicted the candidate donor or left another shallower than donor_pos.
+    int survivor_pos = 0;
+    for (const auto& o : slots_) {
+      if (&o == &slot || o.busy || o.seq->cap == 0) continue;
+      const size_t l = common_rows(o, keys, nullptr);
+      for (const auto& c : o.ckpts)
+        if (c.prefix && c.pos >= 64 && c.pos <= int(l) && c.pos < n && c.pos <= o.seq->cap && c.pos <= s.cap &&
+            c.pos > survivor_pos)
+          survivor_pos = c.pos;
+    }
+    if (survivor_pos < donor_pos)
+      disk_hit = disk_lookup(keys, n, std::max(disk_ram, survivor_pos), disk_tag(), mmp);
+  }
   if (disk_hit) {
     const double t_disk = now_ms();
-    if (disk_restore(slot, disk_hit)) common = slot.tokens.size(), from_disk = true;  // it is the live state now
-    else model_->reset(s);                                                           // (no tokens: the prefill starts at 0)
+    from_disk = apply_disk_hit(disk_hit);
     disk_ms = now_ms() - t_disk;
   }
   int start = 0;
@@ -3248,7 +3293,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     start = int(common);  // live state continues (an empty slot has none: it may copy a prefix checkpoint below)
     if (prefix_ckpt_ && start == pbound)
       for (auto& c : slot.ckpts)
-        if (c.prefix && c.pos != pbound) model_->save(*e, s, c, pbound);
+        if (c.prefix && c.pos != pbound) {
+          model_->save(*e, s, c, pbound);
+          c.prod = slot.prod;
+        }
   } else {
     const TurnCheckpoint* best = nullptr;
     for (auto& c : slot.ckpts)
@@ -3267,33 +3315,71 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
               c.pos > (best ? best->pos : 0) && (!donor_ck || c.pos > donor_ck->pos))
             donor_ck = &c, donor = &o;
       }
-    if (donor_ck && model_->copy_prefix(*e, *donor->seq, s, donor_ck->pos)) {
+    const bool copied = donor_ck && model_->copy_prefix(*e, *donor->seq, s, donor_ck->pos);
+    if (copied) {
       model_->restore(*e, s, *donor_ck);
+      slot.prod = donor_ck->prod;
       for (auto& c : slot.ckpts) {
         c.pos = -1;
         c.query = false;
+        c.prod = 0;
       }
       for (auto& c : slot.ckpts)
-        if (c.prefix) model_->save(*e, s, c, donor_ck->pos);
+        if (c.prefix) {
+          model_->save(*e, s, c, donor_ck->pos);
+          c.prod = slot.prod;
+        }
       start = donor_ck->pos;
+      if (disk_) disk_copied_fills(slot, *donor, start);
       if (dfl_) DFlash2::reset(*slot.dseq);
       if (lili_) NhDrafter::reset(*slot.lseq);
       logd("checkpoints: copied the prefix checkpoint at %d from slot %d to slot %d", start,
            int(donor - slots_.data()), int(&slot - slots_.data()));
-    } else if (best) {
-      model_->restore(*e, s, *best);
-      start = best->pos;
-      // the drafter ring as it was at that checkpoint (the live ring may have overwritten its window since); the
-      // prefix checkpoint has none: the ring starts empty (rewind below marks [0, start) unusable)
-      if (dfl_ && best->prefix) DFlash2::reset(*slot.dseq);
-      else if (dfl_) dfl_->encode_ring_copy(*e, *slot.dckpts[size_t(best - slot.ckpts.data())], *slot.dseq);
-      if (lili_ && best->prefix) NhDrafter::reset(*slot.lseq);
-      else if (lili_) lili_->encode_copy(*e, *slot.lckpts[size_t(best - slot.ckpts.data())], *slot.lseq);
     } else {
-      model_->reset(s);
+      bool ssd_failed = false;
+      if (donor_ck && disk_ && donor_pos > disk_ram) {
+        // copy_prefix returned false (e.g. a model without an override): retry SSD lookup without donor suppression.
+        e.reset();
+        const pcache::Hit retry = disk_lookup(keys, n, disk_ram, disk_tag(), mmp);
+        if (retry) {
+          const double t_disk = now_ms();
+          if (apply_disk_hit(retry)) {
+            from_disk = true;
+            start = int(common);
+            best = nullptr;
+          } else {
+            ssd_failed = true;
+            best = nullptr;
+          }
+          disk_ms += now_ms() - t_disk;
+        }
+        e = g.begin();
+      }
+      if (from_disk) {
+        if (prefix_ckpt_ && start == pbound)
+          for (auto& c : slot.ckpts)
+            if (c.prefix && c.pos != pbound) {
+              model_->save(*e, s, c, pbound);
+              c.prod = slot.prod;
+            }
+      } else if (!ssd_failed && best) {
+        model_->restore(*e, s, *best);
+        slot.prod = best->prod;
+        start = best->pos;
+        // the drafter ring as it was at that checkpoint (the live ring may have overwritten its window since); the
+        // prefix checkpoint has none: the ring starts empty (rewind below marks [0, start) unusable)
+        if (dfl_ && best->prefix) DFlash2::reset(*slot.dseq);
+        else if (dfl_) dfl_->encode_ring_copy(*e, *slot.dckpts[size_t(best - slot.ckpts.data())], *slot.dseq);
+        if (lili_ && best->prefix) NhDrafter::reset(*slot.lseq);
+        else if (lili_) lili_->encode_copy(*e, *slot.lckpts[size_t(best - slot.ckpts.data())], *slot.lseq);
+      } else {
+        if (!ssd_failed) model_->reset(s);
+        slot.prod = 0;
+      }
     }
     logd("checkpoints: prompt diverges at %zu of %d, %s", common, n,
-         start > 0 && (!best || start != best->pos) ? "copied from another slot"
+         from_disk ? "restored from SSD"
+         : start > 0 && (!best || start != best->pos) ? "copied from another slot"
          : best ? (std::string("restored ") + (best->prefix ? "prefix" : best->query ? "query" : "tool") + " checkpoint at " +
                  std::to_string(best->pos)).c_str()
               : "none usable, prefill from 0");
@@ -3761,7 +3847,12 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       if (boundary > p && boundary < n) {
         vpf_rows(boundary);
         q35_->encode_flush(*e, s);
-        model_->save(*e, s, *victim(), boundary);
+        TurnCheckpoint* vc = victim();
+        model_->save(*e, s, *vc, boundary);
+        if (nh_) {
+          slot.prod = merge_prod(slot.prod, false, model_->ane_split_on());
+          vc->prod = slot.prod;
+        }
       }
       vpf_rows(n);
     } else {
@@ -3774,9 +3865,11 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       mtp_e = g.begin();
       q35_->encode_mtp_prefill(*mtp_e, s, p, std::min(p + T, n - 1) - p, 0);
     }
+    bool chunk_ane = split;
     if (split) {
       wait_split(*e);
       if (!model_->ane_finish_chunk()) {
+        chunk_ane = false;
         // rerun on the GPU alone; it captures the chunk's rows for the drafter again (the hook is armed)
         e = g.begin();
         model_->restore(*e, s, *ane_ck_);
@@ -3786,6 +3879,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       }
       e = g.begin();
     }
+    if (nh_) slot.prod = merge_prod(slot.prod, chunk_ane, model_->ane_split_on());
     last_chunk_row = n - 1 - p;
     p += T;
     // A client may trim the last message before it sends the next turn. Keep an already computed
@@ -3795,9 +3889,18 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       slot.ckpts[0].temporary = true;
       slot.ckpts[0].query = false;
       model_->save(*e, s, slot.ckpts[0], p);
+      slot.ckpts[0].prod = slot.prod;
     }
-    if (p == pbound) model_->save(*e, s, *prefix_slot(), pbound);
-    if (p == boundary) model_->save(*e, s, *victim(), boundary);
+    if (p == pbound) {
+      TurnCheckpoint* pc = prefix_slot();
+      model_->save(*e, s, *pc, pbound);
+      pc->prod = slot.prod;
+    }
+    if (p == boundary) {
+      TurnCheckpoint* vc = victim();
+      model_->save(*e, s, *vc, boundary);
+      vc->prod = slot.prod;
+    }
     // DFlash2: once every prompt row is captured (a rerun included), disarm the hook and project the rows into
     // the drafter's ring: behind the trunk's command buffer, encoded while the GPU runs it (the first token
     // does not wait for it; the first drafting pass is queued after it), or in it with NI_MTP_DEFER=0
@@ -5150,7 +5253,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
   Slot* hp = &slots_[size_t(res.slot)];
   bool stolen = false;
   if (hp->gen != res.slot_gen) {
-    if (!anyslot_on || !disk_ || lili_ || dory_ || (res.images && !res.images->empty()))
+    if (!anyslot_on || !disk_ || dory_ || (res.images && !res.images->empty()))
       return logd("history: given up, another request used slot %d (use %llu, was %llu; %.0f ms after the reply, %d active, %llu requests, %llu then)", res.slot, (unsigned long long)hp->gen, (unsigned long long)res.slot_gen, now_ms() - t_reply, active_, (unsigned long long)requests_.load(), (unsigned long long)res.req_seq);
     std::vector<HistorySlotView> view;
     for (const Slot& s : slots_)
@@ -5242,7 +5345,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
   if (!best) {
     std::string have;
     for (auto& c : slot.ckpts) have += " " + std::to_string(c.pos) + (c.prefix ? "p" : c.query ? "q" : "");
-    if (!from_disk_on || !disk_ || lili_ || dory_ || !images.empty())
+    if (!from_disk_on || !disk_ || dory_ || !images.empty())
       return logd("history: no restore point to start from (n %d, common %zu, slot %zu tokens; points:%s)", n, common,
                   slot.tokens.size(), have.c_str());
     if (!model_->reserve(s, n + 64)) return;
@@ -5261,7 +5364,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
     slot.busy = true;
     ++active_;
     Hold hold{*this, slot};
-    const pcache::Hit hit = disk_lookup(k2, n, 0, 0, nullptr);
+    const pcache::Hit hit = disk_lookup(k2, n, 0, nh_ ? uint32_t(model_->ane_split_on() ? 2 : 1) : 0u, nullptr);
     if (!hit || hit.pos < 64 || hit.pos >= n || slot.gen != want_gen)
       return logd("history: no restore point to start from (n %d, common %zu, slot %zu tokens; points:%s; SSD: %s)", n,
                   common, slot.tokens.size(), have.c_str(), hit ? "too early or the slot changed" : "none");
@@ -5279,6 +5382,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
     if (!disk_restore(slot, hit)) {
       model_->reset(s);
       slot.tokens.clear();
+      slot.prod = 0;
       return logd("history: the stored conversation could not be read");
     }
     start = int(slot.tokens.size());
@@ -5299,7 +5403,10 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
   }
   Gpu& g = Gpu::get();
   auto e = g.begin();
-  if (best) model_->restore(*e, s, *best);
+  if (best) {
+    model_->restore(*e, s, *best);
+    slot.prod = best->prod;
+  }
   for (auto& c : slot.ckpts)
     if (c.pos > start) c.pos = -1;
   std::copy(t2.begin(), t2.end(), s.tokens());
@@ -5312,7 +5419,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
     dfl_->begin_prefill(n, start);
   }
   if (lili_) {
-    lili_->encode_copy(*e, *slot.lckpts[size_t(best - slot.ckpts.data())], *slot.lseq);
+    if (best) lili_->encode_copy(*e, *slot.lckpts[size_t(best - slot.ckpts.data())], *slot.lseq);
     NhDrafter::rewind(*slot.lseq, start);
     lili_->begin_prefill(n, start);
   }
@@ -5342,9 +5449,11 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
     }
     model_->encode_prefill(*e, s, p, T, sp, 0, false);
     if (spec_) q35_->encode_mtp_prefill(*e, s, p, T, 0);  // next tokens known up to t2[n]
+    bool chunk_ane = split;
     if (split) {
       wait_split(*e);
       if (!model_->ane_finish_chunk()) {
+        chunk_ane = false;
         e = g.begin();
         model_->restore(*e, s, *ane_ck_);
         model_->encode_prefill(*e, s, p, T, sp, 0, false);
@@ -5353,6 +5462,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
       }
       e = g.begin();
     }
+    if (nh_) slot.prod = merge_prod(slot.prod, chunk_ane, model_->ane_split_on());
     p += T;
     if (lili_ && p == n) {
       lili_->end_prefill();
@@ -5518,6 +5628,7 @@ DraftResult Engine::draft(const std::string& key, const std::string& after, cons
   std::unique_ptr<Encoder> e = g.begin();
   if (best) {
     model_->restore(*e, s, *best);
+    slot.prod = best->prod;
     if (dfl_) dfl_->encode_ring_copy(*e, *slot.dckpts[size_t(best - slot.ckpts.data())], *slot.dseq);
   }
   // the drafter's ring at `start` (behind it after a reply: nothing before it is then usable, as in chat())
@@ -5541,6 +5652,7 @@ DraftResult Engine::draft(const std::string& key, const std::string& after, cons
     model_->save(en, s, *uck, turn_at);
     uck->temporary = false;
     uck->query = true;
+    uck->prod = slot.prod;
     if (dfl_) dfl_->encode_ring_copy(en, *slot.dseq, *slot.dckpts[size_t(uck - slot.ckpts.data())]);
     uck = nullptr;
   };
@@ -5573,9 +5685,11 @@ DraftResult Engine::draft(const std::string& key, const std::string& after, cons
     if (dfl_) dfl_->begin_prefill(p + T, p);
     model_->encode_prefill(*e, s, p, T, sp, 0, false);
     if (spec_) q35_->encode_mtp_prefill(*e, s, p, T, 0);  // MTP history pairs: the next tokens are known up to ids[end]
+    bool chunk_ane = split;
     if (split) {
       wait_split(*e);
       if (!model_->ane_finish_chunk()) {
+        chunk_ane = false;
         e = g.begin();
         model_->restore(*e, s, *ane_ck_);
         model_->encode_prefill(*e, s, p, T, sp, 0, false);
@@ -5584,6 +5698,7 @@ DraftResult Engine::draft(const std::string& key, const std::string& after, cons
       }
       e = g.begin();
     }
+    if (nh_) slot.prod = merge_prod(slot.prod, chunk_ane, model_->ane_split_on());
     p += T;
     if (dfl_) {
       dfl_->end_prefill();

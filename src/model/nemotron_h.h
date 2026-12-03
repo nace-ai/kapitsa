@@ -133,6 +133,9 @@ class NemotronH : public Model {
   void save(Encoder& e, const Seq& s, Checkpoint& c, int pos) override;
   void restore(Encoder& e, Seq& s, const Checkpoint& c) override;
   bool copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) override;
+  std::string disk_format() const override;
+  void disk_rows(const Seq& s, bool mtp, std::vector<KvRows>& out) const override;
+  void disk_state(const Seq& s, const Checkpoint* c, std::vector<Buffer>& out) const override;
   void encode_step(Encoder& e, Seq& s, int pos, const SamplingParams& sp, uint32_t step, bool sample = true) override;
   void encode_prefill(Encoder& e, Seq& s, int pos0, int T, const SamplingParams& sp, uint32_t step, bool sample,
                       Checkpoint* snap = nullptr, int snap_row = 0) override;
@@ -140,7 +143,7 @@ class NemotronH : public Model {
   bool can_snapshot() const override { return false; }
   // GPU + Neural Engine prefill split (NI_ANE; nemotron_ane.h)
   bool ane_splits(int T) const override;
-  bool ane_split_on() const override { return ane_ != nullptr; }
+  bool ane_split_on() const override;
   bool ane_finish_chunk() override;
   void ane_abort(const std::string& why) override;
   bool grouped_passes() const override { return group_; }
