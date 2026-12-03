@@ -754,7 +754,40 @@ void Qwen4Exp::save(Encoder& e, const Seq& s, Checkpoint& c, int pos) {
 void Qwen4Exp::restore(Encoder& e, Seq& s, const Checkpoint& c) {
   Qwen35::restore(e, s, c);
   enc_copy(e, c.pconv, s.pconv);
+  if (pend_.s == &s) pend_ = Pending{};
   if (remote_) remote_->restore(s.rid, c.rid);
+}
+
+bool Qwen4Exp::copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) {
+  if (remote_ || lo_ != 0 || hi_ != cfg_.layers || n <= 0 || n > src.cap || n > dst.cap ||
+      (size_t(c4_.ix_dim) * 2) % 16 != 0)
+    return false;
+  if (pend_.s == &dst) pend_ = Pending{};
+  if (!Qwen35::copy_prefix(e, src, dst, n)) return false;
+  // Whole completed indexer blocks [0, n / ix_ratio); any partial block [n / ix_ratio * ix_ratio, n) is finished from
+  // the raw ixk[0..n) rows when the resumed suffix prefill completes that block.
+  const int nb = c4_.ix_ratio > 0 ? n / c4_.ix_ratio : 0;
+  const size_t kbytes = size_t(n) * size_t(c4_.ix_dim) * 2;
+  const size_t bbytes = size_t(nb) * size_t(c4_.ix_dim) * 4;
+  auto copy_bytes = [&](const Buffer& a, const Buffer& b, size_t bytes) {
+    if (!bytes) return;
+    const uint32_t words = uint32_t(bytes / 16);
+    e.use(pipe("copy_u32"));
+    e.buf(0, a);
+    e.buf(1, b);
+    e.val(2, words);
+    e.dispatch((words + 255) / 256, 1, 1, 256);
+  };
+  for (int i = lo_; i < hi_; ++i)
+    if (!cfg_.is_linear[size_t(i)]) {
+      copy_bytes(src.ixk[size_t(i)], dst.ixk[size_t(i)], kbytes);
+      copy_bytes(src.ixb[size_t(i)], dst.ixb[size_t(i)], bbytes);
+    }
+  if (mtp_loaded_) {
+    copy_bytes(src.mtp_ixk, dst.mtp_ixk, kbytes);
+    copy_bytes(src.mtp_ixb, dst.mtp_ixb, bbytes);
+  }
+  return true;
 }
 
 void Qwen4Exp::set_rope_positions(Seq& s, int n, const std::vector<vision::ImageSpan>& spans) {
