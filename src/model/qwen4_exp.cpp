@@ -791,6 +791,35 @@ bool Qwen4Exp::copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) {
   return true;
 }
 
+std::string Qwen4Exp::disk_format() const {
+  if (remote_ || lo_ != 0 || hi_ != cfg_.layers || c4_.ix_ratio <= 0 || 512 % c4_.ix_ratio != 0) return "";
+  char b[192];
+  snprintf(b, sizeof b, "qwen4_exp hc=%d ple=%d ngram=%d ring=%d qsa=%d:%d:%d; ",
+           c4_.hc, c4_.ple_layer, c4_.ngram, kRing, c4_.ix_heads, c4_.ix_dim, c4_.ix_ratio);
+  std::string format = std::string(b) + Qwen35::disk_format();
+  if (tattn(cfg_)) format += "; prefill: sparse attention on the matrix units";
+  if (qsa_fusable(1)) format += "; qsa: fused";
+  return format;
+}
+
+void Qwen4Exp::disk_rows(const Seq& s, bool mtp, std::vector<KvRows>& out) const {
+  Qwen35::disk_rows(s, mtp, out);
+  for (int i = lo_; i < hi_; ++i)
+    if (!cfg_.is_linear[size_t(i)]) {
+      out.push_back({s.ixk[size_t(i)], 1, size_t(c4_.ix_dim) * 2});
+      out.push_back({s.ixb[size_t(i)], 1, size_t(c4_.ix_dim) * 4, uint32_t(c4_.ix_ratio)});
+    }
+  if (mtp && mtp_loaded_) {
+    out.push_back({s.mtp_ixk, 1, size_t(c4_.ix_dim) * 2});
+    out.push_back({s.mtp_ixb, 1, size_t(c4_.ix_dim) * 4, uint32_t(c4_.ix_ratio)});
+  }
+}
+
+void Qwen4Exp::disk_state(const Seq& s, const Checkpoint* c, std::vector<Buffer>& out) const {
+  Qwen35::disk_state(s, c, out);
+  out.push_back(c ? c->pconv : s.pconv);
+}
+
 void Qwen4Exp::set_rope_positions(Seq& s, int n, const std::vector<vision::ImageSpan>& spans) {
   Qwen35::set_rope_positions(s, n, spans);
   if (remote_) remote_->rope(s.rid, s.rope_n, s.rope_delta, s.rope_n ? s.rope_pos.as<int32_t>() : nullptr);

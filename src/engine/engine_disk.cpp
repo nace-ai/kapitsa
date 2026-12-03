@@ -84,22 +84,29 @@ struct Gather {
   }
 };
 
-// rows [a, b) of every attention cache ([heads][cap][row]); rows at or past `keep` are left out (null ranges)
+// rows [a, b) of every attention cache ([heads][cap / pos_div][row]); rows at or past `keep` are left out (null ranges)
 Gather kv_rows(const std::vector<KvRows>& t, int cap, int a, int b, int keep) {
   Gather g;
-  const int in = std::clamp(keep - a, 0, b - a);
-  for (const KvRows& r : t)
+  for (const KvRows& r : t) {
+    const int div = std::max(1, int(r.pos_div));
+    const int ra = a / div, rb = b / div, rkeep = keep / div;
+    const int rcap = div > 1 ? cap / div + 1 : cap;
+    const int in = std::clamp(rkeep - ra, 0, rb - ra);
     for (int h = 0; h < r.heads; ++h) {
-      g.add(r.buf.as<uint8_t>() + (size_t(h) * size_t(cap) + size_t(a)) * r.row_bytes, size_t(in) * r.row_bytes);
-      g.add(nullptr, size_t(b - a - in) * r.row_bytes);
+      g.add(r.buf.as<uint8_t>() + (size_t(h) * size_t(rcap) + size_t(ra)) * r.row_bytes, size_t(in) * r.row_bytes);
+      g.add(nullptr, size_t(rb - ra - in) * r.row_bytes);
     }
+  }
   return g;
 }
 
 uint64_t kv_layout(const std::vector<KvRows>& t) {
   pcache::Hasher h;
   h.u64(t.size());
-  for (const KvRows& r : t) h.u64(uint64_t(r.heads)).u64(r.row_bytes);
+  for (const KvRows& r : t) {
+    h.u64(uint64_t(r.heads)).u64(r.row_bytes);
+    if (r.pos_div > 1) h.u64(r.pos_div);
+  }
   return h.done().lo;
 }
 
@@ -368,7 +375,8 @@ void Engine::disk_start() {
   if (quota == 0) return;
   const std::string fmt = model_->disk_format();
   if (fmt.empty()) {
-    logi("SSD prefix cache: off: not available for this model's states yet (the Qwen3.5-family models and Dory are)");
+    logi("SSD prefix cache: off: not available for this model's states yet (the Qwen3.5-family models, single-Mac "
+         "Flash-Next, Flint and Dory are)");
     return;
   }
   // one refused-version entry per slot (the store's write-behind skips a slot only while its own entry says so, #467)
@@ -1026,6 +1034,7 @@ bool Engine::disk_restore(Slot& slot, const pcache::Hit& hit) {
     slot.dseq->ctx = sn.dctx, slot.dseq->valid_lo = sn.dvalid;
   }
   if (d.mtp && q35_) q35_->draft_vocab_restore(s, e.vocab, e.vocab_scanned);
+  model_->disk_restored(s);
   slot.turns = std::max(slot.turns, 2);
   slot.live_ok = false;
   logi("SSD cache: read %d tokens of a stored conversation into slot %d (%.0f MB in %.0f ms)", P, idx,
