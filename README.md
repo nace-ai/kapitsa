@@ -4,7 +4,7 @@
   <img alt="Kapitsa writes 351 tok/s on Qwen3.6 35B-A3B on an M5 Max, against 138-281 for MLX, Ollama, llama.cpp, oMLX, mlx-serve and Splash." src="docs/assets/header-light.svg">
 </picture>
 
-Kapitsa is an inference engine for Apple silicon that runs Qwen, Nemotron and Recursive's Flint models locally, built for coding agents. It starts opencode, Claude Code, Codex, Pi, Hermes, aider or Goose on a local model, and serves OpenAI and Anthropic APIs.
+Kapitsa is an inference engine for Apple silicon that runs Qwen, Nemotron and Recursive's Flint models locally, built for coding agents. It starts opencode, Claude Code, Codex, Pi, omp, Hermes, aider or Goose on a local model, and serves OpenAI and Anthropic APIs.
 
 [Quickstart](#quickstart) · [What's new](#-whats-new) · [Features](#features) · [Benchmarks](#benchmarks) · [CLI](#cli) · [Models](#models) · [How KFlash works](docs/kflash.md) · [Docs](docs/usage.md) · [Xcode 26 guide](docs/xcode-guide.md) · [日本語](README.ja.md)
 
@@ -37,7 +37,7 @@ kapitsa opencode --model 35b    # also: claude, codex, pi
 ## Features
 
 - 🏆 **Fastest decode in 33 of 38 Mac and model pairs**: 351 tok/s on Qwen3.6 35B (M5 Max) ([numbers](docs/benchmarks.md), [how](docs/kflash.md))
-- 🤖 **Runs your coding agent**: `kapitsa claude`, `codex`, `opencode`, `pi`, `hermes`, `aider`, `goose`, `copilot`
+- 🤖 **Runs your coding agent**: `kapitsa claude`, `codex`, `opencode`, `pi`, `omp`, `hermes`, `aider`, `goose`, `copilot`
 - 🗄️ **Big models on small Macs**: 180B at 61 tok/s on a 48 GB M5 Pro
 - 💾 **No waiting after a restart**: a 16K follow-up starts in 0.16 s, not 17 s, on an M4 Pro ([numbers](docs/usage.md#ssd-prefix-cache))
 - 🎯 **Nace quants**: MLX and GGUF downloads for Qwen, Hy4, Inkling and DeepSeek ([quality and downloads](#nace-quants))
