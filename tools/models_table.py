@@ -236,6 +236,16 @@ def render(models, src):
         "after a catalog change run `python3 tools/models_table.py` and commit the result. For what each model is and "
         "which Mac it fits, see [Models and downloads](usage.md#models-and-downloads) and `kapitsa doctor`.",
         "",
+        "## Qwen 4",
+        "",
+        "[Qwen4-35B-A3B, MLX 4-bit](https://huggingface.co/nace-ai/Qwen4-35B-A3B-MLX-4bit) runs by repo name:",
+        "",
+        "```bash",
+        "kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit",
+        "```",
+        "",
+        "[Measured speed on M5 Pro](benchmarks.md#qwen-4).",
+        "",
         "## Default models",
         "",
         f"What `--model <alias>` downloads where it fits the Mac. Where the default variant does not fit, `pull` and "

@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "kind": "qwen4-decode-extract",
+  "source_sha256": "9879e513db9ff1edbf7228839f4830d796ce42cd636fb2d7ec82474bdfc7745c",
+  "time_utc": "2026-12-04T05:28:59Z",
+  "model": "Qwen4-35B-A3B",
+  "mac": {
+    "identifier": "Mac17,8",
+    "name": "MacBook Pro (16-inch, M5 Pro or M5 Max)",
+    "year": 2026,
+    "chip": "Apple M5 Pro",
+    "cpu_cores": 18,
+    "gpu_cores": 20,
+    "memory_gb": 48,
+    "macos": "26.5.2",
+    "macos_build": "25F84"
+  },
+  "protocol": {
+    "corpus_sha256": "58a7756fd94fc48a7b7306d330b2c44663bdf22faa943f82430966c2878081b2",
+    "decode_tokens": 512,
+    "decode_runs": 5,
+    "greedy_runs": 5,
+    "temperature": 0.6
+  },
+  "decode": {
+    "median_tps": 128.03,
+    "runs_tps": [
+      128.03,
+      131.95,
+      128.87,
+      125.05,
+      125.34
+    ],
+    "median_accepted_draft_tps": 71.48,
+    "median_accepted_draft_share": 0.5547
+  },
+  "decode_greedy": {
+    "median_tps": 132.06,
+    "runs_tps": [
+      130.92,
+      132.06,
+      134.3,
+      132.8,
+      128.84
+    ],
+    "median_accepted_draft_tps": 75.31,
+    "median_accepted_draft_share": 0.5703
+  },
+  "peak_memory_gb": 24.01,
+  "decoding": "MTP speculative decoding depth 2, KFlash (MTP)",
+  "flags": [
+    "decode: repetition loop (distinct-4-gram 0.3088)",
+    "decode: repetition loop (distinct-4-gram 0.3216)",
+    "decode: repetition loop (distinct-4-gram 0.4784)",
+    "decode_greedy: repetition loop (distinct-4-gram 0.3755)",
+    "decode_greedy: repetition loop (distinct-4-gram 0.4351)",
+    "decode_greedy: repetition loop (distinct-4-gram 0.4939)"
+  ],
+  "source_note": "Decode and whole-run peak-memory extraction. Reading phases are excluded. The executable reports stale version metadata; no source commit is inferred from it."
+}

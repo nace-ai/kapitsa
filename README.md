@@ -16,7 +16,7 @@
 kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit
 ```
 
-<!-- k396:speed-slot: the measured speed row goes here (decode and prefill tok/s, the Mac, the commit, a link to its bench/results folder). Empty until a row is measured; no speed, "first", "fastest" or comparison before then. -->
+**Writes at 128 tok/s on an M5 Pro with 48 GB RAM**, with 24.0 GB peak memory ([measured rows](bench/results/2026-12-04-m5-pro-qwen4/README.md)).
 <!-- k396:banner:end -->
 
 Kapitsa is an inference engine for Apple silicon that runs Qwen, Nemotron and Recursive's Flint models locally, built for coding agents. It starts opencode, Claude Code, Codex, Pi, Hermes, aider or Goose on a local model, and serves OpenAI and Anthropic APIs.
@@ -43,7 +43,7 @@ kapitsa opencode --model 35b    # also: claude, codex, pi
 ## 🔥 What's new
 
 <!-- k396:whatsnew:begin -->
-- [2026/12] 🚀 **Qwen 4 runs on Kapitsa**: Qwen4-35B-A3B, 35B parameters with 3B active per token and image input, under Apache 2.0 (`kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit`).
+- [2026/12] 🚀 **Qwen 4 writes at 128 tok/s on an M5 Pro**, with 24.0 GB peak memory: Qwen4-35B-A3B with image input, under Apache 2.0 ([measured rows](bench/results/2026-12-04-m5-pro-qwen4/README.md)).
 <!-- k396:whatsnew:end -->
 - [2026/11] 🐉 **Tencent's Hy4-flash runs on a 128 GB M5 Max at 36 tok/s, and still 35 tok/s at 32K context**: mlx-lm runs out of memory on the same 4-bit weights on that Mac, and on the 3.1-bit pack it decodes at 21 tok/s short and 4.4 at 32K; prefill 970 tok/s with `--profile fast` (`kapitsa serve --model hy4`, or `kapitsa opencode --model hy4`; [numbers](bench/results/2026-11-20-m5-max-hy4/README.md#against-mlx-lm), [how](docs/usage.md#other-models)).
 - [2026/11] 🎯 **Nace quants now cover Qwen, Hy4, Inkling and DeepSeek, led by Hy4-flash's lowest measured KL at 122.58 GB or smaller** ([downloads and results](#nace-quants)).
@@ -240,6 +240,14 @@ The `9b` pack is mixed 4/5-bit Nace Q4 on Macs with matrix units (M5 and newer),
 <sub>Cells name the catalog's variant labels — `4bit`, `5bit`, `6bit`, `8bit`, `bf16` and `nvfp4`, with `16gb`, `24gb` and Flash-Next's `64gb` shown as 2-bit — that `kapitsa serve <name>:<variant>` takes, the most precise one that starts on that Mac at the bottom of its working-set range: weights, drafter, activations and 8K tokens of context. † needs the top of the range, about 80% of the RAM against 69% at the bottom; — nothing starts. Flash-Next's 48 GB cell is its Q2_0 pack with the experts the budget does not hold streamed from the SSD, and Drex 2.0's Q4 and Q8 are its release builds, served by `kapitsa-systemone` ([decisions](docs/systemone.md)). The 24, 32 and 64 GB columns are `kapitsa doctor`'s plan, and so is any cell in the 16, 36, 48 and 128 GB ones that differs from the default variant those [Macs](#speed-on-each-mac) ran, usually 4-bit; `kapitsa doctor` prints the plan for this Mac.</sub>
 
 ## Speed on each Mac
+
+### Qwen 4
+
+| Model and Mac | Writing | Peak memory |
+| --- | ---: | ---: |
+| Qwen4-35B-A3B · M5 Pro, 48 GB | 128 tok/s | 24.0 GB |
+
+A 512-token answer at T 0.6, median of 5 runs on 4 December 2026. [Greedy writing and measured rows](bench/results/2026-12-04-m5-pro-qwen4/README.md).
 
 The catalog models measured on each Mac, against the engines that run them: one collapsed section per Mac, with a table for each model family. Decode is a 512-token coding answer at T 0.6 (Flint at its card's T 1.0), prefill a 4K-token prompt. Under each model's name are the weights Kapitsa ran; the other engines' weights and how each number was measured are in [docs/benchmarks.md](docs/benchmarks.md#the-readmes-tables). Flint's speed from 1K to 128K tokens of prompt on the M5 Pro, against llama.cpp: [bench/results/2026-10-24-flint-m5pro-context](bench/results/2026-10-24-flint-m5pro-context/README.md).
 

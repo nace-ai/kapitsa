@@ -14,6 +14,18 @@ where each of their numbers comes from and how it was measured.
 [M4 Pro](#m4-pro) · [M3 Pro](#m3-pro) · [M1 Pro](#m1-pro) · [Deep dives](#deep-dives) · [Run it yourself](#run-it-yourself) ·
 [Archive](#archive)
 
+## Qwen 4
+
+Qwen4-35B-A3B on a MacBook Pro with Apple M5 Pro, 20-core GPU and 48 GB RAM, measured on 4 December 2026. MTP drafting at depth 2; 512 generated tokens per run.
+
+| Measurement | Result | Protocol |
+| --- | ---: | --- |
+| Writing | 128.03 tok/s | T 0.6, median of 5 runs |
+| Greedy writing | 132.06 tok/s | T 0, median of 5 runs |
+| Peak memory | 24.01 GB | Whole-run peak |
+
+[Measured rows and run conditions](../bench/results/2026-12-04-m5-pro-qwen4/README.md). These rows measure throughput, not model quality.
+
 ## At a glance
 
 Decode is the writing speed of a 512-token coding answer at T 0.6 (Flint at its card's T 1.0; the M5 Pro's Flash-Next
