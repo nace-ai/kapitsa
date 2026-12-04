@@ -246,11 +246,41 @@ GatedRes Qwen4Exp::load_gr(const std::string& p, bool inject, const WeightStore*
   g.norm = norm32(&ws_.get(tname(p + ".hc_norm.weight")), norm1_);
   g.down = qlin(p + ".input_mix_weight_down");
   g.up = qlin(p + ".input_mix_weight_up");
-  if (inject) g.inj = qlin(p + ".block_inject_weight");
   const uint32_t SD = uint32_t(c4_.hc * cfg_.hidden), r = uint32_t(c4_.hc_rank);
+  if (inject) {
+    g.inj = qlin(p + ".block_inject_weight", false);
+    if (!g.inj && g.down.N == r + uint32_t(c4_.hc) && g.down.K == SD && g.down.q4() &&
+        g.down.w->dtype == DType::U32 && g.down.s->dtype == DType::BF16 && g.down.b->dtype == DType::BF16) {
+      // mlx-lm packs the injection as the last hc rows of the quantized down projection.
+      const uint32_t words = SD / 8, groups = SD / 64;
+      if (g.down.w->shape != std::vector<int64_t>{r + c4_.hc, words} ||
+          g.down.s->shape != std::vector<int64_t>{r + c4_.hc, groups} ||
+          g.down.b->shape != g.down.s->shape)
+        fatal("%s.input_mix_weight_down: invalid combined injection shapes", p.c_str());
+      const uint32_t* codes = g.down.w->buf.as<uint32_t>() + size_t(r) * words;
+      const uint16_t* scales = g.down.s->buf.as<uint16_t>() + size_t(r) * groups;
+      const uint16_t* biases = g.down.b->buf.as<uint16_t>() + size_t(r) * groups;
+      const size_t n = size_t(c4_.hc) * SD;
+      Buffer b = Gpu::get().alloc(n * sizeof(uint16_t), "hc_inject_bf16", /*tracked=*/false);
+      uint16_t* dst = b.as<uint16_t>();
+      for (size_t i = 0; i < n; ++i) {
+        const uint32_t q = (codes[i / 8] >> (4 * (i % 8))) & 15;
+        dst[i] = f32_to_bf16(float(q) * bf16_to_f32(scales[i / 64]) + bf16_to_f32(biases[i / 64]));
+      }
+      owned_bufs_.push_back(b);
+      owned_.push_back(Tensor{b, DType::BF16, {c4_.hc, SD}});
+      const Tensor* t = &owned_.back();
+      g.inj.w = g.inj.s = g.inj.b = t;
+      g.inj.N = uint32_t(c4_.hc);
+      g.inj.K = SD;
+      g.inj.bits = 16;
+      g.inj.gs = 64;
+      g.down.N = r;
+    }
+  }
   if (g.down.N != r || g.down.K != SD || g.up.N != SD || g.up.K != r)
     fatal("%s: unexpected hyper-connection shapes", p.c_str());
-  if (inject && (!g.inj.dense() || g.inj.N != uint32_t(c4_.hc) || g.inj.K != SD))
+  if (inject && (!g.inj || !g.inj.dense() || g.inj.N != uint32_t(c4_.hc) || g.inj.K != SD))
     fatal("%s.block_inject_weight: expected bf16 [%d, %u]", p.c_str(), c4_.hc, SD);
   return g;
 }
@@ -445,8 +475,7 @@ void Qwen4Exp::load(const std::string& dir) {
       parts.push_back({merged, "weight", "scales", "biases"});
       table_.open(parts, NgramTable::has_tensor(merged, "scales") ? NgramTable::Fmt::Affine : NgramTable::Fmt::BF16,
                   cfg_.hidden / hash_.heads);
-    } else {
-      if (!std::ifstream(file)) fatal("%s: missing (the n-gram table)", file.c_str());
+    } else if (std::ifstream(file)) {
       for (int k = 0;; ++k) {
         const std::string n = tp + "ngram_embedding.shards." + std::to_string(k);
         // the shard count from the header: the parts are listed until one is missing
@@ -456,6 +485,24 @@ void Qwen4Exp::load(const std::string& dir) {
       }
       if (parts.empty()) fatal("%s: no n-gram table shards", file.c_str());
       table_.open(parts, NgramTable::Fmt::Affine, cfg_.hidden / hash_.heads);
+    } else {
+      // mlx-lm stores one tensor per hash head inside the model's safetensors shards.
+      const std::string prefix = tp + "ngram_embedding.";
+      const SafetensorsIndex idx(dir, [&](const std::string& n) { return n.rfind(prefix, 0) != 0; });
+      const auto* first = idx.find(prefix + "0.weight");
+      if (!first) fatal("%s: missing the n-gram table", dir.c_str());
+      const bool affine = first->dtype == DType::U32;
+      for (int h = 0; h < hash_.heads; ++h) {
+        const std::string n = prefix + std::to_string(h);
+        const auto& w = idx.get(n + ".weight");
+        if (w.shape.size() != 2 || w.shape[0] != hash_.mod[size_t(h)])
+          fatal("%s.weight: does not match the n-gram head's row count", n.c_str());
+        const std::string& path = idx.path(w);
+        if (affine && (idx.path(idx.get(n + ".scales")) != path || idx.path(idx.get(n + ".biases")) != path))
+          fatal("%s: n-gram head codes and coefficients must share a file", n.c_str());
+        parts.push_back({path, n + ".weight", n + ".scales", n + ".biases"});
+      }
+      table_.open(parts, affine ? NgramTable::Fmt::Affine : NgramTable::Fmt::BF16, cfg_.hidden / hash_.heads);
     }
     if (table_.rows() < hash_.rows) fatal("qwen4_exp: the n-gram table has %lld rows, the hash needs %lld",
                                           (long long)table_.rows(), (long long)hash_.rows);
@@ -2139,6 +2186,10 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
       }
       if (stream && is_trunk_expert(name)) m.streamed += b;
       else m.weights += al;
+      if (name.find(".input_mix_weight_down.weight") != std::string::npos &&
+          v.contains("shape") && v["shape"].is_array() && v["shape"].size() == 2 &&
+          v["shape"][0] == c4.hc_rank + c4.hc)
+        m.weights += size_t(c4.hc) * c4.hc * c.hidden * sizeof(uint16_t);
       if (name.find("lm_head.") != std::string::npos) lm_head += b;
       if (name.find("embed_tokens") == std::string::npos)
         m.decode_bytes += name.find("switch_mlp") != std::string::npos ? size_t(double(b) * share) : b;
