@@ -104,6 +104,8 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk);
 // model_plan throws it (std::runtime_error) and the engine's load stops with it.
 std::string unsupported_model(const std::string& model_dir);
 bool prompt_opens_thinking(const std::string& text);  // a rendered prompt that ends inside the reasoning
+// The publisher's sampling settings (model_dir's generation_config.json) onto a request's defaults.
+void apply_publisher_sampling(const std::string& model_dir, ChatRequest& d);
 std::string validate_token_suppression(const std::string& model_dir, const std::string& suppress_tokens);
 
 // Slots when none are asked for (EngineOptions::slots 0): kAutoSlots, so that an agent's conversation and its parallel

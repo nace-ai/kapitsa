@@ -24,6 +24,7 @@
 #include "engine/engine.h"
 #include "model/qwen35.h"
 #include "model/qwen4_exp.h"
+#include "model/sampler.h"
 #include "engine/history_gate.h"
 #include "engine/think_control.h"
 #include "engine/reasoning_memory.h"
@@ -2552,6 +2553,43 @@ void prompt_opens_thinking_unit() {
   check(!prompt_opens_thinking(""), "thinking: an empty prompt does not");
 }
 
+// A family that takes the publisher's sampling settings (Qwen 4 does now, as Nemotron 3.5 and Dory do) starts a request that
+// names none from its generation_config.json; a pack without the file, or with an unreadable one, keeps ChatRequest's.
+void publisher_sampling_unit() {
+  char tmpl[] = "/tmp/kap-api-pubsampling-XXXXXX";
+  const char* root = mkdtemp(tmpl);
+  check(root != nullptr, "publisher sampling: a temporary folder");
+  if (!root) return;
+  auto pack = [&](const std::string& name, const std::string& gen) {
+    const std::string dir = std::string(root) + "/" + name;
+    mkdir(dir.c_str(), 0700);
+    if (!gen.empty())
+      if (FILE* f = fopen((dir + "/generation_config.json").c_str(), "w")) {
+        fwrite(gen.data(), 1, gen.size(), f);
+        fclose(f);
+      }
+    return dir;
+  };
+  ChatRequest base;
+  check(base.temperature == 0.6f && base.top_p == 0.95f && base.top_k == 20, "publisher sampling: ChatRequest's own defaults are 0.6 / 0.95 / 20");
+  ChatRequest d = base;
+  // Qwen4-35B-A3B's generation_config.json (nace-ai/Qwen4-35B-A3B-MLX-4bit @a285cc6)
+  apply_publisher_sampling(pack("qwen4", R"({"bos_token_id":248044,"do_sample":true,"eos_token_id":[248046,248044],"pad_token_id":248044,"temperature":1.0,"top_k":20,"top_p":0.95})"), d);
+  check(d.temperature == 1.0f && d.top_p == 0.95f && d.top_k == 20, "publisher sampling: the Qwen4-35B-A3B pack's file gives 1.0 / 0.95 / 20");
+  d = base;
+  apply_publisher_sampling(pack("notopk", R"({"temperature":0.7,"top_p":0.8})"), d);
+  check(d.temperature == 0.7f && d.top_p == 0.8f && d.top_k == omitted_top_k(0), "publisher sampling: no top_k in the file gives omitted_top_k(0)");
+  d = base;
+  apply_publisher_sampling(pack("nofile", ""), d);
+  check(d.temperature == base.temperature && d.top_p == base.top_p && d.top_k == base.top_k, "publisher sampling: no generation_config.json leaves the defaults");
+  d = base;
+  apply_publisher_sampling(pack("broken", "{not json"), d);
+  check(d.temperature == base.temperature && d.top_p == base.top_p && d.top_k == base.top_k, "publisher sampling: an unreadable file leaves the defaults");
+  d = base;
+  apply_publisher_sampling(pack("array", "[1,2]"), d);
+  check(d.temperature == base.temperature && d.top_k == base.top_k, "publisher sampling: a file that is not an object leaves the defaults");
+}
+
 void unsupported_model_unit() {
   char tmpl[] = "/tmp/kap-api-unsupported-XXXXXX";
   const char* root = mkdtemp(tmpl);
@@ -4276,6 +4314,7 @@ int main(int argc, char** argv) {
   history_gate_unit();
   kflash_lookup_unit();
   prompt_opens_thinking_unit();
+  publisher_sampling_unit();
   unsupported_model_unit();
   clover_unit();
   inkling2_unit();

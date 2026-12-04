@@ -407,14 +407,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   // the publisher's sampling settings (generation_config.json; Nemotron 3.5 and Dory: temperature 1.0, top-p 0.95, no
   // top-k). A request that leaves top_k out gets omitted_top_k() (sampler.h): the publisher's within 1..64, else 32, as
   // before kapitsa#1286, so those defaults keep their speculative loops; a request that asks for top_k 0 gets every token.
-  auto publisher_sampling = [&] {
-    auto gc = nlohmann::json::parse(read_file(opts_.model_dir + "/generation_config.json"), nullptr, false);
-    if (!gc.is_discarded() && gc.is_object()) {
-      if (gc.contains("temperature") && gc["temperature"].is_number()) defaults_.temperature = gc["temperature"];
-      if (gc.contains("top_p") && gc["top_p"].is_number()) defaults_.top_p = gc["top_p"];
-      defaults_.top_k = omitted_top_k(gc.contains("top_k") && gc["top_k"].is_number() ? gc["top_k"].get<int>() : 0);
-    }
-  };
+  auto publisher_sampling = [&] { apply_publisher_sampling(opts_.model_dir, defaults_); };
   if (Hy4Flash::is_model(opts_.model_dir)) {
     auto m = std::make_unique<Hy4Flash>(opts_.model_dir, opts_.prefill_chunk, budget_);
     q35_ = m.get();
@@ -430,6 +423,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
                                         opts_.context, opts_.slots);
     q35_ = m.get();
     model_ = std::move(m);
+    publisher_sampling();  // Qwen 4's generation_config.json: temperature 1.0, top-p 0.95, top-k 20
   } else if (Dory::is_model(opts_.model_dir)) {
     LoopKv kv = LoopKv::last_loop;
     if (!opts_.loop_kv.empty() && !parse_loop_kv(opts_.loop_kv, &kv))
@@ -963,6 +957,17 @@ bool prompt_opens_thinking(const std::string& text) {
     return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
   };
   return ends_with("<think>\n") || ends_with("<think:opensource>") || ends_with("<think>");
+}
+
+// The publisher's sampling settings from model_dir's generation_config.json onto d (temperature, top_p, top_k); d is left
+// as it is when the file is missing or not a JSON object, and a field it does not hold keeps d's. A request that leaves
+// top_k out gets omitted_top_k() (sampler.h): the publisher's within 1..64, else 32.
+void apply_publisher_sampling(const std::string& model_dir, ChatRequest& d) {
+  auto gc = nlohmann::json::parse(read_file(model_dir + "/generation_config.json"), nullptr, false);
+  if (gc.is_discarded() || !gc.is_object()) return;
+  if (gc.contains("temperature") && gc["temperature"].is_number()) d.temperature = gc["temperature"];
+  if (gc.contains("top_p") && gc["top_p"].is_number()) d.top_p = gc["top_p"];
+  d.top_k = omitted_top_k(gc.contains("top_k") && gc["top_k"].is_number() ? gc["top_k"].get<int>() : 0);
 }
 
 MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
