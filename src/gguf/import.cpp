@@ -10,7 +10,7 @@
 // enorm / hnorm = pre_fc_norm_embedding / pre_fc_norm_hidden and nextn.shared_head_norm = the head's norm.
 //
 // Recursive's Flint (arch "flint"): the tensors are Hugging Face's as they are, checked against RecursiveSI/flint-int4's
-// (unsloth's flint-UD-IQ2_XXS: norms, q / k norms, sinks (attn_sinks = softmax_offset) and router equal; q / k rows in
+// (the community flint-UD-IQ2_XXS: norms, q / k norms, sinks (attn_sinks = softmax_offset) and router equal; q / k rows in
 // Hugging Face's order, no RoPE permutation; expert e of a stacked tensor is Hugging Face's expert e); the layer kinds
 // and RoPE come from attention.sliding_window_pattern / rope_pattern, the dense layers from leading_dense_block_count.
 #include "gguf/import.h"
@@ -48,7 +48,7 @@
 #include <utility>
 
 #ifndef KAPITSA_VERSION
-#define KAPITSA_VERSION "0.2.40"
+#define KAPITSA_VERSION "0.2.41"
 #endif
 
 namespace ni::gguf {
@@ -452,7 +452,7 @@ uint64_t row_bytes_of(const Tensor& t, uint64_t K) {
 
 struct Plan {
   Hp hp;
-  // A mostly 4-bit-or-better file (unsloth's UD mixes) with some 1-3-bit tensors: those take the file's majority
+  // A mostly 4-bit-or-better file (community UD mixes) with some 1-3-bit tensors: those take the file's majority
   // format, so a layer keeps one format (and no tensor drops below the rest of the model).
   bool follow = false;
   Cls major = kCF;      // the class holding most of the trunk's linear weights
@@ -711,7 +711,7 @@ struct Builder {
       return;
     }
     // trunk, routed experts in IQ2_XXS / IQ2_S / IQ3_S: kept as stored (src/kernels/wfmt_iq.metal reads the blocks; a
-    // GGUF's IQ2_XXS experts converted to 3-bit group 64 took 1.7x their bytes, which put Qwen3.6-35B-A3B's unsloth
+    // GGUF's IQ2_XXS experts converted to 3-bit group 64 took 1.7x their bytes, which put Qwen3.6-35B-A3B's community
     // UD-IQ2_XXS at 15 GB instead of 11). Gate and up of one type, in tensors of their own; shapes the kernels take.
     // IQ3_XXS and IQ1_S experts too with KAPITSA_IMPORT_IQ_NEW=1; by default they are still converted, until a Qwen file
     // of them has been compared kept against converted (their kernels are checked on synthetic and Flint's blocks).
@@ -812,7 +812,7 @@ struct Builder {
   // Flint: Recursive's MLX names (model/flint.cpp). Every linear in 4-bit group 64, the format Flint's kernels run (its
   // shared expert too: the IQ kernels' _s4 forms; Recursive's export has it in 4 bits), but the LM head in 6 bits (its
   // qmvf_b6 matvec) and the embedding in 3 (the file's Q3_K), the router as stored (bf16), the routed experts as stored
-  // (IQ blocks): 11.73 GB for unsloth's UD-IQ2_XXS, which a 16 GB Mac's 12.2 GB budget holds with one 8K-token
+  // (IQ blocks): 11.73 GB for the community UD-IQ2_XXS, which a 16 GB Mac's 12.2 GB budget holds with one 8K-token
   // conversation (engine.cpp, fits_small). Against llama.cpp on the file itself (CPU, 192 decode rows), all in 4 bits
   // cost KL 0.29 and +0.15 nats a token; of that, the head kept as stored took back 0.15 and 0.09 (6 bits here: 0.23 and
   // +0.094), the attention 0.13 and 0.04, the shared expert 0.03; the 3-bit embedding adds 0.006 nats.
@@ -877,7 +877,7 @@ struct Builder {
       if (!iq_gpu_type(g->type) || u->type != g->type || !iq_gpu_type(d->type))
         throw Error(base_name(F.parts()[0]) + " stores layer " + std::to_string(i) + "'s routed experts as " +
                     type_name(g->type) + " / " + type_name(d->type) + ": Kapitsa imports Flint GGUFs whose experts are "
-                    "in llama.cpp's IQ1_S, IQ2_XXS, IQ2_S, IQ3_XXS or IQ3_S blocks (unsloth's UD-IQ files), or all in "
+                    "in llama.cpp's IQ1_S, IQ2_XXS, IQ2_S, IQ3_XXS or IQ3_S blocks (UD-IQ files), or all in "
                     "Q8_0 / Q6_K (imported in 8 bits); flint:4bit is Recursive's 4-bit model.");
       for (auto [t, n, N, K] : {std::tuple{g, "gate_proj", I, H}, {u, "up_proj", I, H}, {d, "down_proj", H, I}}) {
         Lin& L = linear(F, t, out + "mlp.switch_mlp." + n, E * N, K, iq_fmt(t->type));
@@ -1471,7 +1471,7 @@ json source_id(const File& f, const File* mtp) {
 }
 
 // mtp-*.gguf beside the file (or in an MTP/ folder beside it) of the same model: the one llama.cpp's converter
-// writes with --mtp, as ggml-org, bartowski and unsloth publish it.
+// writes with --mtp, as community GGUF repos publish it.
 std::string find_mtp_file(const File& f, const Hp& h) {
   const std::string dir = dir_name(f.parts()[0]);
   std::vector<std::string> found;

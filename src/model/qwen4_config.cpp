@@ -46,6 +46,7 @@ struct QwenType {
 };
 constexpr QwenType kQwenTypes[] = {
     {"qwen4_exp", "qwen4_exp_text", QwenLayout::qwen4exp},
+    {"qwen4_moe", "qwen4_moe_text", QwenLayout::qwen4exp},  // Qwen4-35B-A3B: Flash-Next's tensors and settings, smaller
     {"qwen3_5", "qwen3_5_text", QwenLayout::qwen35},
     {"qwen3_5_moe", "qwen3_5_moe_text", QwenLayout::qwen35},
 };

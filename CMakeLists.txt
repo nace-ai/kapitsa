@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "")
 project(nace_infer LANGUAGES C CXX OBJCXX)
 
-set(KAPITSA_VERSION "0.2.40")
+set(KAPITSA_VERSION "0.2.41")
 if(NOT DEFINED KAPITSA_GIT)  # packaging/release/build.sh passes the commit it exported
   execute_process(COMMAND git -C ${CMAKE_SOURCE_DIR} rev-parse --short HEAD OUTPUT_VARIABLE KAPITSA_GIT
                   OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
@@ -150,6 +150,8 @@ target_include_directories(ink2_gguf_test PRIVATE src third_party)
 add_test(NAME ink2_gguf_test COMMAND ink2_gguf_test)
 add_executable(gemm_slices_test tests/gemm_slices_test.cpp)  # src/model/gemm_slices.h: row slices of a GEMM
 target_include_directories(gemm_slices_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_executable(weight_files_test tests/weight_files_test.cpp)  # src/loader/weight_files.h: which folder entries are weight files
+target_include_directories(weight_files_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(kv_grow_test tests/kv_grow_test.cpp)  # src/model/kv_grow.h: how far a KV cache grows in the budget
 target_include_directories(kv_grow_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(device_profile_test tests/device_profile_test.cpp src/engine/device_profile.cpp src/ane/default_share.cpp)
@@ -171,6 +173,7 @@ add_test(NAME nh_quant_q8_test COMMAND nh_quant_q8_test)
 set_tests_properties(nh_quant_q8_test PROPERTIES TIMEOUT 30)
 add_test(NAME gemm_slices_test COMMAND gemm_slices_test)
 add_test(NAME kv_grow_test COMMAND kv_grow_test)
+add_test(NAME weight_files_test COMMAND weight_files_test)
 add_test(NAME device_profile_test COMMAND device_profile_test)
 add_test(NAME catalog_profile_test COMMAND catalog_profile_test)
 add_test(NAME slot_policy_test COMMAND slot_policy_test)

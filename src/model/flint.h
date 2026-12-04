@@ -4,7 +4,7 @@
 // per-head q / k RMSNorm, a learned sink logit per head; sliding-window layers (513 positions, a row's own included) with
 // RoPE, and full-attention layers without positional encoding (the first two, every fourth after them, the last).
 // Checkpoints: MLX safetensors, affine 4-bit group-64 projections and experts, an 8-bit embedding, the router in bf16
-// (Recursive's flint-int4); or a GGUF import (`kapitsa import`, src/gguf/import.cpp: unsloth's flint-UD-IQ2_XXS) with
+// (Recursive's flint-int4); or a GGUF import (`kapitsa import`, src/gguf/import.cpp: the community flint-UD-IQ2_XXS) with
 // the routed experts in llama.cpp's IQ blocks as stored, run on src/kernels/wfmt_iq.metal's kernels, and the rest in
 // 4-bit group 64. Higher-precision packs: 8-bit group-64 routed experts with an 8-bit shared expert (a Q8_0 / Q6_K GGUF's
 // import, an MLX 8-bit export), or 4-bit routed experts beside an 8-bit shared expert (MLX mixed 4/8-bit), on

@@ -1,4 +1,5 @@
 #include "util/load_threads.h"
+#include "loader/weight_files.h"
 #include "loader/safetensors.h"
 #include "loader/load_stop.h"
 #include "util/log.h"
@@ -156,7 +157,7 @@ void WeightStore::open_dir(const std::string& dir, const Filter& keep, const Fil
   std::vector<std::string> files;
   while (dirent* e = readdir(d.get())) {
     std::string n = e->d_name;
-    if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && (!file_filter || file_filter(n)))
+    if (is_safetensors_name(n) && (!file_filter || file_filter(n)))
       files.push_back(dir + "/" + n);
   }
   d.reset();
@@ -300,7 +301,7 @@ SafetensorsIndex::SafetensorsIndex(const std::string& dir, const std::function<b
   if (!d) fatal("cannot open model dir %s", dir.c_str());
   while (dirent* e = readdir(d.get())) {
     std::string n = e->d_name;
-    if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") paths_.push_back(dir + "/" + n);
+    if (is_safetensors_name(n)) paths_.push_back(dir + "/" + n);
   }
   d.reset();
   std::sort(paths_.begin(), paths_.end());

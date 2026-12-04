@@ -295,6 +295,11 @@ re-run, so commit the new run under a new label, or say in the subject that the 
 value (README, docs/usage.md, docs/benchmarks.md, `tests/`, the catalog in `src/hub/catalog.cpp`) and update every copy. A catalog change also regenerates
 `docs/models.md` (`python3 tools/models_table.py`); CI fails on a stale one.
 
+**No quant providers in prose** (Alish, 4 Dec 2026). README, docs, comments, labels and notes never name who published a
+third-party quant (say "community GGUF" or "2-bit GGUF"). The only exception is an exact source repo id that code or the
+catalog downloads from (`src/hub/catalog.cpp`, `docs/models.md`, a harness `model_path`, a test's pinned file); recorded
+results under `bench/` stay as they are.
+
 **A test fix is proved by running the test's own file, not by a script that copies its logic.** A standalone repro of one
 `check()` plus one `stop()` showed the guard working, but the real `tests/test_engine_page.mjs` with a stand-in that never
 starts still stalls before its summary line (12 Nov 2026, #1214/#1215): the harness has a dozen sections and something in

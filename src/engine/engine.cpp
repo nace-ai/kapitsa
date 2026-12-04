@@ -652,11 +652,10 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     if ((v = getenv("NI_FLINT_SELF_MIN")) && *v) flint_self_min_ = std::max(0, atoi(v));
   }
 
-  // NI_PREFIX_CKPT=0: no prefix checkpoint. Not with LiLiCorr / KFlash drafters (their context has no rewind to an
-  // empty ring).
+  // NI_PREFIX_CKPT=0: no prefix checkpoint.
   {
     const char* v = getenv("NI_PREFIX_CKPT");
-    prefix_ckpt_ = !(v && v[0] == '0' && v[1] == 0) && !lili_;
+    prefix_ckpt_ = !(v && v[0] == '0' && v[1] == 0);
     { const char* c = getenv("NI_PREFIX_COPY"); prefix_copy_ = !(c && c[0] == '0' && c[1] == 0); }
   }
   std::shared_ptr<const TokenSuppression> suppression;
@@ -2995,7 +2994,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // task, an agent's next conversation) then reuses the block however early it diverges.
   int pbound = -1;
   if (prefix_ckpt_ && images.empty()) {
-    const size_t off = text.find(ink2_ ? "<|message_user|>" : flint_ ? "<|user|>" : "<|im_start|>user");
+    size_t off = text.find(ink2_ ? "<|message_user|>" : flint_ ? "<|user|>" : "<|im_start|>user");
+    if (off == std::string::npos && nh_) off = text.find("<SPECIAL_11>User");
     if (off != std::string::npos && off > 0) {
       const std::vector<int> pt = tok_.encode(text.substr(0, off));
       if (pt.size() >= 64 && int(pt.size()) < n && (boundary < 0 || int(pt.size()) < boundary) &&
@@ -3246,6 +3246,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   auto e = g.begin();
   if (common > 0 && common == slot.tokens.size() && int(common) < n) {
     start = int(common);  // live state continues (an empty slot has none: it may copy a prefix checkpoint below)
+    if (prefix_ckpt_ && start == pbound)
+      for (auto& c : slot.ckpts)
+        if (c.prefix && c.pos != pbound) model_->save(*e, s, c, pbound);
   } else {
     const TurnCheckpoint* best = nullptr;
     for (auto& c : slot.ckpts)
@@ -3274,6 +3277,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         if (c.prefix) model_->save(*e, s, c, donor_ck->pos);
       start = donor_ck->pos;
       if (dfl_) DFlash2::reset(*slot.dseq);
+      if (lili_) NhDrafter::reset(*slot.lseq);
       logd("checkpoints: copied the prefix checkpoint at %d from slot %d to slot %d", start,
            int(donor - slots_.data()), int(&slot - slots_.data()));
     } else if (best) {
@@ -3283,7 +3287,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       // prefix checkpoint has none: the ring starts empty (rewind below marks [0, start) unusable)
       if (dfl_ && best->prefix) DFlash2::reset(*slot.dseq);
       else if (dfl_) dfl_->encode_ring_copy(*e, *slot.dckpts[size_t(best - slot.ckpts.data())], *slot.dseq);
-      if (lili_) lili_->encode_copy(*e, *slot.lckpts[size_t(best - slot.ckpts.data())], *slot.lseq);
+      if (lili_ && best->prefix) NhDrafter::reset(*slot.lseq);
+      else if (lili_) lili_->encode_copy(*e, *slot.lckpts[size_t(best - slot.ckpts.data())], *slot.lseq);
     } else {
       model_->reset(s);
     }
@@ -3591,7 +3596,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
           DFlash2::rewind(*slot.dseq, keep->pos);
         }
         if (lili_) {
-          lili_->encode_copy(*rewind, *slot.lckpts[size_t(keep - slot.ckpts.data())], *slot.lseq);
+          if (keep->prefix) NhDrafter::reset(*slot.lseq);
+          else lili_->encode_copy(*rewind, *slot.lckpts[size_t(keep - slot.ckpts.data())], *slot.lseq);
           NhDrafter::rewind(*slot.lseq, keep->pos);
         }
         rewind->commit_and_wait();
