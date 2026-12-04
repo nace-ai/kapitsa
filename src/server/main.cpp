@@ -2198,7 +2198,8 @@ int ni::server::run_service(Options o) {
     card.context = model_mgr->current_context_length();
     card.context_fit = model_mgr->current_context_fit();
     card.slots = model_mgr->current_slots();  // as the engine started (auto_slots when --slots is not given)
-    if (const auto eng = model_mgr->current_engine()) {
+    const auto eng = model_mgr->current_engine();
+    if (eng) {
       if (eng->splash_mode()) {
         card.disk_shown = true;
         card.disk_on = false;

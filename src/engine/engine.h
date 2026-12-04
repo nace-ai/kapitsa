@@ -827,6 +827,17 @@ class Engine {
   // refuse() must be read back by refused(), and a slot outside the store must read 0. A store is not built without a
   // model, so its wiring is checked here (api_test, no model loaded) rather than through the helpers alone (#467).
   static bool disk_wait_selftest(size_t slots);
+  // One piece read by disk_restore(): its kind, content key, exact expected header metadata, payload size, and sink.
+  struct DiskRestorePiece {
+    pcache::Kind kind = pcache::kKv;
+    pcache::Key key;
+    std::string meta;
+    uint64_t bytes = 0;
+    std::function<void(uint64_t off, const uint8_t* src, size_t n)> in;
+  };
+  // Reads all pieces in parallel, writing the exact sum of bytes read by this restore into *read_bytes (0 on failure).
+  static bool disk_read_pieces(pcache::Store& store, const std::vector<DiskRestorePiece>& pieces, uint64_t* read_bytes,
+                               const std::function<void(size_t)>& after_piece = nullptr);
 };
 
 } // namespace ni

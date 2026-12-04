@@ -41,12 +41,19 @@
 
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -1642,6 +1649,145 @@ void disk_retry_wiring_unit() {
   const std::vector<int> unsized = run(0);
   check(unsized[0] == 13, "retry wiring: without sized entries the failing slot is copied at every quiet spell (13 in 60 s)");
   check(unsized[1] == 0 && unsized[2] == 0, "retry wiring: without sized entries the failing slot starves the others");
+}
+
+void disk_restore_overlapping_reads_unit() {
+  const char* base = getenv("TMPDIR");
+  std::string tmpl = std::string(base && *base ? base : "/tmp");
+  if (tmpl.back() != '/') tmpl += '/';
+  tmpl += "kapitsa-restore-overlap-XXXXXX";
+  std::vector<char> dir_buf(tmpl.begin(), tmpl.end());
+  dir_buf.push_back(0);
+  if (!mkdtemp(dir_buf.data())) {
+    check(false, "disk restore overlap: mkdtemp");
+    return;
+  }
+  const std::string root = dir_buf.data();
+  struct Cleanup {
+    std::string p;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{root};
+
+  pcache::Store st;
+  pcache::Store::Options o;
+  o.root = root;
+  o.ns = pcache::Hasher().str("overlap-test").done().hex();
+  o.quota = uint64_t(16) << 20;
+  std::string why;
+  if (!st.open(o, &why)) {
+    check(false, "disk restore overlap: open store", why);
+    return;
+  }
+
+  auto save = [&](uint64_t seed, const std::vector<size_t>& sizes) {
+    struct Saved {
+      pcache::Key entry, state;
+      std::vector<pcache::Key> blocks;
+      std::vector<std::vector<uint8_t>> payloads;
+      uint64_t total = 0;
+    } out;
+    pcache::Entry e;
+    e.block_rows = 16;
+    for (size_t i = 0; i + 1 < sizes.size(); ++i) {
+      for (int t = 0; t < 16; ++t) e.tokens.push_back(int(seed * 100 + i * 16 + t));
+      out.blocks.push_back(pcache::Hasher().u64(seed).u64(i + 1).done());
+      e.blocks.push_back(out.blocks.back());
+    }
+    e.fills = {{int(e.tokens.size()), seed}};
+    out.state = pcache::Hasher().u64(seed).u64(99).done();
+    e.snaps.push_back({int(e.tokens.size()), 0, 0, 0, out.state});
+    std::vector<std::pair<pcache::Kind, pcache::Key>> list{{pcache::kState, out.state}};
+    for (const auto& k : out.blocks) list.push_back({pcache::kKv, k});
+    auto job = st.begin(list);
+    for (size_t i = 0; i < sizes.size(); ++i) {
+      std::vector<uint8_t> data(sizes[i]);
+      for (size_t j = 0; j < data.size(); ++j) data[j] = uint8_t((seed * 31 + i * 17 + j) & 0xff);
+      const pcache::Kind k = i == 0 ? pcache::kState : pcache::kKv;
+      const pcache::Key key = i == 0 ? out.state : out.blocks[i - 1];
+      const bool w = st.write(*job, k, key, i == 0 ? "st" : "kv", data.size(),
+                              [&](uint64_t off, uint8_t* dst, size_t n) {
+                                memcpy(dst, data.data() + off, n);
+                                return true;
+                              });
+      check(w, "disk restore overlap: write piece");
+      out.total += data.size();
+      out.payloads.push_back(std::move(data));
+    }
+    check(st.put(*job, e), "disk restore overlap: put entry");
+    const pcache::Hit h = st.lookup(e.tokens.data(), int(e.tokens.size()), int(e.tokens.size()) + 1);
+    out.entry = h.entry;
+    return out;
+  };
+
+  // A: 1 state + 2 KV blocks = 90 KB total; B: 1 state + 2 KV blocks = 250 KB total
+  const auto a = save(1, {40000, 20000, 30000});
+  const auto b = save(2, {110000, 60000, 80000});
+  pcache::Entry ea, eb;
+  check(st.pin(a.entry, &ea) && st.pin(b.entry, &eb), "disk restore overlap: pin both entries");
+
+  auto make_pieces = [&](const auto& s, std::vector<std::vector<uint8_t>>& dst) {
+    dst.resize(s.payloads.size());
+    std::vector<Engine::DiskRestorePiece> p;
+    for (size_t i = 0; i < s.payloads.size(); ++i) {
+      dst[i].assign(s.payloads[i].size(), 0);
+      uint8_t* out = dst[i].data();
+      p.push_back({i == 0 ? pcache::kState : pcache::kKv, i == 0 ? s.state : s.blocks[i - 1],
+                   i == 0 ? "st" : "kv", s.payloads[i].size(),
+                   [out](uint64_t off, const uint8_t* src, size_t n) { memcpy(out + off, src, n); }});
+    }
+    return p;
+  };
+
+  std::vector<std::vector<uint8_t>> dst_a, dst_b;
+  const auto pieces_a = make_pieces(a, dst_a), pieces_b = make_pieces(b, dst_b);
+  std::mutex mu;
+  std::condition_variable cv;
+  bool a_mid = false, b_done = false, ok_a = false, ok_b = false;
+  uint64_t bytes_a = 0, bytes_b = 0;
+
+  std::thread tb([&] {
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait_for(lk, std::chrono::seconds(5), [&] { return a_mid; });
+    }
+    ok_b = Engine::disk_read_pieces(st, pieces_b, &bytes_b);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      b_done = true;
+    }
+    cv.notify_all();
+  });
+
+  ok_a = Engine::disk_read_pieces(st, pieces_a, &bytes_a, [&](size_t idx) {
+    if (idx != 0) return;
+    std::unique_lock<std::mutex> lk(mu);
+    a_mid = true;
+    cv.notify_all();
+    cv.wait_for(lk, std::chrono::seconds(5), [&] { return b_done; });
+  });
+  tb.join();
+
+  check(ok_a && ok_b, "disk restore overlap: both concurrent restores succeed");
+  check(bytes_a == a.total && bytes_b == b.total,
+        "disk restore overlap: each restore reports only its own read bytes",
+        "got A=" + std::to_string(bytes_a) + " (want " + std::to_string(a.total) + "), B=" +
+            std::to_string(bytes_b) + " (want " + std::to_string(b.total) + ")");
+  check(st.stats().read >= a.total + b.total && bytes_a != bytes_b,
+        "disk restore overlap: shared Store::stats().read saw both while per-restore counts stayed isolated");
+  check(dst_a == a.payloads && dst_b == b.payloads, "disk restore overlap: all payloads restored byte-for-byte");
+
+  std::vector<Engine::DiskRestorePiece> bad = pieces_a;
+  bad[0].meta = "wrong-meta";
+  uint64_t bytes_bad = 12345;
+  check(!Engine::disk_read_pieces(st, bad, &bytes_bad) && bytes_bad == 0,
+        "disk restore overlap: failed restore clears read_bytes to 0");
+
+  st.unpin(a.entry, ok_a);
+  st.unpin(b.entry, ok_b);
+  st.clear();
 }
 
 void history_gate_unit() {
@@ -4150,6 +4296,7 @@ int main(int argc, char** argv) {
   disk_saved_unit();
   chat_template_format_unit();
   disk_retry_wiring_unit();
+  disk_restore_overlapping_reads_unit();
   history_gate_unit();
   kflash_lookup_unit();
   unsupported_model_unit();
