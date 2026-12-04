@@ -280,7 +280,7 @@ ResponsesRequest responses_request(const ojson& body, const ResponseStore& store
       } else if (type == "custom" && !name.empty()) {
         list(deferred(t)).push_back(custom_tool(name, t));
         q.custom.insert(name);
-      } else if (type == "namespace" && t.contains("tools") && t["tools"].is_array()) {
+      } else if (type == "namespace" && !name.empty() && t.contains("tools") && t["tools"].is_array()) {
         for (const auto& c : t["tools"]) {
           const std::string child = str(c, "name"), kind = str(c, "type");
           if (child.empty() || (kind != "function" && kind != "custom")) continue;
@@ -327,8 +327,17 @@ ResponsesRequest responses_request(const ojson& body, const ResponseStore& store
       } else if (type == "allowed_tools") {
         if (!tc.contains("tools") || !tc["tools"].is_array() || tc["tools"].empty())
           bad("tool_choice.tools must list the allowed tools", "tool_choice.tools");
-        for (const ojson& c : tc["tools"])
-          if (!str(c, "name").empty()) spec.allowed.push_back(prompt_name(c));
+        for (const ojson& c : tc["tools"]) {
+          if (!c.is_object()) bad("tool_choice.tools: each entry must be an object", "tool_choice.tools");
+          const std::string ct = str(c, "type");
+          if (!ct.empty() && ct != "function" && ct != "custom")
+            bad("tool_choice.tools \"" + ct + "\": a built-in tool this server does not run", "tool_choice.tools");
+          if (str(c, "name").empty())
+            bad("tool_choice.tools: each entry must name a tool", "tool_choice.tools");
+          spec.allowed.push_back(prompt_name(c));
+        }
+        if (tc.contains("mode") && !tc["mode"].is_null() && !tc["mode"].is_string())
+          bad("tool_choice.mode must be \"auto\" or \"required\"", "tool_choice.mode");
         const std::string mode = str(tc, "mode");
         if (mode == "required") spec.tools = OutputSpec::Tools::kRequired;
         else if (!mode.empty() && mode != "auto") bad("tool_choice.mode must be \"auto\" or \"required\"", "tool_choice.mode");
@@ -344,10 +353,11 @@ ResponsesRequest responses_request(const ojson& body, const ResponseStore& store
     if (!call_tools.empty() && body.contains("tools") && body["tools"].is_array())
       for (const auto& t : body["tools"]) {
         auto strict = [](const ojson& x) { return x.contains("strict") && x["strict"].is_boolean() && x["strict"].get<bool>(); };
-        if (str(t, "type") == "function" && strict(t)) spec.strict_tools.push_back(str(t, "name"));
-        if (str(t, "type") == "namespace" && t.contains("tools") && t["tools"].is_array())
+        if (str(t, "type") == "function" && !str(t, "name").empty() && strict(t)) spec.strict_tools.push_back(str(t, "name"));
+        if (str(t, "type") == "namespace" && !str(t, "name").empty() && t.contains("tools") && t["tools"].is_array())
           for (const auto& c : t["tools"])
-            if (str(c, "type") == "function" && strict(c)) spec.strict_tools.push_back(alias(str(t, "name"), str(c, "name")));
+            if (str(c, "type") == "function" && !str(c, "name").empty() && strict(c))
+              spec.strict_tools.push_back(alias(str(t, "name"), str(c, "name")));
       }
     r.grammar = request_grammar(spec, call_tools, "text.format");
   }

@@ -392,6 +392,25 @@ void tool_cases(std::vector<std::pair<std::string, std::shared_ptr<const Grammar
   }
   {
     OutputSpec s;
+    s.allowed = {"run_shell"};
+    auto g = output_grammar(s, tools);
+    check(g != nullptr, "allowed_tools auto: produces a grammar");
+    GrammarMatcher m(g, nullptr);
+    check(feed_text(m, "No call needed.") == Fed::kAccepted, "allowed_tools auto: accepts plain text");
+    check(feed_text(m, shell) == Fed::kAccepted, "allowed_tools auto: accepts an allowed tool");
+    check(feed_text(m, weather) == Fed::kRejected, "allowed_tools auto: rejects a disallowed tool");
+    OutputSpec missing;
+    missing.allowed = {"send_mail"};
+    bool threw = false;
+    try {
+      output_grammar(missing, tools);
+    } catch (const GrammarError&) {
+      threw = true;
+    }
+    check(threw, "allowed_tools auto: refuses an undeclared tool instead of dropping the grammar");
+  }
+  {
+    OutputSpec s;
     s.strict_tools = {"get_weather"};
     auto g = output_grammar(s, tools);
     GrammarMatcher m(g, nullptr);
