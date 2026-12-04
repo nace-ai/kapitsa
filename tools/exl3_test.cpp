@@ -158,7 +158,7 @@ int main() {
   using ni::Qwen4Exp;
   check(Qwen4Exp::norm_offset(-0.05) == 1.0f && Qwen4Exp::norm_offset(0.0) == 1.0f,
         "norm_offset: Nace AI's packs (-0.08 to -0.02) and the synthetic packs (0) are zero-centred: 1 + w");
-  check(Qwen4Exp::norm_offset(0.95) == 0.0f, "norm_offset: Sushi's packs (0.92 to 0.98) have the 1 added: w");
+  check(Qwen4Exp::norm_offset(0.95) == 0.0f, "norm_offset: the EXL3 packs (0.92 to 0.98) have the 1 added: w");
   check(Qwen4Exp::norm_offset(0.5) < 0 && Qwen4Exp::norm_offset(0.3) < 0 && Qwen4Exp::norm_offset(0.7) < 0,
         "norm_offset: a mean between 0.25 and 0.75 decides nothing");
 

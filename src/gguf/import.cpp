@@ -816,7 +816,7 @@ struct Builder {
   // conversation (engine.cpp, fits_small). Against llama.cpp on the file itself (CPU, 192 decode rows), all in 4 bits
   // cost KL 0.29 and +0.15 nats a token; of that, the head kept as stored took back 0.15 and 0.09 (6 bits here: 0.23 and
   // +0.094), the attention 0.13 and 0.04, the shared expert 0.03; the 3-bit embedding adds 0.006 nats.
-  // A file whose routed experts are all 6-8-bit (Q8_0, Q6_K: ggml-org's Flint-Q8_0) is imported for precision instead:
+  // A file whose routed experts are all 6-8-bit (Q8_0, Q6_K: the official Flint-Q8_0) is imported for precision instead:
   // the experts, the shared expert and every other linear in 8-bit group 64, the router bf16 (Flint's generic-format
   // expert kernels, wfmt.metal's 8-bit pair).
   void build_flint() {

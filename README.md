@@ -88,17 +88,17 @@ Sizes include required Engram tables. The Hy4-flash MLX 4bit row counts complete
 
 | Model | Nace, GB | Compared with, GB | KL, lower is closer |
 | --- | ---: | --- | --- |
-| [4B](https://huggingface.co/nace-ai/Qwen3.5-4B-MLX) | 2.37 | lmstudio-community, 2.37 | 0.070 → **0.048** |
-| [9B Q4](https://huggingface.co/nace-ai/Qwen3.5-9B-MLX) | 5.29 | mlx-community, 5.04 | 0.0814 → **0.0301** |
-| [27B](https://huggingface.co/nace-ai/Qwen3.8-27B-MLX) | 15.13 | mlx-community, 15.13 | 0.054 → **0.035** |
-| [35B-A3B](https://huggingface.co/nace-ai/Qwen3.6-35B-A3B-MLX) | 19.51 | mlx-community, 19.51 | 0.096 → **0.059** |
-| [Flash-Next 180B-A7B Q4](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-MLX) | 105.20 | mlx-community, 110.62 | 0.249 → **0.067** |
+| [4B](https://huggingface.co/nace-ai/Qwen3.5-4B-MLX) | 2.37 | [public 4-bit](https://huggingface.co/lmstudio-community/Qwen3.5-4B-MLX-4bit), 2.37 | 0.070 → **0.048** |
+| [9B Q4](https://huggingface.co/nace-ai/Qwen3.5-9B-MLX) | 5.29 | [public 4-bit](https://huggingface.co/mlx-community/Qwen3.5-9B-4bit), 5.04 | 0.0814 → **0.0301** |
+| [27B](https://huggingface.co/nace-ai/Qwen3.8-27B-MLX) | 15.13 | [public 4-bit](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit), 15.13 | 0.054 → **0.035** |
+| [35B-A3B](https://huggingface.co/nace-ai/Qwen3.6-35B-A3B-MLX) | 19.51 | [public 4-bit](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit), 19.51 | 0.096 → **0.059** |
+| [Flash-Next 180B-A7B Q4](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-MLX) | 105.20 | [public 4-bit](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit), 110.62 | 0.249 → **0.067** |
 
 9B Q4 is closer to BF16 with 5% more language-model weight, 5.29 vs 5.04 GB.
 
 For Flash-Next Q4, use the runtime in its model card. Kapitsa's `flash-next` alias downloads the [plain 4bit pack](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-MLX-4bit).
 
-The [9B Q5](https://huggingface.co/nace-ai/Qwen3.5-9B-MLX-Q5) reaches **0.0097 KL at 6.213 GB**, closer to BF16 than the larger OptiQ and Brooooooklyn packs. The [Flash-Next IQ4_XS GGUF](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-GGUF) has lower KL than all 13 measured GGUF rivals in its size band at 512 tokens, and all eight measured at 128K.
+The [9B Q5](https://huggingface.co/nace-ai/Qwen3.5-9B-MLX-Q5) reaches **0.0097 KL at 6.213 GB**, closer to BF16 than the larger [OptiQ 4-bit](https://huggingface.co/mlx-community/Qwen3.5-9B-OptiQ-4bit) and [UD-Q4_K_XL](https://huggingface.co/Brooooooklyn/Qwen3.5-9B-UD-Q4_K_XL-mlx) community packs. The [Flash-Next IQ4_XS GGUF](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-GGUF) has lower KL than all 13 measured GGUF rivals in its size band at 512 tokens, and all eight measured at 128K.
 
 <details>
 <summary>Qwen downloads</summary>

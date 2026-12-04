@@ -34,7 +34,7 @@ namespace {
 
 // The companions every precision of a model shares
 Companion mtp35() {
-  // the MTP head MTPLX ships with mlx-community's 4-bit 35B (its own file in the repo)
+  // the MTP head a community release ships with the public 4-bit 35B (its own file in the repo)
   return {.kind = "mtp",
           .repo = "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
           .revision = "95460516fbfe34c48f577f67c9ed191f5d61fbaf",
@@ -48,7 +48,7 @@ Companion dflash35() {
           .subdir = "dflash2"};
 }
 Companion mtp27() {
-  // the MLX packs have no MTP head; MTPLX's 27B pack ships Qwen's (mtplx_runtime.json: it reads the post-norm hidden
+  // the MLX packs have no MTP head; this community 27B MTP pack ships Qwen's (mtplx_runtime.json: it reads the post-norm hidden
   // state)
   return {.kind = "mtp",
           .repo = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
@@ -176,7 +176,7 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
        .default_variant = "4bit",
        .fallbacks = {},
        .variants = {
-           // Nace quant (#421): lmstudio-community's pack (c43ee1d) with its quantized weights rebuilt
+           // Nace quant (#421): the public 4-bit pack (c43ee1d) with its quantized weights rebuilt
            // as a Nace quant, every other file the same content. KL from bf16 0.048 against 0.070,
            // GSM8K (1319) 0.923 against 0.914, M5 Pro decode (T 0.6 and greedy, two legs each, Kapitsa 0.2.35,
            // both packs with the drafter and MTP head `4b` ships) 223 against 218 tok/s, inside the 3% tie band
@@ -249,7 +249,7 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
        .variants = {
            {.name = "4bit",
             .quant = "MLX affine 4-bit, group 64",
-            // the lmstudio-community pack's weights (same shard hashes) with Qwen's own tokenizer files: lmstudio's
+            // the public 4-bit pack's weights (same shard hashes) with Qwen's own tokenizer files: that pack's
             // tokenizer.json lost \p{M} from the pre-tokenizer regex, so Devanagari and Thai text got other ids in
             // mlx-lm and LM Studio (#443). Kapitsa's tokenizer splits with \p{M} either way (tools/tokenizer_test.cpp), so
             // the 5-bit, 6-bit and bf16 packs stay where they are. The repo has no MTP files (mtp27() brings the head)
@@ -314,7 +314,8 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
        .default_variant = "4bit",
        .fallbacks = {"16gb"},
        .variants = {
-           // Nace quant (#436): MTPLX's pack (Youssofal @ 9546051: mlx-community's 4-bit with its MTP head) with its
+           // Nace quant (#436): a community MTP pack (Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed @ 9546051:
+           // the public 4-bit with its MTP head) with its
            // quantized weights rebuilt as a Nace quant, every other file the same content, the
            // MTP head included in the repo. KL from bf16 0.059 against 0.096, GSM8K (1319) 0.952 against 0.948,
            // M5 Pro decode on 0.2.35 (T 0.6 and greedy, 2 legs each, the same drafter and MTP head on both) 235
@@ -378,7 +379,7 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
        .aliases = {"flash-next", "flash"},
        .title = "Qwen3.8-Flash-Next 180B-A7B",
        .about = "Qwen's 180B MoE, 7B active: hyper-connections, sparse attention, a 32 GB n-gram table read from the SSD",
-       .brief = "Qwen 180B MoE: for 128 GB Macs (64 GB: Sushi's 2-bit experts)",
+       .brief = "Qwen 180B MoE: for 128 GB Macs (64 GB: 2-bit EXL3 experts)",
        .default_variant = "4bit",
        .fallbacks = {"64gb"},
        .variants = {
@@ -398,13 +399,13 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
             .revision = "8fda104737236c4bbe1d6fb2784fb499ffd0a4cd",
             .companions = {},
             .download_gb = 105.86},
-           // Sushi's pack (beamster/Qwen3.8-Flash-Next-Sushi-2bpw): routed experts and the MTP head's in EXL3 at 2
+           // a community pack (beamster/Qwen3.8-Flash-Next-Sushi-2bpw): routed experts and the MTP head's in EXL3 at 2
            // bits a weight (MCG codebook, window 15; src/model/moe_exl3.h), everything else 8-bit affine, the n-gram
            // table 4-bit in ngram_table.bin (mapped, outside GPU memory); 36.7 GB of weights, for 64 GB Macs
            {.name = "64gb",
-            .quant = "EXL3 2-bit routed experts (Sushi's MCG trellis), 8-bit affine attention / DeltaNet / shared "
+            .quant = "EXL3 2-bit routed experts (MCG trellis), 8-bit affine attention / DeltaNet / shared "
                      "experts / embedding / head, 4-bit n-gram table",
-            .label = "2-bit experts (Sushi EXL3)",
+            .label = "2-bit experts (EXL3)",
             .repo = "beamster/Qwen3.8-Flash-Next-Sushi-2bpw",
             .revision = "cb6c85e4f013ffe994909ac913c64916468292ce",
             .companions = {},

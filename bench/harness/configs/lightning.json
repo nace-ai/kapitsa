@@ -124,7 +124,7 @@
   "model": "lightning-mlx-4bit-mtp",
   "adaptive_warm": true,
   "requires_paths": ["{models}/lightning-mlx-4bit-mtp/model.safetensors.index.json"],
-  "note": "oMLX's Lightning MTP (its built-in MTP path, which has a Nemotron-H patch) needs the MTP head inside the checkpoint, which mlx-community's conversion drops. EigenLabs/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit-mtp @ 153c4694 is an MLX affine 4-bit g64 conversion of NVIDIA's BF16 weights that keeps the head (34 mtp.* arrays, 18.5 GB). Depth: fixed 2 (mtp_fixed_depth), the fastest in smoke tests on this Mac (2 runs each, 4K prompt; T = 0.6 / greedy tok/s): oMLX's default for Nemotron-H, fixed depth 1, 181.4 / 186.0; fixed 2 205.5 / 200.1; fixed 3 195.2 / 194.8; fixed 4 173.7 / 191.0; adaptive up to 3 179.7 / 204.5; the same folder without MTP 167.5 / 169.7. Its trunk is a different 4-bit conversion from mlx-community's (401 of its 729 trunk arrays are byte-identical, the others quantized differently), the same size."
+  "note": "oMLX's Lightning MTP (its built-in MTP path, which has a Nemotron-H patch) needs the MTP head inside the checkpoint, which the public MLX 4-bit conversion drops. EigenLabs/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit-mtp @ 153c4694 is an MLX affine 4-bit g64 conversion of NVIDIA's BF16 weights that keeps the head (34 mtp.* arrays, 18.5 GB). Depth: fixed 2 (mtp_fixed_depth), the fastest in smoke tests on this Mac (2 runs each, 4K prompt; T = 0.6 / greedy tok/s): oMLX's default for Nemotron-H, fixed depth 1, 181.4 / 186.0; fixed 2 205.5 / 200.1; fixed 3 195.2 / 194.8; fixed 4 173.7 / 191.0; adaptive up to 3 179.7 / 204.5; the same folder without MTP 167.5 / 169.7. Its trunk is a different 4-bit conversion from the public one (401 of its 729 trunk arrays are byte-identical, the others quantized differently), the same size."
  },
  {
   "label": "lightning-mlxlm",
@@ -142,7 +142,7 @@
   "ready_timeout": 600,
   "requires_paths": ["{models}/lightning-mlx-4bit/model.safetensors.index.json"],
   "bench_args": ["--ref-prompt-tokens", "4000:4184,16000:16517"],
-  "note": "mlx-lm 0.32.2 refuses NVIDIA's checkpoint ('Unsupported modelopt quant_algo: MIXED_PRECISION': its ModelOpt loader takes pure NVFP4 only, and this checkpoint mixes NVFP4 experts with FP8 Mamba projections). It runs the same mlx-community MLX 4-bit folder as lightning-omlx, with the mlx-lm.json settings: prompt cache 4 sequences / 8 GB, 2048-token prefill steps. No MTP or drafter path for Nemotron-H in mlx-lm (its nemotron_h drops the mtp.* weights)."
+  "note": "mlx-lm 0.32.2 refuses NVIDIA's checkpoint ('Unsupported modelopt quant_algo: MIXED_PRECISION': its ModelOpt loader takes pure NVFP4 only, and this checkpoint mixes NVFP4 experts with FP8 Mamba projections). It runs the same public MLX 4-bit folder as lightning-omlx, with the mlx-lm.json settings: prompt cache 4 sequences / 8 GB, 2048-token prefill steps. No MTP or drafter path for Nemotron-H in mlx-lm (its nemotron_h drops the mtp.* weights)."
  },
  {
   "label": "lightning-llamacpp",
@@ -165,7 +165,7 @@
   "ready_timeout": 600,
   "requires_paths": ["{env:LIGHTNING_GGUF_DIR={models}/lightning-gguf}/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"],
   "bench_args": ["--ref-prompt-tokens", "4000:4184,16000:16517"],
-  "note": "llama.cpp v0.7.0 (build b11669, the latest release) on ggml-org's official GGUF of the model: ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF @ 8a08a1c8, Q4_0 (18.9 GB; converted from NVIDIA's BF16 weights). That repo's other quantizations are Q8_0 (33.6 GB) and BF16, so Q4_0 is its 4-bit choice. Settings as llama.cpp.json: one 32K slot, all layers on the GPU, flash attention, 2048-token batches, -lm none so the weights count in the footprint, the chat template inside the GGUF with --jinja, --min-p 0, prompt cache and 32 context checkpoints (the Mamba layers' state for prefix reuse)."
+  "note": "llama.cpp v0.7.0 (build b11669, the latest release) on the official GGUF of the model: ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF @ 8a08a1c8, Q4_0 (18.9 GB; converted from NVIDIA's BF16 weights). That repo's other quantizations are Q8_0 (33.6 GB) and BF16, so Q4_0 is its 4-bit choice. Settings as llama.cpp.json: one 32K slot, all layers on the GPU, flash attention, 2048-token batches, -lm none so the weights count in the footprint, the chat template inside the GGUF with --jinja, --min-p 0, prompt cache and 32 context checkpoints (the Mamba layers' state for prefix reuse)."
  },
  {
   "label": "lightning-llamacpp-mtp1",
@@ -176,7 +176,7 @@
                  "--spec-draft-n-max", "1"],
   "requires_paths": ["{env:LIGHTNING_GGUF_DIR={models}/lightning-gguf}/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf",
                      "{env:LIGHTNING_GGUF_DIR={models}/lightning-gguf}/mtp-NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"],
-  "note": "MTP speculative decoding with the model's MTP head, which ggml-org ships as a separate GGUF next to the trunk (mtp-...-Q4_0.gguf, 1.16 GB: the file llama.cpp's own -hf ...:Q4_0 download pairs with the Q4_0 trunk). Each extra verified row of this top-6-of-128 MoE reads up to 6 more experts, so n-max 1, 2 and 3 are all measured."
+  "note": "MTP speculative decoding with the model's MTP head, which the official GGUF repo ships as a separate GGUF next to the trunk (mtp-...-Q4_0.gguf, 1.16 GB: the file llama.cpp's own -hf ...:Q4_0 download pairs with the Q4_0 trunk). Each extra verified row of this top-6-of-128 MoE reads up to 6 more experts, so n-max 1, 2 and 3 are all measured."
  },
  {
   "label": "lightning-llamacpp-mtp2",
@@ -209,7 +209,7 @@
                  "--spec-draft-n-max", "3"],
   "requires_paths": ["{env:LIGHTNING_GGUF_DIR={models}/lightning-gguf}/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf",
                      "{env:LIGHTNING_GGUF_DIR={models}/lightning-gguf}/dspark/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark.gguf"],
-  "note": "NVIDIA's DSpark drafter (the one Kapitsa and mlx-vlm run) as a GGUF: magnitudedev/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark-GGUF @ ed35fc99 (NVFP4, 1.36 GB, converted with llama.cpp 620d2225 = b11669 from nvidia/...-NVFP4-DSpark @ 6d127b50; ggml-org publishes no drafter GGUF for this model), run by llama.cpp's DSpark path (--spec-type draft-dspark). n-max 3 (llama-server's default) was faster than n-max 7, the drafter's full block (block_size 8), in smoke tests on this Mac (2 runs each, 4K prompt; T = 0.6 / greedy tok/s: n-max 3 79.4 / 93.6, n-max 7 67.3 / 74.6), with 2.4-2.9 tokens accepted per cycle at n-max 3."
+  "note": "NVIDIA's DSpark drafter (the one Kapitsa and mlx-vlm run) as a GGUF: magnitudedev/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark-GGUF @ ed35fc99 (NVFP4, 1.36 GB, converted with llama.cpp 620d2225 = b11669 from nvidia/...-NVFP4-DSpark @ 6d127b50; the official GGUF repo has no drafter GGUF for this model), run by llama.cpp's DSpark path (--spec-type draft-dspark). n-max 3 (llama-server's default) was faster than n-max 7, the drafter's full block (block_size 8), in smoke tests on this Mac (2 runs each, 4K prompt; T = 0.6 / greedy tok/s: n-max 3 79.4 / 93.6, n-max 7 67.3 / 74.6), with 2.4-2.9 tokens accepted per cycle at n-max 3."
  },
  {
   "label": "lightning-ollama-mlx",
@@ -247,7 +247,7 @@
   "ready_timeout": 600,
   "requires_paths": ["{env:LMS_BIN=~/.lmstudio/bin/lms}", "~/.lmstudio/hub/models/nvidia/nemotron-3.5-lightning/model.yaml", "~/.lmstudio/models/lmstudio-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_K_M.gguf"],
   "bench_args": ["--ref-prompt-tokens", "4000:4184,16000:16517"],
-  "note": "LM Studio's staff pick for Lightning is GGUF only (lmstudio-community Q4_K_M, no MTP head in it), so it runs on LM Studio's llama.cpp engine; its MLX engine has no hub entry for this model."
+  "note": "LM Studio's staff pick for Lightning is GGUF only (a Q4_K_M with no MTP head in it), so it runs on LM Studio's llama.cpp engine; its MLX engine has no hub entry for this model."
  },
  {
   "label": "lightning-mtplx",
@@ -264,7 +264,7 @@
   "model": "auto",
   "requires_paths": ["{models}/lightning-mlx-4bit-mtp/model.safetensors.index.json"],
   "bench_args": ["--ref-prompt-tokens", "4000:4184,16000:16517"],
-  "note": "MTPLX 2.12.2 runs Nemotron-H only from an MLX conversion that keeps the MTP head (EigenLabs' 4-bit, the folder oMLX's MTP config reads), at depth 1 (its nemotron-h-mtp backend supports no other)."
+  "note": "MTPLX 2.12.2 runs Nemotron-H only from an MLX conversion that keeps the MTP head (the community MLX 4-bit pack with MTP, the folder oMLX's MTP config reads), at depth 1 (its nemotron-h-mtp backend supports no other)."
  },
  {
   "label": "lightning-mlxserve-mtp",
@@ -285,6 +285,6 @@
   "version_cmd": ["{env:MLX_SERVE_BIN=mlx-serve}", "--version"],
   "log_grep": ["\\[spec-stats\\] mode=", "\\[mtp\\]|\\[dflash\\]|MTP head|round-cost", "warn|WARN|error|Error"],
   "bench_args": ["--ref-prompt-tokens", "4000:4184,16000:16517"],
-  "note": "mlx-serve 26.10.2 has no loader for NVIDIA's ModelOpt NVFP4 checkpoint; it runs the MLX 4-bit conversion with the MTP head (EigenLabs), its MTP at the defaults."
+  "note": "mlx-serve 26.10.2 has no loader for NVIDIA's ModelOpt NVFP4 checkpoint; it runs the community MLX 4-bit pack with MTP, its MTP at the defaults."
  }
 ]

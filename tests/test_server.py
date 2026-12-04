@@ -660,7 +660,7 @@ def cli_checks(kapitsa):
             return json.loads(out)["models"][0]
         except (ValueError, KeyError, IndexError):
             return {"error": out + err}
-    # An MLX pack that keeps Qwen's MTP head in its own shards (language_model.mtp.*, as Jundot's oQ -mtp packs, #553):
+    # An MLX pack that keeps Qwen's MTP head in its own shards (language_model.mtp.*, as community oQ -mtp packs, #553):
     # the head is planned apart from the trunk's weights (a bf16 matrix at the 8 bits a MoE head's are quantized to at
     # load: codes + bf16 scales and biases per 64) and the model decodes with it
     fake_mtp = os.path.join(home, "fake-35b-mtp")
@@ -1066,7 +1066,7 @@ def cli_checks(kapitsa):
     check("cli: serve refuses a new Qwen 4 model_type, saying what differs from qwen4_exp",
           rc == 2 and "is a qwen4_unlisted model (Qwen 4)" in err and "hidden_size 5120" in err and
           "ple_embedding_mode per_token" in err and "does not have: gr_dtype" in err and "terminating" not in err, err)
-    # YaRN is not applied (Sushi's Flash-Next pack asks for it and runs unscaled, as before), so it does not refuse a
+    # YaRN is not applied (the EXL3 Flash-Next pack asks for it and runs unscaled, as before), so it does not refuse a
     # qwen4_exp config; it is named beside what does
     q4x = os.path.join(home, "qwen4-exp-yarn")
     os.makedirs(q4x)

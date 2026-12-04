@@ -151,7 +151,7 @@ gathered on the CPU from a mapped table) and the sparse-attention indexer. A pac
 ([`moe_q20.h`](../src/model/moe_q20.h)) can keep only part of them in memory: an expert store
 ([`expert_store.h`](../src/model/expert_store.h)) holds them in slots the expert kernels read through a slot table,
 and a handshake between each layer's routing and its expert kernels lets a CPU thread read the missing ones from the
-SSD before the GPU goes on. A pack with EXL3 routed experts (Sushi's; [`moe_exl3.h`](../src/model/moe_exl3.h)) keeps
+SSD before the GPU goes on. A pack with EXL3 routed experts (the `64gb` community pack; [`moe_exl3.h`](../src/model/moe_exl3.h)) keeps
 them resident and runs them through their own decode, verify and prefill kernels: trellis-coded 16 x 16 tiles decoded as
 they are read, between the two Hadamard transforms of each projection.
 

@@ -25,7 +25,7 @@ bool qwen4_family(const nlohmann::json& config);
 // been read.
 std::vector<std::string> qwen4_unsupported(const nlohmann::json& config);
 
-// What in a Qwen 4-family config the qwen4_exp path does not apply, one line each: RoPE scaling (YaRN; Sushi's
+// What in a Qwen 4-family config the qwen4_exp path does not apply, one line each: RoPE scaling (YaRN; the EXL3
 // Flash-Next pack asks for it, and runs, as every Flash-Next folder does, with RoPE unscaled) and the text_config
 // settings it does not know (not Flash-Next's, Transformers' Qwen4ExpTextConfig's or a converter's: a new part of the
 // architecture, or nothing). A qwen4_exp model loads with them and says so.

@@ -79,7 +79,7 @@ checkpoint that no catalog entry names, and is refused. A folder or revision the
 | `qwen3.5-9b` | `9b` | Qwen3.5, dense: the 4B's bigger sibling, the most capable model for a 16 GB Mac | 9.1-9.3 GB | `4bit` (default), `q4`, `q5` |
 | `qwen3.8-27b` | `27b` | Qwen3.8, dense: the strongest coder of the three Qwen models, slower to write | 20.2 GB | `q4` (default), `4bit`, `5bit`, `6bit`, `8bit`, `bf16`, `q5` |
 | `qwen3.6-35b-a3b` | `35b`, `qwen3.6-35b`, `35b-a3b` | Qwen3.6, mixture of experts with 3B parameters active per token: quick to reply and to read | 22.1 GB | `4bit` (default), `5bit`, `6bit`, `8bit`, `bf16`, `q5`, `16gb` (where `4bit` does not fit: 2-bit experts, 10.8 GB; [GGUF files](#gguf-files)) |
-| `qwen3.8-flash-next` | `flash-next`, `flash` | Qwen3.8-Flash-Next 180B-A7B: mixture of 512 experts with 4-stream hyper-connections, an n-gram embedding and sparse attention past 2K tokens; for 128 GB Macs, 64 GB with `64gb` | 105.9 GB | `4bit` (default), `q4`, `64gb` (where `4bit` does not fit: Sushi's EXL3 2-bit experts, 69.6 GB) |
+| `qwen3.8-flash-next` | `flash-next`, `flash` | Qwen3.8-Flash-Next 180B-A7B: mixture of 512 experts with 4-stream hyper-connections, an n-gram embedding and sparse attention past 2K tokens; for 128 GB Macs, 64 GB with `64gb` | 105.9 GB | `4bit` (default), `q4`, `64gb` (where `4bit` does not fit: a community pack's EXL3 2-bit experts, 69.6 GB) |
 | `nemotron-labs-dory1.0-4b` | `dory`, `dory-4b`, `dory1.0-4b` | NVIDIA Nemotron Dory1.0 4B: a looped model, its shared block run 1-4 times per token ([thinking depth](#dory-thinking-depth)); text only | 3.2 GB | `nvfp4` (default), `bf16` |
 | `nemotron-3-nano-4b` | `nano-4b`, `nemotron-nano-4b` | NVIDIA Nemotron 3 Nano 4B: hybrid Mamba-2, dense, FP8; text only | 5.3 GB | `fp8` (default), `bf16` |
 | `nemotron-nano-9b-v2` | `nano-9b`, `nemotron-nano-9b` | NVIDIA Nemotron Nano 9B v2: hybrid Mamba-2, dense, NVFP4; reasoning switched with `/think`; text only | 7.9 GB | `nvfp4` |
@@ -115,7 +115,7 @@ These measurements used one M1 Ultra 128 GB with main-source build
 [`cc94c34`](https://github.com/nace-ai/kapitsa/commit/cc94c34fb9db9e7f85392fb7f69808511e0bb8da),
 12 commits after v0.2.34 and within v0.2.35-rc1, not released v0.2.34.
 
-Flash-Next's `64gb` is [Sushi](https://github.com/beamivalice/sushi)'s 2-bit pack
+Flash-Next's `64gb` is a community 2-bit EXL3 pack
 ([beamster/Qwen3.8-Flash-Next-Sushi-2bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-2bpw)): its routed
 experts and the MTP head's are EXL3 trellises at 2 bits a weight (turboderp's format with the MCG codebook and 15-bit
 codewords, decoded as they are read: `src/model/moe_exl3.h`), the text model's other matrices 8-bit affine but for the
@@ -123,8 +123,8 @@ bf16 router and gates (36.7 GB of weights in memory with the MTP head; 37.6 GB o
 which loads with the first image; images were not run on it), its 32 GB n-gram table 4-bit in `ngram_table.bin`. On an
 M5 Max 128 GB (macOS 26.4) it prefills 4K tokens at 728 tok/s and decodes 52.6 tok/s after them (plain), and 78.6 tok/s
 with the MTP head at depth 3 after a short prompt (2.83 tokens a cycle), where the `4bit` does 1,760, 81.6 and 104.7:
-the `64gb` is for a Mac the `4bit` does not fit. Kapitsa reads Sushi's EXL3 packs (`"expert_quant": {"format": "exl3",
-"codebook": "mcg"}`, up to 4 bits a weight) by repo or folder; only the 2bpw one has been run. Its STQ packs
+the `64gb` is for a Mac the `4bit` does not fit. Kapitsa reads EXL3 packs (`"expert_quant": {"format": "exl3",
+"codebook": "mcg"}`, up to 4 bits a weight) by repo or folder; only the 2bpw one has been run. The STQ packs
 (`Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw`, `"format": "stq"`) are refused when they load.
 
 `--model` takes a name or alias (`35b`), one with a variant (`35b:6bit`), a Hugging Face repo (`org/name[@revision]`,
@@ -178,18 +178,18 @@ next-token KL of 7e-6 from the BF16 head, the same top token at 319 of 320 posit
 Any Hugging Face repo of a Qwen3.5-family model (Qwen3.5, Qwen3.6, Qwen3.8) in MLX format runs: bf16, or MLX affine 3,
 4, 5, 6 or 8-bit with groups of 64 (4-bit also 32; 5/8-bit also 128, loaded as group 64 by duplicating each bf16 scale
 and bias without changing the packed weights), mixed recipes included, except ones whose dense MLP gives `gate_proj` and
-`up_proj` different formats (as `mlx-community/Qwen3.8-27B-OptiQ-4bit`): those are refused when they load. A pack with f16 or f32 scales and biases (an MTPLX export) loads with bf16 copies of them, about 2 bytes a value on top of the mapped files, and the memory estimate does not count them. Kapitsa reads
+`up_proj` different formats (as `mlx-community/Qwen3.8-27B-OptiQ-4bit`): those are refused when they load. A pack with f16 or f32 scales and biases (as some community exports have) loads with bf16 copies of them, about 2 bytes a value on top of the mapped files, and the memory estimate does not count them. Kapitsa reads
 the repo's `config.json` before any weights, then downloads its top-level files except other formats (`.gguf`, `.bin`,
-images and the like; a Sushi pack's `ngram_table.bin` is kept). A catalog variant's repo
+images and the like; an EXL3 pack's `ngram_table.bin` is kept). A catalog variant's repo
 (`mlx-community/Qwen3.6-35B-A3B-6bit`) comes with that variant's MTP head and draft model; other repos use the MTP head
 they contain, if any.
 
 A folder needs `config.json`, the `*.safetensors` weights and `tokenizer.json`, and may hold an MTP head in
 `mtp.safetensors` or in its own shards: the official checkpoints' `mtp.*`, or `language_model.mtp.*` in MLX packs that
-keep Qwen's head (Jundot's oQ `-mtp` packs; quantized as their `config.json` says, the experts of a MoE head stacked as
+keep Qwen's head (community oQ `-mtp` packs; quantized as their `config.json` says, the experts of a MoE head stacked as
 the trunk's). The official Hugging Face checkpoints of the dense models run as well. A Qwen3.8-Flash-Next
 (`qwen4_exp`) folder also needs its n-gram table: `ple.safetensors`, a GGUF's in `ple.gguf` (read when present; see
-the Q2_0 folders below), or a Sushi pack's `ngram_table.bin` (read when there is no `ple.safetensors`). Qwen4-35B-A3B
+the Q2_0 folders below), or an EXL3 pack's `ngram_table.bin` (read when there is no `ple.safetensors`). Qwen4-35B-A3B
 (`qwen4_moe`) runs on the same path, with the same n-gram table. A Qwen 4 model
 (any other `qwen4*` model_type, or a `qwen4_exp` or `qwen4_moe` config with settings that path does not run: more than
 4,096 hidden, more than 512 experts or 16 per token, several n-gram layers or n-grams past 8, no sparse-attention
@@ -399,7 +399,7 @@ reads text only.
 Flint's GGUFs import their own way. Their routed experts must be IQ blocks (IQ1_S, IQ2_XXS, IQ2_S, IQ3_XXS or IQ3_S),
 which stay as they are; attention, the dense MLP and the shared expert take 4-bit group 64, the embedding 3-bit group
 64, the LM head 6-bit group 64, and the router stays bf16. A Flint GGUF whose routed experts are all Q8_0 or Q6_K
-(ggml-org's `Flint-Q8_0.gguf`) imports for precision instead: the experts, the shared expert and every other linear in
+(the official `Flint-Q8_0.gguf`) imports for precision instead: the experts, the shared expert and every other linear in
 8-bit group 64, the router bf16, about twice the 4-bit pack's memory. A Flint GGUF with other experts (Recursive's Q4_1
 file) is refused, pointing at `flint:4bit`. The 2-bit community GGUF `flint-UD-IQ2_XXS.gguf`
 ([unsloth/flint-GGUF](https://huggingface.co/unsloth/flint-GGUF), 11.9 GB; IQ1_S, IQ2_XXS, IQ2_S and IQ3_XXS experts)

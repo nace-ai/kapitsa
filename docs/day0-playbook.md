@@ -6,7 +6,7 @@ Internal playbook for adding a new Qwen or Nemotron release to Kapitsa within 24
 
 ### MLX affine (Qwen, standard path)
 
-If the release ships an MLX safetensors repo (`mlx-community` or `lmstudio-community`), add it to the catalog directly (step 3). The catalog entry points at the HF repo; `kapitsa pull` downloads it.
+If the release ships an MLX safetensors repo (a community MLX conversion), add it to the catalog directly (step 3). The catalog entry points at the HF repo; `kapitsa pull` downloads it.
 
 For a GGUF (from LM Studio, Ollama or a Hugging Face GGUF repo), convert once:
 

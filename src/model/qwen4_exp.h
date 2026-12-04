@@ -346,7 +346,7 @@ class Qwen4Exp : public Qwen35 {
   // to kMaxVerify rows)
   bool q20_pack_ = false, stream_ = false;
   // added to the zero-centred RMSNorm weights at load: 1 (Qwen's release, Nace AI's packs), 0 where a converter added
-  // it already (Sushi's packs)
+  // it already (the EXL3 packs)
   float norm1_ = 1.0f;
   std::unique_ptr<q20::ExpertStore> store_;
   Buffer plog_, pidx_, pwts_;

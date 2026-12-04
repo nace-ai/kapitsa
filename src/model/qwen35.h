@@ -40,7 +40,7 @@ struct QLinear {
   uint32_t N = 0, K = 0;
   int bits = 4, gs = 64;
   bool q20 = false;   // Q2_0 (bits 2, gs 64): routed experts of Qwen3.8-Flash-Next only
-  bool exl3 = false;  // EXL3 trellis (routed experts of Qwen3.8-Flash-Next, Sushi's packs): xn halfwords a 16 x 16 tile
+  bool exl3 = false;  // EXL3 trellis (routed experts of Qwen3.8-Flash-Next, the EXL3 packs): xn halfwords a 16 x 16 tile
   uint32_t xn = 0;
   bool mtp = false;   // part of the MTP head (8-bit prefill GEMM on qmr8 since it was introduced)
   bool gate = false;  // the trunk's MoE router / shared-expert gate: their 8-bit prefill GEMMs keep the old kernels
@@ -260,7 +260,7 @@ class Qwen35 : public Model {
   // vector wider than 65,536 (not a norm) or another dtype, where the caller keeps its own answer.
   static bool zero_centred_norm(const void* data, DType dtype, size_t n);
   // A tensor of the MTP head: mtp.* (Hugging Face checkpoints, mtp.safetensors) or language_model.mtp.* (MLX packs of
-  // the vision-language checkpoints that keep the head, as Jundot's oQ "-mtp" packs)
+  // the vision-language checkpoints that keep the head, as community oQ "-mtp" packs)
   static bool is_mtp(const std::string& n) { return n.rfind("mtp.", 0) == 0 || n.rfind("language_model.mtp.", 0) == 0; }
   // True only for the MTP head tensors load_mtp() actually reads, so extra checkpoint tensors under mtp.* are skipped.
   static bool is_mtp_head_tensor(const std::string& n);
