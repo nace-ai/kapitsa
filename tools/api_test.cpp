@@ -2737,8 +2737,19 @@ void unsupported_model_unit() {
               .empty(),
           "unsupported_model: a qwen4 pack of 8-bit g64, 4-bit g64, 4-bit g32 and q2_0 modules is not refused");
     check(quantized4("q4mtp", {{"group_size", 64}, {"bits", 4}, {"mtp.layers.0.mlp.switch_mlp.gate_proj", {{"group_size", 128}, {"bits", 4}}}}).empty(),
-          "unsupported_model: an unreadable MTP head of a qwen4 pack is not the trunk's: not refused (it drops out with a reason)");
+          "unsupported_model: this check is the trunk's: an unreadable MTP module of a qwen4 pack is left to the head's own load (not counted here)");
     check(quantized4("q4none", nlohmann::json()).empty(), "unsupported_model: a qwen4 pack with no quantization is not refused");
+    // the n-gram tables are read by qwen4_exp.cpp's CPU reader (the formats the converter writes), not by qlin: a 4-bit
+    // group-128 or 8-bit group-32 table is not refused; the PLE's key_proj / value_proj are qlin's and are
+    const std::string tab = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0";
+    check(quantized4("q4tab128", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 128}, {"bits", 4}}}}).empty(),
+          "unsupported_model: a qwen4 n-gram table in 4-bit group 128 is not refused (the CPU table reader reads it)");
+    check(quantized4("q4tab32x8", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 32}, {"bits", 8}}}}).empty(),
+          "unsupported_model: a qwen4 n-gram table in 8-bit group 32 is not refused");
+    const std::string ple = quantized4("q4plekey", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 128}, {"bits", 4}}},
+                                                     {"language_model.model.layers.1.ple.key_proj", {{"group_size", 128}, {"bits", 4}}}});
+    check(ple.find("1 module in 4-bit group 128 (language_model.model.layers.1.ple.key_proj)") != std::string::npos,
+          "unsupported_model: a qwen4 PLE key_proj in 4-bit group 128 is refused (qlin reads it), the table beside it is not counted", ple);
   }
   // a mode with no loader is refused too, whatever its bits and group size: mxfp4 4-bit group 32 is a "supported" shape
   // for affine, and would have been read in full before qlin refused it

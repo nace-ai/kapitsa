@@ -92,8 +92,10 @@ std::string unsupported_quantization(const std::string& model_dir) {
   };
   note("the default", mode, bits, gs);
   for (auto& [key, v] : q.items()) {
+    // (a Qwen 4 pack's n-gram table entries are read by qwen4_exp.cpp's CPU table reader in the formats its converter
+    // writes, not by qlin; its PLE key_proj / value_proj, the trunk and the experts are qlin's, so they are checked)
     if (!v.is_object() || Qwen35::is_mtp(key) || key.find("vision_tower") != std::string::npos ||
-        key.find("visual.") != std::string::npos)
+        key.find("visual.") != std::string::npos || key.find(".ngram_embedding.") != std::string::npos)
       continue;
     note(key, mode_of(v, mode), whole(v, "bits", bits), whole(v, "group_size", gs));
   }
