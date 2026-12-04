@@ -3369,6 +3369,18 @@ void chat_template_qwen4_sort_unit() {
   rmdir(dir.c_str());
 }
 
+// A prompt ending in the think tag, with or without a newline, starts the reply inside the reasoning; Qwen4's
+// effort "off" (`<think></think>`) and a prompt with text after the tag do not.
+void prompt_opens_thinking_unit() {
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>"), "thinking: a prompt ending in <think> (Qwen4, Hy4-flash) opens it");
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>\n"), "thinking: a prompt ending in <think> and a newline opens it");
+  check(prompt_opens_thinking("x<think:opensource>"), "thinking: <think:opensource> opens it");
+  check(!prompt_opens_thinking("<|im_start|>assistant\n<think></think>"), "thinking: <think></think> (effort off) does not");
+  check(!prompt_opens_thinking("<think>\n\n</think>\n\n"), "thinking: a closed block does not");
+  check(!prompt_opens_thinking("<think>x"), "thinking: text after the tag does not");
+  check(!prompt_opens_thinking(""), "thinking: an empty prompt does not");
+}
+
 // chat_template_sort_rewritten rewrites one form only, as a real tag: `set NS.V = NS.V | sort(attribute='position')`
 // (other names, either quote, any spacing, the tag's whitespace dashes kept; stable, integer positions). Anything
 // that only prints that text stays verbatim, and chat_template_sort_left names every other `| sort` in a real tag.
@@ -4292,6 +4304,7 @@ int main(int argc, char** argv) {
   disk_saved_unit();
   chat_template_format_unit();
   chat_template_qwen4_sort_unit();
+  prompt_opens_thinking_unit();
   chat_template_sort_variants_unit();
   disk_retry_wiring_unit();
   history_gate_unit();

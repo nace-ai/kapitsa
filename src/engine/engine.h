@@ -265,6 +265,7 @@ struct ChatRequest;
 // The model's chat template: <dir>/chat_template.jinja, else tokenizer_config.json's chat_template ("" if none)
 std::string chat_template_source(const std::string& model_dir);
 std::string chat_template_sort_rewritten(const std::string& src);  // Qwen4's `set NS.V = NS.V | sort(attribute='position')` tag as a stable loop
+bool prompt_opens_thinking(const std::string& text);                  // a rendered prompt that ends inside the reasoning
 std::string chat_template_sort_left(const std::string& src);        // the first line with a `| sort` in a real tag, or ""
 // A request's prompt by a chat template (Engine::render; CPU only, no model needed: tools/api_test checks it).
 // `images`: image parts render as images (their data left out; the engine puts the images' rows in place), else image

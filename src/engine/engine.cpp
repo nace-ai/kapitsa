@@ -2305,6 +2305,16 @@ void default_preserve_thinking(ChatRequest& r, bool enabled) {
   if (enabled && !r.template_kwargs.contains("preserve_thinking")) r.template_kwargs["preserve_thinking"] = true;
 }
 
+// Whether a rendered prompt ends inside the reasoning, so the reply starts as reasoning (Hy4-flash and Qwen4 end it with
+// "<think>" and no newline; Qwen4's effort "off" renders "<think></think>", which ends otherwise).
+bool prompt_opens_thinking(const std::string& text) {
+  const auto ends_with = [&](const char* t) {
+    const size_t k = strlen(t);
+    return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
+  };
+  return ends_with("<think>\n") || ends_with("<think:opensource>") || ends_with("<think>");
+}
+
 void Engine::default_template_kwargs(ChatRequest& r) const { default_preserve_thinking(r, preserve_thinking_default_); }
 
 // minja has no `sort` filter, and Qwen4's template orders a run of tool results with one: `{%- set order.pending =
@@ -3124,12 +3134,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     return res;
   }
   // the reply starts inside the reasoning (the prompt ends with the think tag)
-  auto ends_with = [&](const char* t) {
-    const size_t k = strlen(t);
-    return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
-  };
-  // (Hy4-flash and Qwen4: no newline; Qwen4's effort "off" renders "<think></think>", which ends otherwise)
-  const bool think = ends_with("<think>\n") || ends_with("<think:opensource>") || ends_with("<think>");
+  const bool think = prompt_opens_thinking(text);
   res.thinking_level = request_thinking_level(r, think);
   // Structured output: the grammar's matcher on this model's vocabulary (the vocabulary's trie is built by the first
   // such request, here, before the GPU turn). The grammar holds the reply from its first token, or after </think>.
