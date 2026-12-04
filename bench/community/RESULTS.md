@@ -21,6 +21,7 @@ Writing: tokens per second of a 512-token coding answer, median of the runs (5, 
 | [MacBook Pro (14-inch, 2026) · M5 Max 40-core GPU · 64 GB](#macbook-pro-14-inch-2026--m5-max-40-core-gpu--64-gb) | 1 |
 | [MacBook Pro (14-inch, 2026) · M5 Pro 16-core GPU · 48 GB](#macbook-pro-14-inch-2026--m5-pro-16-core-gpu--48-gb) | 3 |
 | [MacBook Pro (14-inch, 2026) · M5 Pro 20-core GPU · 64 GB](#macbook-pro-14-inch-2026--m5-pro-20-core-gpu--64-gb) | 6 |
+| [MacBook Pro (16-inch, 2026) · M5 Max 32-core GPU · 36 GB](#macbook-pro-16-inch-2026--m5-max-32-core-gpu--36-gb) | 1 |
 | [MacBook Pro (16-inch, 2026) · M5 Max 40-core GPU · 128 GB](#macbook-pro-16-inch-2026--m5-max-40-core-gpu--128-gb) | 1 |
 | [MacBook Pro (16-inch, 2026) · M5 Pro 20-core GPU · 48 GB](#macbook-pro-16-inch-2026--m5-pro-20-core-gpu--48-gb) | 3 |
 | [MacBook Pro (16-inch, 2026) · M5 Pro 20-core GPU · 64 GB](#macbook-pro-16-inch-2026--m5-pro-20-core-gpu--64-gb) | 2 |
@@ -364,6 +365,14 @@ Writing: tokens per second of a 512-token coding answer, median of the runs (5, 
 | Run | Writing, T = 0.6 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- | --- |
 | [2026-10-27](results/kapitsa-bench-2026-10-27-m5-pro-qwen3.8-flash-next-64gb-ea879f.json) | 44.0 tok/s | 47.2 tok/s | 378 tok/s | 366 tok/s | 0.29 s | 0.28 s | 37.0 GB + 5.5 mapped | pass | MTP | 0.2.22 | 27.0.1 | – |
+
+## MacBook Pro (16-inch, 2026) · M5 Max 32-core GPU · 36 GB
+
+### Hy4-flash · 4-bit
+
+| Run | Writing, T = 0.6 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- | --- |
+| [2026-12-03](results/kapitsa-bench-2026-12-03-m5-max-hy4-flash-4bit-quick-60ce7e.json) quick | 9.2 tok/s | 9.2 tok/s | 256 tok/s | – | 1.79 s | – | 24.2 GB + 3.0 mapped | pass | plain | 0.2.40 | 27.2.1 | – |
 
 ## MacBook Pro (16-inch, 2026) · M5 Max 40-core GPU · 128 GB
 
