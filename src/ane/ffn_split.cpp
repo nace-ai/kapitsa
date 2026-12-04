@@ -1,5 +1,6 @@
 // GPU + Neural Engine FFN split (see ffn_split.h).
 #include "ane/ffn_split.h"
+#include "loader/weight_files.h"
 #include "engine/device_profile.h"
 #include "util/log.h"
 
@@ -708,7 +709,7 @@ std::string model_key(const std::string& dir) {
   uint64_t h = fnv1a(real.data(), real.size());
   std::vector<std::string> files;
   for (auto& de : fs::directory_iterator(dir, ec))
-    if (de.path().extension() == ".safetensors") files.push_back(de.path().string());
+    if (is_safetensors_name(de.path().filename().string())) files.push_back(de.path().string());
   std::sort(files.begin(), files.end());
   for (const std::string& f : files) {
     const uint64_t sz = fs::file_size(f, ec);
