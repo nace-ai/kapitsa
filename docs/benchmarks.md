@@ -549,7 +549,7 @@ cells are the 2026-10-19 session ([results](../bench/results/2026-10-19-m1pro-16
 (1.13-1.67x) and decodes faster on the three Qwen models at every size. Two gaps remain: Dory's decode from 8K up (at
 32K Kapitsa writes 12 tok/s against mlx-lm's 19) and the Nano 9B v2, 1-5% behind mlx-lm on its lighter 4-bit file.
 
-The Qwen3.6-35B-A3B 2-bit row is unsloth's UD-IQ2_XXS GGUF on Kapitsa and llama.cpp b11669; the MLX engines don't read
+The Qwen3.6-35B-A3B 2-bit row is the community UD-IQ2_XXS GGUF on Kapitsa and llama.cpp b11669; the MLX engines don't read
 GGUF. For Flint's 2-bit row see [Flint with 2-bit experts](#recursive-flint-40b-a25b-with-2-bit-experts-m1-pro-16-gb-2026-10-22).
 
 ## Deep dives
@@ -700,7 +700,7 @@ llama.cpp reads 0-5% faster from 2K to 16K, Kapitsa from 32K.
 
 #### 2-bit experts on a 16 GB M1 Pro (2026-10-22)
 
-The 4-bit export (22.6 GB) does not fit 16 GB; unsloth's `flint-UD-IQ2_XXS.gguf` (11.9 GB) does. Kapitsa's
+The 4-bit export (22.6 GB) does not fit 16 GB; the 2-bit community GGUF `flint-UD-IQ2_XXS.gguf` (11.9 GB) does. Kapitsa's
 `flint:16gb` keeps its routed experts in their IQ blocks ([#324](https://github.com/nace-ai/kapitsa/pull/324)) and
 requantizes the rest; llama.cpp (master `d772569`) runs the file as it is. Runs alternated L K L K, an 8K context, the 4K
 prompt only ([results](../bench/results/2026-10-22-flint-16gb-m1pro/README.md)):
@@ -841,7 +841,7 @@ from its loaded HTTP TTFT benchmark. On an M4 Pro (20 GPU cores, 48 GiB, macOS 1
 75-token chat prompt, a warmup and three greedy 256-token continuations, without early EOS. MLX therefore sets
 the same-Mac 9B bar for this run. This short-prompt yardstick does not claim either engine wins at every context.
 
-MLX used Kapitsa's Qwen3.5-9B MLX 4-bit weights and its native activation dtype; llama.cpp used unsloth's Q4_K_M
+MLX used Kapitsa's Qwen3.5-9B MLX 4-bit weights and its native activation dtype; llama.cpp used a community Q4_K_M
 GGUF (different quantization), all layers on the GPU and flash attention enabled. A 7 GiB RAM disk held the GGUF
 through **both** engines' timed runs, then was detached. The native probes, versions, model hashes, generated
 tokens and contention samples are in the [M4 evidence](../bench/results/2026-11-07-pr775-m4-default-share/README.md).

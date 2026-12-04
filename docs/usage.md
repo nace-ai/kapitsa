@@ -156,7 +156,7 @@ Each Qwen model comes in several precisions, its variants. Download sizes, compa
 | `6bit` | MLX affine 6-bit, group 64: the quality choice | 5.6 GB | - | 26.9 GB | 30.7 GB |
 | `8bit` | MLX affine 8-bit, group 64 | 6.7 GB | - | 33.6 GB | 39.4 GB |
 | `bf16` | unquantized, where it fits | 10.6 GB | - | 58.8 GB | 71.9 GB |
-| `16gb` | 2-bit experts: unsloth's UD-IQ2_XXS GGUF, imported ([GGUF files](#gguf-files)); `35b` takes it where `4bit` does not fit (16 and 24 GB Macs) | - | - | - | 10.8 GB |
+| `16gb` | 2-bit experts: a community UD-IQ2_XXS GGUF, imported ([GGUF files](#gguf-files)); `35b` takes it where `4bit` does not fit (16 and 24 GB Macs) | - | - | - | 10.8 GB |
 
 Each step up stays closer to the original weights, decodes slower and needs more memory; `kapitsa doctor` shows which
 variants fit this Mac. Every variant but `16gb` keeps the model's MTP head and draft model; each pins its repo to a
@@ -171,7 +171,7 @@ next-token distributions are a KL of 0.020 from the BF16 checkpoint's on average
 top token at 94% of positions. With `nvfp4` the LM head loads as 8-bit rows (quantized from its BF16 at load: a
 next-token KL of 7e-6 from the BF16 head, the same top token at 319 of 320 positions, about 7% faster writing;
 `NI_DORY_HEAD=bf16` keeps it BF16). Flint has two: `4bit` (the default, Recursive's MLX export) and `16gb`
-(unsloth's UD-IQ2_XXS GGUF, imported: [GGUF files](#gguf-files)).
+(a 2-bit community GGUF, imported: [GGUF files](#gguf-files)).
 
 ### Other models
 
@@ -357,7 +357,7 @@ never fetches one and does not record that as a choice.
 | IQ3_XXS, IQ3_S, Q3_K | 4-bit group 32 |
 | IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, Q2_K | 3-bit group 64 |
 
-In a mostly 4-bit-or-better file (unsloth's UD mixes, for example), the 1-3-bit tensors take the file's majority format.
+In a mostly 4-bit-or-better file (the community UD mixes, for example), the 1-3-bit tensors take the file's majority format.
 The experts of mixture-of-experts layers take 5-bit group 64 from 4-bit types, 4-bit group 64 from 3-bit and 3-bit group
 64 from 1-2-bit types, except routed experts in IQ2_XXS, IQ2_S or IQ3_S (and IQ3_XXS or IQ1_S with
 `KAPITSA_IMPORT_IQ_NEW=1`): those stay in the file's own blocks, which Kapitsa's kernels read as they are. The folder's experts file is then an APFS clone of the GGUF (no second copy; on
@@ -401,7 +401,7 @@ which stay as they are; attention, the dense MLP and the shared expert take 4-bi
 64, the LM head 6-bit group 64, and the router stays bf16. A Flint GGUF whose routed experts are all Q8_0 or Q6_K
 (ggml-org's `Flint-Q8_0.gguf`) imports for precision instead: the experts, the shared expert and every other linear in
 8-bit group 64, the router bf16, about twice the 4-bit pack's memory. A Flint GGUF with other experts (Recursive's Q4_1
-file) is refused, pointing at `flint:4bit`. unsloth's `flint-UD-IQ2_XXS.gguf`
+file) is refused, pointing at `flint:4bit`. The 2-bit community GGUF `flint-UD-IQ2_XXS.gguf`
 ([unsloth/flint-GGUF](https://huggingface.co/unsloth/flint-GGUF), 11.9 GB; IQ1_S, IQ2_XXS, IQ2_S and IQ3_XXS experts)
 imports in 6 s into 11.73 GB of weights, 13.0 GB on disk in all with the file's 11.9 GB (the experts file is an APFS
 clone of it). In a 16 GB Mac's 12.2 GB budget that leaves room for one conversation of 8K tokens: the engine runs it

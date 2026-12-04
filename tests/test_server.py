@@ -485,7 +485,7 @@ def cli_checks(kapitsa):
               j.get("revision") == rev and j.get("companions") == [] and
               j.get("id") == (name if default else name + ":" + dv) and
               j.get("dir") == os.path.join(models, name + "-" + dv), json.dumps(j))
-    # the 35B's 16gb: one pinned file of unsloth's GGUF repo, imported after its download; no drafter (offline here,
+    # the 35B's 16gb: one pinned file of a community GGUF repo, imported after its download; no drafter (offline here,
     # so the import is not planned: its size on disk is unknown)
     for a in ["35b:16gb", "QWEN3.6-35B-A3B:16GB", "unsloth/Qwen3.6-35B-A3B-GGUF"]:
         j = plan(a)
@@ -575,7 +575,7 @@ def cli_checks(kapitsa):
     for a in ["35b:16gb", "35b:4bit"]:
         rc, out, err = run("rm", a)
         check(f"cli: rm {a} deletes it", rc == 0 and "Deleted qwen3.6-35b-a3b:" + a.split(":")[1] in out, out + err)
-    # Flint's 16gb: unsloth's UD-IQ2_XXS GGUF, imported after its download; `flint` takes it where the 4-bit does not
+    # Flint's 16gb: a community UD-IQ2_XXS GGUF, imported after its download; `flint` takes it where the 4-bit does not
     # fit (planned from a Flint config and a header of each variant's weights: 22.6 and 11.7 GB)
     for a in ["flint:16gb", "FLINT:16GB", "unsloth/flint-GGUF"]:
         j = plan(a)
