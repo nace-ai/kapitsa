@@ -189,8 +189,9 @@ A folder needs `config.json`, the `*.safetensors` weights and `tokenizer.json`, 
 keep Qwen's head (Jundot's oQ `-mtp` packs; quantized as their `config.json` says, the experts of a MoE head stacked as
 the trunk's). The official Hugging Face checkpoints of the dense models run as well. A Qwen3.8-Flash-Next
 (`qwen4_exp`) folder also needs its n-gram table: `ple.safetensors`, a GGUF's in `ple.gguf` (read when present; see
-the Q2_0 folders below), or a Sushi pack's `ngram_table.bin` (read when there is no `ple.safetensors`). A Qwen 4 model
-(a `qwen4*` model_type other than `qwen4_exp`, or a `qwen4_exp` config with settings that path does not run: more than
+the Q2_0 folders below), or a Sushi pack's `ngram_table.bin` (read when there is no `ple.safetensors`). Qwen4-35B-A3B
+(`qwen4_moe`) runs on the same path, with the same n-gram table. A Qwen 4 model
+(any other `qwen4*` model_type, or a `qwen4_exp` or `qwen4_moe` config with settings that path does not run: more than
 4,096 hidden, more than 512 experts or 16 per token, several n-gram layers or n-grams past 8, no sparse-attention
 indexer and the like) is refused with each difference, by `pull` before any weights and by `serve` before loading
 ([`qwen4_config.h`](../src/model/qwen4_config.h)); RoPE scaling (YaRN), an MTP head of more than one layer (it drafts
