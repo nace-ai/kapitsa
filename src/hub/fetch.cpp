@@ -49,7 +49,7 @@
 #include <thread>
 
 #ifndef KAPITSA_VERSION
-#define KAPITSA_VERSION "0.2.40"
+#define KAPITSA_VERSION "0.2.41"
 #endif
 
 namespace ni::hub {
