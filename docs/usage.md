@@ -1030,8 +1030,9 @@ tools and MCP servers work as usual:
   models from omp's `/model` list. The model goes as `--models kapitsa/<model>`: omp refuses a `--model` that has a
   `:` in it (`qwen3.6-35b-a3b:6bit`) before it loads extensions. Ctrl+P then cycles through that model only. omp's other
   model roles (smol, slow, plan) keep your own settings. A `kapitsa` provider of your own in
-  `~/.omp/agent/models.yml` takes the place of the extension's for the models it lists: remove or rename it. Install
-  it with `bun install -g @oh-my-pi/pi-coding-agent`.
+  `~/.omp/agent/models.yml` takes the place of the extension's for the models it lists. When its address is not the
+  server's, omp stops before the session starts, with the address it would have used, and sends nothing: remove or
+  rename that provider. Install it with `bun install -g @oh-my-pi/pi-coding-agent`.
 - **Hermes** (Nous Research) uses the `openai-api` provider, OpenAI-compatible on `/v1` (Responses transport). The
   command passes `--provider openai-api -m <model>` on the CLI so a first run needs no `hermes model` step.
   `OPENAI_BASE_URL` and `OPENAI_API_KEY` point at the server. Install it with
