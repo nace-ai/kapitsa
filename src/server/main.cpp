@@ -2312,6 +2312,8 @@ static int pull(int argc, char** argv) {
       continue;
     }
     const bool had = hub::is_current(ref);
+    bool updated = false;
+    po.updated = &updated;
     try {
       hub::ensure(ref, po);
     } catch (const hub::Stopped& e) {
@@ -2319,15 +2321,16 @@ static int pull(int argc, char** argv) {
     } catch (const hub::Error& e) {
       return fail(e.what());
     }
+    const bool unchanged = had && !updated;
     const std::string start = ref.model ? hub::short_name(*ref.model, *ref.variant) : ref.name;
     if (term::fancy()) {
-      ui::ok(term::clip(term::bold(ref.name) + (had ? " is already downloaded" : " is ready") + term::dim("  " + hub::tilde(ref.dir)),
+      ui::ok(term::clip(term::bold(ref.name) + (unchanged ? " is already downloaded" : " is ready") + term::dim("  " + hub::tilde(ref.dir)),
                         term::columns() - 5),
              true);
       ui::note("kapitsa serve --model " + start + " starts it", true);
     } else {
       printf("%s %s in %s. Start it: kapitsa serve --model %s\n", ref.name.c_str(),
-             had ? "is already downloaded" : "is ready", hub::tilde(ref.dir).c_str(), start.c_str());
+             unchanged ? "is already downloaded" : "is ready", hub::tilde(ref.dir).c_str(), start.c_str());
     }
   }
   return 0;

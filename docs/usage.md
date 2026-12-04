@@ -182,7 +182,9 @@ and bias without changing the packed weights), mixed recipes included, except on
 the repo's `config.json` before any weights, then downloads its top-level files except other formats (`.gguf`, `.bin`,
 images and the like; an EXL3 pack's `ngram_table.bin` is kept). A catalog variant's repo
 (`mlx-community/Qwen3.6-35B-A3B-6bit`) comes with that variant's MTP head and draft model; other repos use the MTP head
-they contain, if any.
+they contain, if any. An unpinned Hugging Face repo (`org/name`, without `@revision`) checks the Hub head on `pull` and
+`serve` and fetches only the files that changed (offline, it keeps using the copy it has); a pinned `org/name@revision`
+reuses its completed folder without touching the network.
 
 A folder needs `config.json`, the `*.safetensors` weights and `tokenizer.json`, and may hold an MTP head in
 `mtp.safetensors` or in its own shards: the official checkpoints' `mtp.*`, or `language_model.mtp.*` in MLX packs that

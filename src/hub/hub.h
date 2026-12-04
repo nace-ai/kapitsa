@@ -138,10 +138,14 @@ struct PullOptions {
   // Asked when the download does not fit the disk (in a terminal, ui::make_room offers to delete other downloaded
   // models); true when it freed space, and the check runs again
   std::function<bool(const SpaceShort&)> make_room;
+  // Set to true when ensure() writes a fresh or refreshed manifest (left unchanged when already up to date or reused offline)
+  bool* updated = nullptr;
 };
 
-// Makes sure everything the model needs is in ref.dir and returns it. A finished download (its manifest, written
-// last) is reused without any network access. Otherwise: list the repos, take what is already there (finished
+// Makes sure everything the model needs is in ref.dir and returns it. A finished catalog download or pinned @revision
+// repo (its manifest, written last) is reused without any network access. An unpinned Hugging Face repo (org/name)
+// checks the Hub head against the manifest's commit and fetches only changed files (offline, it keeps the copy here).
+// Otherwise: list the repos, take what is already there (finished
 // files, and in a folder Kapitsa did not download only those that match the pinned checksums; the Hugging Face cache;
 // `from` folders; checksums verified, APFS clones so no extra disk), check the free disk space, download the rest in
 // parallel ranges (resumable: run again after an interruption), build the MTP
@@ -167,7 +171,8 @@ bool drafter_declined(const std::string& dir);
 void set_drafter_declined(const std::string& dir, bool declined);
 // Every file the manifest lists is there (a finished download).
 bool is_complete(const std::string& dir);
-// Finished, and (catalog models) at the revisions this Kapitsa pins: ensure() needs no network.
+// Finished locally, and (catalog models) at the revisions this Kapitsa pins (offline check; ensure() also checks the
+// Hub head for an unpinned Hugging Face repo).
 bool is_current(const ModelRef& ref);
 // Whether `dir` is a plan folder (plan_dir's: ~/.cache/kapitsa/plans/<model>-<variant>), and whether that plan holds
 // this Kapitsa's variant of the model: a plan's files are the model, so it is as present as a download, but it is not

@@ -47,6 +47,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 
 #ifndef KAPITSA_VERSION
 #define KAPITSA_VERSION "0.2.43"
@@ -1330,6 +1331,22 @@ void remove_if_empty(const std::string& dir) {
   }
 }
 
+bool is_unpinned_repo(const ModelRef& ref) {
+  return ref.kind == ModelRef::kRepo && ref.revision.empty();
+}
+
+bool is_safe_manifest_relpath(const std::string& p) {
+  if (p.empty() || p[0] == '/' || p.find('\\') != std::string::npos) return false;
+  for (size_t i = 0; i < p.size();) {
+    const size_t slash = p.find('/', i);
+    const std::string seg = p.substr(i, slash == std::string::npos ? std::string::npos : slash - i);
+    if (seg.empty() || seg == "." || seg == ".." || seg == ".kapitsa") return false;
+    if (slash == std::string::npos) break;
+    i = slash + 1;
+  }
+  return true;
+}
+
 std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   for (const auto& d : opt.from) {
     uint64_t sz;
@@ -1342,7 +1359,22 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   const bool adopt = is_dir(ref.dir) && !is_dir(ref.dir + "/.kapitsa");
   mkdirs(ref.dir);
   FolderLock lock(ref.dir);
-  if (is_current(ref)) return ref.dir;  // another kapitsa just finished it
+  const bool unpinned = is_unpinned_repo(ref);
+  if (!unpinned && is_current(ref)) return ref.dir;  // another kapitsa just finished it
+  const bool had_complete = unpinned && is_complete(ref.dir);
+  std::string have_commit;
+  std::vector<std::string> old_manifest_files;
+  if (had_complete) {
+    try {
+      const json m = json::parse(read_text(manifest_path(ref.dir)));
+      have_commit = m.value("commit", std::string());
+      if (m.contains("files") && m["files"].is_array()) {
+        for (const auto& f : m["files"])
+          if (f.contains("path") && f["path"].is_string()) old_manifest_files.push_back(f["path"].get<std::string>());
+      }
+    } catch (...) {
+    }
+  }
   HubAuth auth;
   HttpClient api(30);
   // a GGUF variant: its pinned file, then the import (no file list to fetch)
@@ -1352,10 +1384,18 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   std::unique_ptr<term::Spinner> spin;
   if (opt.progress && term::fancy())
     spin = std::make_unique<term::Spinner>(gguf ? "Preparing " + term::bold(ref.name) + term::dim(" (" + ref.variant->gguf.path + ")")
-                                                : "Fetching the file list of " + term::bold(ref.name) + term::dim(" from " + endpoint_host()));
-  else if (opt.progress && !gguf) fprintf(stderr, "Fetching the file list of %s from %s...\n", ref.name.c_str(), endpoint_host().c_str());
+                                                : (had_complete ? "Checking " : "Fetching the file list of ") + term::bold(ref.name) +
+                                                      term::dim((had_complete ? " on " : " from ") + endpoint_host()));
+  else if (opt.progress && !gguf)
+    fprintf(stderr, had_complete ? "Checking %s on %s...\n" : "Fetching the file list of %s from %s...\n",
+            ref.name.c_str(), endpoint_host().c_str());
 
   const Listing main = gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
+  // An unpinned Hugging Face repo whose Hub head matches the manifest's commit needs no re-check or downloads.
+  if (had_complete && !have_commit.empty() && have_commit == main.commit) {
+    if (spin) spin->done();
+    return ref.dir;
+  }
   if (ref.kind == ModelRef::kRepo) check_supported(api, auth, main);
 
   std::vector<std::unique_ptr<Target>> targets;
@@ -1565,6 +1605,14 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
                 " or set KAPITSA_HOME to a folder on a bigger disk.");
   }
   for (auto& [src, t] : reuse) place(src, t->final_path);
+  if (!old_manifest_files.empty()) {
+    std::unordered_set<std::string> keep;
+    for (const auto& e : mfiles)
+      if (e.contains("path") && e["path"].is_string()) keep.insert(e["path"].get<std::string>());
+    for (const auto& old_rel : old_manifest_files)
+      if (is_safe_manifest_relpath(old_rel) && keep.find(old_rel) == keep.end())
+        unlink((ref.dir + "/" + old_rel).c_str());
+  }
   const bool tui = opt.progress && term::fancy();
   if (spin) spin->done();
   if (tui && adopt && n_differ)
@@ -1651,6 +1699,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   m["completed_at"] = now_iso();
   m["kapitsa"] = KAPITSA_VERSION;
   write_atomic(manifest_path(ref.dir), m.dump(2) + "\n");
+  if (opt.updated) *opt.updated = true;
   for (const auto& t : targets)  // the companions' part folders (dflash/ ...), then the parts folder: empty now
     for (std::string d = dirname_of(t->part_path); d.size() > ref.dir.size() + 15 && rmdir(d.c_str()) == 0;) d = dirname_of(d);
   rmdir((ref.dir + "/.kapitsa/parts").c_str());  // (fails harmlessly if something is left)
@@ -1665,7 +1714,7 @@ void stop_downloads() {
 }
 
 std::string ensure(const ModelRef& ref, const PullOptions& opt) {
-  if (ref.kind == ModelRef::kLocal || is_current(ref)) return ref.dir;
+  if (ref.kind == ModelRef::kLocal || (!is_unpinned_repo(ref) && is_current(ref))) return ref.dir;
   const bool existed = is_dir(ref.dir);
   try {
     return ensure_impl(ref, opt);

@@ -21,14 +21,16 @@ def download_checks(kapitsa, check):
     def blob(data):
         return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
-    listing = {"sha": "fixture-revision", "siblings": []}
-    for name, data in files.items():
-        entry = {"rfilename": name, "size": len(data)}
-        if name.endswith(".safetensors"):
-            entry["lfs"] = {"sha256": hashlib.sha256(data).hexdigest()}
-        elif name != "NOTICE":
-            entry["blobId"] = blob(data)
-        listing["siblings"].append(entry)
+    def make_listing(sha, file_map):
+        entries = []
+        for name, data in file_map.items():
+            entry = {"rfilename": name, "size": len(data)}
+            if name.endswith(".safetensors"):
+                entry["lfs"] = {"sha256": hashlib.sha256(data).hexdigest()}
+            elif name != "NOTICE":
+                entry["blobId"] = blob(data)
+            entries.append(entry)
+        return {"sha": sha, "siblings": entries}
 
     class Hub(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -39,15 +41,17 @@ def download_checks(kapitsa, check):
             if self.server.unavailable:
                 self.send_error(404)
                 return
+            rev = self.server.commit
+            file_map = self.server.files
             if self.path in ("/api/models/test/resume/revision/main?blobs=true",
                              "/api/models/test/resume/revision/refs%2Fpr%2F123?blobs=true"):
-                data = json.dumps(listing).encode()
-            elif self.path.startswith("/test/resume/resolve/fixture-revision/"):
+                data = json.dumps(make_listing(rev, file_map)).encode()
+            elif self.path.startswith(f"/test/resume/resolve/{rev}/"):
                 name = self.path.rsplit("/", 1)[1]
-                if name not in files:
+                if name not in file_map:
                     self.send_error(404)
                     return
-                data = files[name]
+                data = file_map[name]
                 if self.server.corrupt and name == "model.safetensors":
                     data = b"bad weights"
             else:
@@ -71,6 +75,8 @@ def download_checks(kapitsa, check):
     server.requests = []
     server.unavailable = False
     server.corrupt = False
+    server.commit = "fixture-revision"
+    server.files = dict(files)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -122,11 +128,31 @@ def download_checks(kapitsa, check):
                   all((model / name).read_bytes() == old[name] and (model / name).stat().st_mtime_ns == stamp
                       for name, stamp in kept.items())
                   and not any(path.rsplit("/", 1)[-1] in kept and span for path, span in server.requests))
+            # Same Hub commit: checks the listing once, touches no files, reports already downloaded.
+            server.requests.clear()
+            same_stamps = {name: (model / name).stat().st_mtime_ns for name in files}
+            unchanged = pull(home)
+            check("pull: an up-to-date unpinned repo checks the Hub head without downloading files",
+                  unchanged.returncode == 0
+                  and server.requests == [("/api/models/test/resume/revision/main?blobs=true", None)]
+                  and "already downloaded" in unchanged.stdout
+                  and all((model / name).stat().st_mtime_ns == stamp for name, stamp in same_stamps.items()),
+                  unchanged.stdout + unchanged.stderr)
+
             server.unavailable = True
             server.requests.clear()
             completed = pull(home)
-            check("pull: a completed manifest is still reused offline",
-                  completed.returncode == 0 and not server.requests, completed.stderr)
+            check("pull: a completed unpinned repo falls back to its local copy when the Hub is unavailable",
+                  completed.returncode == 0 and "Using the copy of test/resume already here" in completed.stderr
+                  and not any(span for _, span in server.requests)
+                  and all((model / name).read_bytes() == (old[name] if name == "NOTICE" else files[name])
+                          for name in files),
+                  completed.stdout + completed.stderr)
+
+            server.requests.clear()
+            pinned_offline = pull(revision_home, "test/resume@refs/pr/123")
+            check("pull: a completed pinned @revision repo is reused offline without network requests",
+                  pinned_offline.returncode == 0 and not server.requests, pinned_offline.stderr)
 
             # A failed transfer can also leave verified final files but no manifest.
             home = root / "transfer"
@@ -232,6 +258,74 @@ def download_checks(kapitsa, check):
                 check("pull: a different ref cannot reuse the legacy revision " + saved,
                       other.returncode != 0 and server.requests and (legacy / "model.safetensors").read_bytes() == data
                       and json.loads(meta.read_bytes())["revision"] == saved, other.stderr)
+
+            # Unpinned repo refresh (#1499): changed/added files fetched, unchanged kept, dropped files removed.
+            server.unavailable = False
+            server.corrupt = False
+            v1_files = {
+                "config.json": config,
+                "model.safetensors": b"weights v1!",
+                "chat_template.jinja": b"{{ old }}",
+                "tokenizer.json": b"unchanged tokenizer",
+                "README.md": b"will be dropped",
+            }
+            server.commit = "commit-v1"
+            server.files = dict(v1_files)
+            refresh_home = root / "refresh"
+            refresh_model = refresh_home / "models" / "test--resume"
+            refresh_manifest = refresh_model / ".kapitsa" / "manifest.json"
+            first = pull(refresh_home)
+            check("pull: initial unpinned pull succeeds at commit-v1",
+                  first.returncode == 0 and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v1",
+                  first.stderr)
+
+            kept_v1 = {name: (refresh_model / name).stat().st_mtime_ns
+                       for name in ("config.json", "tokenizer.json")}
+            v2_files = {
+                "config.json": config,
+                "model.safetensors": b"weights v2!",  # same length, new sha256
+                "chat_template.jinja": b"{{ fixed template v2 }}",  # different length & blobId
+                "tokenizer.json": b"unchanged tokenizer",
+                "added.txt": b"new file in v2",
+            }
+            server.commit = "commit-v2"
+            server.files = dict(v2_files)
+            server.requests.clear()
+            refreshed = pull(refresh_home)
+            range_names = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            check("pull: unpinned repo refreshes changed and added files when Hub head advances",
+                  refreshed.returncode == 0 and "is ready" in refreshed.stdout
+                  and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
+                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items())
+                  and not (refresh_model / "README.md").exists()
+                  and range_names == {"model.safetensors", "chat_template.jinja", "added.txt"}
+                  and all((refresh_model / name).stat().st_mtime_ns == stamp for name, stamp in kept_v1.items()),
+                  f"rc={refreshed.returncode} ranges={sorted(range_names)}\n{refreshed.stdout}{refreshed.stderr}")
+
+            server.requests.clear()
+            second = pull(refresh_home)
+            check("pull: second pull at refreshed commit-v2 does not re-download",
+                  second.returncode == 0 and "already downloaded" in second.stdout
+                  and server.requests == [("/api/models/test/resume/revision/main?blobs=true", None)],
+                  second.stdout + second.stderr)
+
+            # Interrupted refresh (corrupt weight during v2 -> v3): fails without publishing v3, retry completes.
+            v3_files = {k: v for k, v in v2_files.items() if k != "added.txt"}
+            v3_files["model.safetensors"] = b"weights v3!"
+            server.commit = "commit-v3"
+            server.files = dict(v3_files)
+            server.corrupt = True
+            bad_refresh = pull(refresh_home)
+            check("pull: corrupt weight during unpinned refresh does not publish commit-v3",
+                  bad_refresh.returncode != 0 and "checksum mismatch" in bad_refresh.stderr
+                  and not refresh_manifest.exists(), bad_refresh.stderr)
+            server.corrupt = False
+            ok_refresh = pull(refresh_home)
+            check("pull: retry after interrupted refresh finishes commit-v3 and removes dropped files",
+                  ok_refresh.returncode == 0 and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v3"
+                  and not (refresh_model / "added.txt").exists()
+                  and all((refresh_model / name).read_bytes() == data for name, data in v3_files.items()),
+                  ok_refresh.stderr)
     finally:
         server.shutdown()
         server.server_close()
