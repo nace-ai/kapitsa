@@ -2341,10 +2341,15 @@ std::vector<TemplateTag> chat_template_tags(const std::string& src) {
     } else if (src.compare(i, 2, "{{") == 0 || src.compare(i, 2, "{%") == 0) {
       const char close = src[i + 1] == '{' ? '}' : '%';
       size_t k = i + 2;
-      while (k < n && !(src[k] == close && k + 1 < n && src[k + 1] == '}')) {
+      int depth = 0;  // dictionary braces: a "}}" inside {{ }} closes the tag only outside them
+      while (k < n && !(src[k] == close && k + 1 < n && src[k + 1] == '}' && (close == '%' || depth == 0))) {
         if (src[k] == '\'' || src[k] == '"') {  // a string literal: skip it whole
           const char q = src[k++];
           while (k < n && src[k] != q) k += src[k] == '\\' ? 2 : 1;
+        } else if (src[k] == '{') {
+          ++depth;
+        } else if (src[k] == '}' && depth > 0) {
+          --depth;
         }
         ++k;
       }
@@ -2374,19 +2379,26 @@ std::string chat_template_sort_rewritten(const std::string& src_in) {
     std::smatch m;
     if (src_in[t.begin + 1] != '%' || !std::regex_match(b, e, m, srt)) continue;
     const std::string a = m[2].str() + "." + m[3].str();
-    // the helper namespaces are named after the list, so two sorts in one template do not share state
-    const std::string srt_ns = "srt_" + m[2].str() + "_" + m[3].str(), ins_ns = "ins_" + m[2].str() + "_" + m[3].str();
+    // the helper names are ones the template does not contain (a template's own variable is never overwritten), and
+    // differ per sort: a name is grown by "_" until it occurs in neither the template nor the text built so far
+    const auto fresh = [&](std::string name) {
+      while (src_in.find(name) != std::string::npos || out.find(name) != std::string::npos) name += "_";
+      return name;
+    };
+    const std::string tail = "_" + m[2].str() + "_" + m[3].str();
+    const std::string srt_ns = fresh("srt" + tail), ins_ns = fresh("ins" + tail), item = fresh("srt_item" + tail),
+                      kept = fresh("srt_kept" + tail);
     const std::string loop =
         "{%" + m[1].str() + " set " + srt_ns + " = namespace(out=[]) -%}"
-        "{%- for item in " + a + " -%}"
+        "{%- for " + item + " in " + a + " -%}"
         "{%- set " + ins_ns + " = namespace(done=false, res=[]) -%}"
-        "{%- for kept in " + srt_ns + ".out -%}"
-        "{%- if not " + ins_ns + ".done and item['position'] < kept['position'] -%}"
-        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- set " + ins_ns + ".done = true -%}"
+        "{%- for " + kept + " in " + srt_ns + ".out -%}"
+        "{%- if not " + ins_ns + ".done and " + item + "['position'] < " + kept + "['position'] -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + item + "] -%}{%- set " + ins_ns + ".done = true -%}"
         "{%- endif -%}"
-        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [kept] -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + kept + "] -%}"
         "{%- endfor -%}"
-        "{%- if not " + ins_ns + ".done -%}{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- endif -%}"
+        "{%- if not " + ins_ns + ".done -%}{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + item + "] -%}{%- endif -%}"
         "{%- set " + srt_ns + ".out = " + ins_ns + ".res -%}"
         "{%- endfor -%}"
         "{%- set " + a + " = " + srt_ns + ".out " + m[4].str() + "%}";

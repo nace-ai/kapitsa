@@ -3411,6 +3411,15 @@ void chat_template_sort_variants_unit() {
                "{%- set c.l = c.l | sort(attribute='position') -%}{% for x in c.l %}{{ x.v }}{% endfor %}");
   check(out == "yxz", "sort rewrite: integer positions compare as integers (9, 10, 100)", out);
   check(chat_template_sort_rewritten("no sort here") == "no sort here", "sort rewrite: a template without it is unchanged");
+  // the rewrite's helper names never overwrite the template's own variables
+  out = render("{%- set srt_st_l = 'keep1' -%}{%- set ins_st_l = 'keep2' -%}{%- set srt_item_st_l = 'keep3' -%}{%- set srt_kept_st_l = 'keep4' -%}{%- set item = 'keep5' -%}{%- set kept = 'keep6' -%}"
+               + decl + tag + show + "|{{ srt_st_l }}{{ ins_st_l }}{{ srt_item_st_l }}{{ srt_kept_st_l }}{{ item }}{{ kept }}");
+  check(out == "bdac|keep1keep2keep3keep4keep5keep6", "sort rewrite: a template's own srt_/ins_/item/kept variables survive the rewrite", out);
+  out = render(decl + tag + "{%- set srt_st_l = 'later' -%}" + show + "{{ srt_st_l }}");
+  check(out == "bdaclater", "sort rewrite: a variable set after the sort and named like its helper is the template's", out);
+  out = render("{%- set p = namespace(l=[{'position': 2, 'v': 'x'}, {'position': 1, 'v': 'y'}]) -%}{%- set p.l = p.l | sort(attribute='position') -%}"
+               "{%- set p.l = p.l | sort(attribute='position') -%}{% for x in p.l %}{{ x.v }}{% endfor %}");
+  check(out == "yx", "sort rewrite: the same sort twice (their helper names differ)", out);
   // text that only prints the tag stays as it is
   const std::string raw = "{% raw %}" + tag + "{% endraw %}";
   check(chat_template_sort_rewritten(raw) == raw, "sort rewrite: a raw block is not rewritten");
@@ -3432,6 +3441,11 @@ void chat_template_sort_variants_unit() {
   check(!chat_template_sort_left("{{ x | sort }}").empty() && !chat_template_sort_left("{{ x|sort }}").empty(), "sort left: a bare sort is refused");
   check(chat_template_sort_left("{# c #}\n{{ x }}\n  {%- if y | sort -%}").find("if y | sort") != std::string::npos, "sort left: a real filter after a comment is found");
   check(chat_template_sort_left("lists are shown | sort of {{ x }}").empty(), "sort left: text outside tags passes");
+  // dictionary braces: a "}}" inside {{ }} closes the tag only outside them
+  check(!chat_template_sort_left("{{ [{'outer': {'inner': 1}}] | sort }}").empty(), "sort left: a sort after nested dictionary braces is refused");
+  check(!chat_template_sort_left("{{ {'a': 1}}} {% if x | sort %}{% endif %}").empty(), "sort left: a tag that ends right after a dictionary is closed there, the next sort is found");
+  check(chat_template_sort_left("{{ {'a': {'b': 1}} }}{{ '| sort' }}").empty(), "sort left: nested dictionary braces then a string naming sort passes");
+  check(!chat_template_sort_left("{% set d = {'k': {'j': 1}} | sort %}").empty(), "sort left: a sort after a dictionary in a {% %} tag is refused");
   check(chat_template_sort_left("{{ sorted_items }} {{ x | sorted }}").empty(), "sort left: a longer word is not sort");
   check(chat_template_sort_left("{% raw %}{{ x | sort }}{% endraw %}{{ y }}").empty(), "sort left: a raw body passes");
 }
