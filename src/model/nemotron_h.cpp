@@ -597,7 +597,7 @@ void NemotronH::prewarm_pipelines() {
                                    "nh_rows", "nh_gnorm", "nh_conv_ring", "nh_accept", "nh_capture", "nh_gemm_",
                                    "nh_lili", "nh_cand", "nh_dconv", "nh_qk_norm", "nh_swiglu", "nh_add", "nh_bias",
                                    "nh_block_tok", "nh_anchor", "nh_iq2_fill_tables2", "topk_stage1", "sample_stage2",
-                                   "copy_u32", "kv_regrow", "nh_x4_", "nh_x2_", "nh_x8_", "nh_xb_", "nh_dsp_",
+                                   "copy_u32", "kv_regrow", "kv_copy_prefix", "nh_x4_", "nh_x2_", "nh_x8_", "nh_xb_", "nh_dsp_",
                                    "nh_kv_tree", "nh_kf_", "nh_x4t", "nh_x2t", "nh_ssd", "nh_xq8_"};
   // the kernels only a dense model runs (the tail variants, head dim 80's scan, 5-head prefill attention, layout L2's
   // relu^2 decode, the short scans of several rows per simdgroup but the M5's nh_ssm1r4): not created for the MoE
@@ -1532,6 +1532,8 @@ void NemotronH::drop_kv(Seq& s) {
 void NemotronH::reset(Seq& s) {
   s.n_pend = 0;
   s.pend_tree = false;
+  s.pend_pos = 0;
+  s.pend_half = 0;
   for (auto& b : s.conv)
     if (b) memset(b.ptr(), 0, b.size);
   for (auto& b : s.rec)
@@ -1571,11 +1573,30 @@ void NemotronH::save(Encoder& e, const Seq& s, Checkpoint& c, int pos) {
 void NemotronH::restore(Encoder& e, Seq& s, const Checkpoint& c) {
   s.n_pend = 0;
   s.pend_tree = false;
+  s.pend_pos = 0;
+  s.pend_half = 0;
   for (int i = 0; i < cfg_.layers; ++i)
     if (cfg_.kind[size_t(i)] == 'M') {
       enc_copy(e, c.conv[size_t(i)], s.conv[size_t(i)]);
       enc_copy(e, c.rec[size_t(i)], s.rec[size_t(i)]);
     }
+}
+
+bool NemotronH::copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) {
+  if (n <= 0 || n > src.cap || n > dst.cap) return false;
+  const uint32_t n16 = uint32_t(cfg_.hd) * 2 / 16;  // 16-byte words per position
+  const uint32_t p[4] = {uint32_t(n) * n16, uint32_t(src.cap) * n16, uint32_t(dst.cap) * n16, 0};
+  for (int i = 0; i < cfg_.layers; ++i) {
+    if (cfg_.kind[size_t(i)] != 'A') continue;
+    for (int kv = 0; kv < 2; ++kv) {
+      e.use(pipe("kv_copy_prefix"));
+      e.buf(0, kv ? src.vc[size_t(i)] : src.kc[size_t(i)]);
+      e.buf(1, kv ? dst.vc[size_t(i)] : dst.kc[size_t(i)]);
+      e.bytes(2, p, sizeof p);
+      e.dispatch((p[0] + 255) / 256, uint32_t(cfg_.hkv), 1, 256);
+    }
+  }
+  return true;
 }
 
 // ---- encoders ----

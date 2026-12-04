@@ -485,7 +485,7 @@ def cli_checks(kapitsa):
               j.get("revision") == rev and j.get("companions") == [] and
               j.get("id") == (name if default else name + ":" + dv) and
               j.get("dir") == os.path.join(models, name + "-" + dv), json.dumps(j))
-    # the 35B's 16gb: one pinned file of unsloth's GGUF repo, imported after its download; no drafter (offline here,
+    # the 35B's 16gb: one pinned file of a community GGUF repo, imported after its download; no drafter (offline here,
     # so the import is not planned: its size on disk is unknown)
     for a in ["35b:16gb", "QWEN3.6-35B-A3B:16GB", "unsloth/Qwen3.6-35B-A3B-GGUF"]:
         j = plan(a)
@@ -575,7 +575,7 @@ def cli_checks(kapitsa):
     for a in ["35b:16gb", "35b:4bit"]:
         rc, out, err = run("rm", a)
         check(f"cli: rm {a} deletes it", rc == 0 and "Deleted qwen3.6-35b-a3b:" + a.split(":")[1] in out, out + err)
-    # Flint's 16gb: unsloth's UD-IQ2_XXS GGUF, imported after its download; `flint` takes it where the 4-bit does not
+    # Flint's 16gb: a community UD-IQ2_XXS GGUF, imported after its download; `flint` takes it where the 4-bit does not
     # fit (planned from a Flint config and a header of each variant's weights: 22.6 and 11.7 GB)
     for a in ["flint:16gb", "FLINT:16GB", "unsloth/flint-GGUF"]:
         j = plan(a)
@@ -1060,11 +1060,11 @@ def cli_checks(kapitsa):
     q4 = os.path.join(home, "qwen4-moe")
     os.makedirs(q4)
     with open(os.path.join(q4, "config.json"), "w") as f:
-        json.dump({"model_type": "qwen4_moe", "text_config": dict(
-            fn_text, model_type="qwen4_moe_text", hidden_size=5120, ple_embedding_mode="per_token", gr_dtype="fp8")}, f)
+        json.dump({"model_type": "qwen4_unlisted", "text_config": dict(
+            fn_text, model_type="qwen4_unlisted_text", hidden_size=5120, ple_embedding_mode="per_token", gr_dtype="fp8")}, f)
     rc, _, err = run("serve", "--model", q4, "--port", str(gemma_port))
     check("cli: serve refuses a new Qwen 4 model_type, saying what differs from qwen4_exp",
-          rc == 2 and "is a qwen4_moe model (Qwen 4)" in err and "hidden_size 5120" in err and
+          rc == 2 and "is a qwen4_unlisted model (Qwen 4)" in err and "hidden_size 5120" in err and
           "ple_embedding_mode per_token" in err and "does not have: gr_dtype" in err and "terminating" not in err, err)
     # YaRN is not applied (Sushi's Flash-Next pack asks for it and runs unscaled, as before), so it does not refuse a
     # qwen4_exp config; it is named beside what does

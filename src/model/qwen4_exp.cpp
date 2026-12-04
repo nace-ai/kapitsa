@@ -1,4 +1,5 @@
 #include "model/qwen4_exp.h"
+#include "loader/weight_files.h"
 #include "model/hy4_flash.h"
 #include "engine/device_profile.h"
 #include "engine/profile.h"
@@ -754,7 +755,69 @@ void Qwen4Exp::save(Encoder& e, const Seq& s, Checkpoint& c, int pos) {
 void Qwen4Exp::restore(Encoder& e, Seq& s, const Checkpoint& c) {
   Qwen35::restore(e, s, c);
   enc_copy(e, c.pconv, s.pconv);
+  if (pend_.s == &s) pend_ = Pending{};
   if (remote_) remote_->restore(s.rid, c.rid);
+}
+
+bool Qwen4Exp::copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) {
+  if (remote_ || lo_ != 0 || hi_ != cfg_.layers || n <= 0 || n > src.cap || n > dst.cap ||
+      (size_t(c4_.ix_dim) * 2) % 16 != 0)
+    return false;
+  if (pend_.s == &dst) pend_ = Pending{};
+  if (!Qwen35::copy_prefix(e, src, dst, n)) return false;
+  // Whole completed indexer blocks [0, n / ix_ratio); any partial block [n / ix_ratio * ix_ratio, n) is finished from
+  // the raw ixk[0..n) rows when the resumed suffix prefill completes that block.
+  const int nb = c4_.ix_ratio > 0 ? n / c4_.ix_ratio : 0;
+  const size_t kbytes = size_t(n) * size_t(c4_.ix_dim) * 2;
+  const size_t bbytes = size_t(nb) * size_t(c4_.ix_dim) * 4;
+  auto copy_bytes = [&](const Buffer& a, const Buffer& b, size_t bytes) {
+    if (!bytes) return;
+    const uint32_t words = uint32_t(bytes / 16);
+    e.use(pipe("copy_u32"));
+    e.buf(0, a);
+    e.buf(1, b);
+    e.val(2, words);
+    e.dispatch((words + 255) / 256, 1, 1, 256);
+  };
+  for (int i = lo_; i < hi_; ++i)
+    if (!cfg_.is_linear[size_t(i)]) {
+      copy_bytes(src.ixk[size_t(i)], dst.ixk[size_t(i)], kbytes);
+      copy_bytes(src.ixb[size_t(i)], dst.ixb[size_t(i)], bbytes);
+    }
+  if (mtp_loaded_) {
+    copy_bytes(src.mtp_ixk, dst.mtp_ixk, kbytes);
+    copy_bytes(src.mtp_ixb, dst.mtp_ixb, bbytes);
+  }
+  return true;
+}
+
+std::string Qwen4Exp::disk_format() const {
+  if (remote_ || lo_ != 0 || hi_ != cfg_.layers || c4_.ix_ratio <= 0 || 512 % c4_.ix_ratio != 0) return "";
+  char b[192];
+  snprintf(b, sizeof b, "qwen4_exp hc=%d ple=%d ngram=%d ring=%d qsa=%d:%d:%d; ",
+           c4_.hc, c4_.ple_layer, c4_.ngram, kRing, c4_.ix_heads, c4_.ix_dim, c4_.ix_ratio);
+  std::string format = std::string(b) + Qwen35::disk_format();
+  if (tattn(cfg_)) format += "; prefill: sparse attention on the matrix units";
+  if (qsa_fusable(1)) format += "; qsa: fused";
+  return format;
+}
+
+void Qwen4Exp::disk_rows(const Seq& s, bool mtp, std::vector<KvRows>& out) const {
+  Qwen35::disk_rows(s, mtp, out);
+  for (int i = lo_; i < hi_; ++i)
+    if (!cfg_.is_linear[size_t(i)]) {
+      out.push_back({s.ixk[size_t(i)], 1, size_t(c4_.ix_dim) * 2});
+      out.push_back({s.ixb[size_t(i)], 1, size_t(c4_.ix_dim) * 4, uint32_t(c4_.ix_ratio)});
+    }
+  if (mtp && mtp_loaded_) {
+    out.push_back({s.mtp_ixk, 1, size_t(c4_.ix_dim) * 2});
+    out.push_back({s.mtp_ixb, 1, size_t(c4_.ix_dim) * 4, uint32_t(c4_.ix_ratio)});
+  }
+}
+
+void Qwen4Exp::disk_state(const Seq& s, const Checkpoint* c, std::vector<Buffer>& out) const {
+  Qwen35::disk_state(s, c, out);
+  out.push_back(c ? c->pconv : s.pconv);
 }
 
 void Qwen4Exp::set_rope_positions(Seq& s, int n, const std::vector<vision::ImageSpan>& spans) {
@@ -1986,7 +2049,7 @@ std::vector<Qwen4Exp::LayerBytes> Qwen4Exp::layer_bytes(const std::string& dir, 
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string f = e->d_name;
-      if (f.size() <= 12 || f.compare(f.size() - 12, 12, ".safetensors") != 0 || f == "ple.safetensors") continue;
+      if (!is_safetensors_name(f) || f == "ple.safetensors") continue;
       std::ifstream in(dir + "/" + f, std::ios::binary);
       uint64_t n = 0;
       if (!in.read(reinterpret_cast<char*>(&n), 8) || n > (256u << 20)) continue;
@@ -2032,7 +2095,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string n = e->d_name;
-      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0 && n != "ple.safetensors") files.push_back(n);
+      if (is_safetensors_name(n) && n != "ple.safetensors") files.push_back(n);
     }
     closedir(d);
   }

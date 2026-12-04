@@ -1,4 +1,5 @@
 #include "model/hy4_flash.h"
+#include "loader/weight_files.h"
 
 #include "model/hy4_engram.h"
 #include "model/hy4_kernels.h"
@@ -103,7 +104,7 @@ MemPlan Hy4Flash::plan(const std::string& dir, int chunk) {
   } else if (DIR* d = opendir(dir.c_str())) {
     while (const dirent* e = readdir(d)) {
       const std::string f = e->d_name;
-      if (f.size() > 12 && f.compare(f.size() - 12, 12, ".safetensors") == 0) files.push_back(f);
+      if (is_safetensors_name(f)) files.push_back(f);
     }
     closedir(d);
   }

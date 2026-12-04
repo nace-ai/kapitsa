@@ -1,4 +1,5 @@
 #include "cluster/pipe.h"
+#include "loader/weight_files.h"
 #include "cluster/place.h"
 #include "cluster/wire.h"
 #include "model/qwen4_exp.h"
@@ -39,7 +40,7 @@ std::string model_digest(const std::string& dir) {
       const std::string n = e->d_name;
       // the trunk's files: not the n-gram table or the MTP head, which only the head reads (a stage's folder may
       // lack them)
-      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0 && n != "ple.safetensors" &&
+      if (is_safetensors_name(n) && n != "ple.safetensors" &&
           n != "mtp.safetensors")
         files.push_back(n);
     }
