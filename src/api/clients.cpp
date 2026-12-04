@@ -254,6 +254,9 @@ AgentLaunch pi(const std::string& path, const AgentServer& s, const std::vector<
 // as Pi's, so nothing in ~/.omp changes. omp names its options differently: adaptive thinking comes from the model's
 // thinking mode, and a thinking block without a signature (a turn cut short) goes back as thinking only with
 // replayUnsignedThinking (else as text, which the server's cached prompt does not hold).
+// A "kapitsa" provider of omp's own settings (~/.omp/agent/models.yml) puts its models, at its own address, in the
+// place of these (omp 19.4.1: its discovered rows win), so the extension stops omp before the session starts on one
+// at another address, before each prompt (a /model pick) and before each request (compaction, subagents).
 const char* const kOmpExtension = R"JS(// Kapitsa as a provider for omp, written by `kapitsa omp`, which loads it for one run (omp -e): the server it
 // started or found, from the environment it gives omp (KAPITSA_OMP_BASE_URL, KAPITSA_OMP_MODEL, KAPITSA_OMP_CONTEXT,
 // KAPITSA_API_KEY; KAPITSA_OMP_MODELS: every model the server serves or switches to, [{"id", "context"}], the served
@@ -287,6 +290,18 @@ export default function (omp) {
       };
     }),
   });
+  // Every request to these models goes to the server kapitsa omp started or found, or omp stops before it is sent
+  const root = (url) => String(url || "").trim().replace(/\/+$/, "").replace(/\/v1$/, "");
+  const want = root(env.KAPITSA_OMP_BASE_URL);
+  const guard = (event, ctx) => {
+    const m = ctx.model;
+    if (!m || m.provider !== "kapitsa" || root(m.baseUrl) === want) return;
+    process.stderr.write(`\nkapitsa omp: omp would send kapitsa/${m.id} to ${m.baseUrl}, not to Kapitsa at ${want}: ` +
+                         `a "kapitsa" provider in omp's own settings (~/.omp/agent/models.yml) takes the place of ` +
+                         `Kapitsa's. Rename or remove it.\n`);
+    process.exit(1);
+  };
+  for (const e of ["session_start", "before_agent_start", "before_provider_request"]) omp.on(e, guard);
 }
 )JS";
 
