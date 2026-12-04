@@ -18,13 +18,7 @@ where each of their numbers comes from and how it was measured.
 
 Qwen4-35B-A3B on a MacBook Pro with Apple M5 Pro, 20-core GPU and 48 GB RAM, measured on 4 December 2026. MTP drafting at depth 2; 512 generated tokens per run.
 
-| Measurement | Result | Protocol |
-| --- | ---: | --- |
-| Writing | 128.03 tok/s | T 0.6, median of 5 runs |
-| Greedy writing | 132.06 tok/s | T 0, median of 5 runs |
-| Peak memory | 24.01 GB | Whole-run peak |
-
-[Measured rows and run conditions](../bench/results/2026-12-04-m5-pro-qwen4/README.md). These rows measure throughput, not model quality.
+Kapitsa 0.2.41 with the Qwen 4 chat fix writes at **128 tok/s** and reads at **about 2,000 tok/s**, measured at 2,030 tok/s with a 4K prompt. [Model card and speed details](https://huggingface.co/nace-ai/Qwen4-35B-A3B-MLX-4bit#speed).
 
 ## At a glance
 

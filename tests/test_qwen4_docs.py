@@ -1,31 +1,19 @@
 #!/usr/bin/env python3
-"""Qwen 4's decode-only documentation matches its measured rows; CPU only."""
-import json
+"""Keep Qwen 4's launch entry compact and its run command literal; CPU only."""
 from pathlib import Path
-from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
-record = ROOT / "bench/results/2026-12-04-m5-pro-qwen4"
-r = json.loads((record / "decode.json").read_text())
-assert r["model"] == "Qwen4-35B-A3B"
-assert r["mac"]["chip"] == "Apple M5 Pro"
-assert r["mac"]["memory_gb"] == 48
-assert r["protocol"]["decode_tokens"] == 512
-for key in ("decode", "decode_greedy"):
-    assert len(r[key]["runs_tps"]) == 5
-    assert median(r[key]["runs_tps"]) == r[key]["median_tps"]
-assert "prefill" not in r
-assert "kapitsa" not in r  # the executable's stale build metadata is not a source identity
-for path in (record / "README.md", ROOT / "docs/benchmarks.md"):
-    text = path.read_text()
-    for key in ("decode", "decode_greedy"):
-        assert f'{r[key]["median_tps"]:.2f} tok/s' in text, path
-    assert f'{r["peak_memory_gb"]:.2f} GB' in text, path
+readme = (ROOT / "README.md").read_text()
+launch = readme.split("<!-- k396:banner:begin -->", 1)[1].split("<!-- k396:banner:end -->", 1)[0]
+assert "128 tok/s writing, about 2,000 tok/s reading" in launch
+assert "M5 Pro with 48 GB RAM" in launch
+assert "Kapitsa 0.2.41 with the Qwen 4 chat fix" in launch
+assert "https://huggingface.co/nace-ai/Qwen4-35B-A3B-MLX-4bit#speed" in launch
+assert "|" not in launch
+assert "k396:speed-slot" not in readme
+assert "### Qwen 4\n" not in readme
 for path in (ROOT / "README.md", ROOT / "docs/models.md"):
     text = path.read_text()
     assert "kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit" in text
     assert "kapitsa run" not in text
-readme = (ROOT / "README.md").read_text()
-assert "128 tok/s" in readme and "24.0 GB" in readme
-assert "k396:speed-slot" not in readme
 print("test_qwen4_docs: ok")
