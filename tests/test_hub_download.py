@@ -428,6 +428,137 @@ def download_checks(kapitsa, check):
                   and "readme.md" in entries_v5
                   and case_diff_dry.returncode == 0 and json.loads(case_diff_dry.stdout).get("downloaded") is True,
                   f"ci={case_insensitive} entries={sorted(entries_v5)}\n{case_diff.stdout}{case_diff.stderr}{case_diff_dry.stdout}")
+
+            # 1) Single-transaction refresh: destination directory on extra.txt in listing order
+            #    [model.safetensors, extra.txt, tokenizer.json] must fail and leave v1 live files + manifest intact.
+            tx_home = root / "tx-dir-collision"
+            tx_model = tx_home / "models" / "test--resume"
+            tx_manifest = tx_model / ".kapitsa" / "manifest.json"
+            tx_v1 = {
+                "model.safetensors": b"weights-v1!",
+                "config.json": config,
+                "tokenizer.json": b"tok-v1!",
+            }
+            server.unavailable = False
+            server.corrupt = False
+            server.missing_files = set()
+            server.commit = "tx-v1"
+            server.files = dict(tx_v1)
+            check("pull: initial v1 pull for transaction check succeeds",
+                  pull(tx_home).returncode == 0 and tx_manifest.exists())
+            tx_manifest_v1 = tx_manifest.read_bytes()
+            (tx_model / "extra.txt").mkdir()
+            tx_v2 = {
+                "model.safetensors": b"weights-v2!",  # same length as v1
+                "extra.txt": b"blocked by dir",
+                "tokenizer.json": b"tok-v2!",         # same length as v1
+                "config.json": config,
+            }
+            server.commit = "tx-v2"
+            server.files = dict(tx_v2)
+            dir_fail = pull(tx_home)
+            server.unavailable = True
+            tx_off_dry = dry_run(tx_home)
+            tx_off_pull = pull(tx_home)
+            check("pull: destination directory blocks commit atomically and keeps v1 intact offline",
+                  dir_fail.returncode != 0
+                  and tx_manifest.read_bytes() == tx_manifest_v1
+                  and (tx_model / "model.safetensors").read_bytes() == tx_v1["model.safetensors"]
+                  and (tx_model / "tokenizer.json").read_bytes() == tx_v1["tokenizer.json"]
+                  and tx_off_dry.returncode == 0 and json.loads(tx_off_dry.stdout).get("downloaded") is True
+                  and tx_off_pull.returncode == 0
+                  and (tx_model / "model.safetensors").read_bytes() == tx_v1["model.safetensors"]
+                  and (tx_model / "tokenizer.json").read_bytes() == tx_v1["tokenizer.json"],
+                  f"rc={dir_fail.returncode} off={tx_off_pull.returncode}\n{dir_fail.stderr}{tx_off_pull.stderr}")
+            (tx_model / "extra.txt").rmdir()
+            server.unavailable = False
+            server.requests.clear()
+            tx_retry = pull(tx_home)
+            tx_retry_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            check("pull: online retry after clearing destination directory reuses staged files and publishes v2",
+                  tx_retry.returncode == 0 and json.loads(tx_manifest.read_bytes())["commit"] == "tx-v2"
+                  and all((tx_model / k).read_bytes() == v for k, v in tx_v2.items())
+                  and not tx_retry_ranges and not (tx_model / ".kapitsa" / "stage").exists(),
+                  f"rc={tx_retry.returncode} ranges={sorted(tx_retry_ranges)}\n{tx_retry.stdout}{tx_retry.stderr}")
+
+            # 1b) Mid-commit rollback: failing manifest write after live swaps restores all v1 files & spelling.
+            rb_manifest_v2 = tx_manifest.read_bytes()
+            (tx_model / ".kapitsa" / "manifest.json.tmp").mkdir()
+            tx_v3 = {
+                "model.safetensors": b"weights-v3!",
+                "extra.txt": b"updated extra!",
+                "tokenizer.json": b"tok-v3!",
+                "config.json": config,
+            }
+            server.commit = "tx-v3"
+            server.files = dict(tx_v3)
+            rb_fail = pull(tx_home)
+            (tx_model / ".kapitsa" / "manifest.json.tmp").rmdir()
+            server.unavailable = True
+            rb_off_dry = dry_run(tx_home)
+            rb_off_pull = pull(tx_home)
+            check("pull: mid-commit manifest write failure rolls back swapped live files to previous revision",
+                  rb_fail.returncode != 0
+                  and tx_manifest.read_bytes() == rb_manifest_v2
+                  and all((tx_model / k).read_bytes() == v for k, v in tx_v2.items())
+                  and rb_off_dry.returncode == 0 and json.loads(rb_off_dry.stdout).get("downloaded") is True
+                  and rb_off_pull.returncode == 0
+                  and all((tx_model / k).read_bytes() == v for k, v in tx_v2.items()),
+                  f"rc={rb_fail.returncode}\n{rb_fail.stderr}{rb_off_pull.stderr}")
+
+            # 2) Same-length file without a digest (NOTICE: "aa" -> "bb") must be fetched when Hub commit changes.
+            nd_home = root / "no-digest-refresh"
+            nd_model = nd_home / "models" / "test--resume"
+            nd_manifest = nd_model / ".kapitsa" / "manifest.json"
+            nd_v1 = {
+                "config.json": config,
+                "model.safetensors": b"weights nd",
+                "tokenizer.json": b"tok nd",
+                "NOTICE": b"aa",  # make_listing omits digest for NOTICE
+            }
+            server.unavailable = False
+            server.commit = "nd-v1"
+            server.files = dict(nd_v1)
+            check("pull: initial pull with unhashed NOTICE succeeds",
+                  pull(nd_home).returncode == 0 and (nd_model / "NOTICE").read_bytes() == b"aa")
+            nd_v2 = dict(nd_v1, NOTICE=b"bb")  # same length (2 bytes), different content, new commit
+            server.commit = "nd-v2"
+            server.files = dict(nd_v2)
+            server.requests.clear()
+            nd_ref = pull(nd_home)
+            nd_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            check("pull: unhashed same-length NOTICE is re-fetched when Hub commit advances",
+                  nd_ref.returncode == 0 and json.loads(nd_manifest.read_bytes())["commit"] == "nd-v2"
+                  and (nd_model / "NOTICE").read_bytes() == b"bb"
+                  and nd_ranges == {"NOTICE"},
+                  f"rc={nd_ref.returncode} notice={(nd_model / 'NOTICE').read_bytes()!r} ranges={sorted(nd_ranges)}\n"
+                  f"{nd_ref.stdout}{nd_ref.stderr}")
+
+            # 3) Revision missing required tokenizer.json must be rejected before changing or pruning the local copy.
+            nd_manifest_v2 = nd_manifest.read_bytes()
+            missing_tok = {
+                "config.json": config,
+                "model.safetensors": b"weights v3",
+                "NOTICE": b"cc",
+            }
+            server.commit = "nd-v3-no-tok"
+            server.files = dict(missing_tok)
+            server.requests.clear()
+            no_tok = pull(nd_home)
+            no_tok_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            server.unavailable = True
+            no_tok_dry = dry_run(nd_home)
+            no_tok_off = pull(nd_home)
+            check("pull: refresh missing required tokenizer.json fails without deleting or mutating v2 copy",
+                  no_tok.returncode != 0 and "tokenizer.json" in no_tok.stderr
+                  and not no_tok_ranges
+                  and nd_manifest.read_bytes() == nd_manifest_v2
+                  and (nd_model / "tokenizer.json").read_bytes() == nd_v2["tokenizer.json"]
+                  and (nd_model / "model.safetensors").read_bytes() == nd_v2["model.safetensors"]
+                  and (nd_model / "NOTICE").read_bytes() == b"bb"
+                  and no_tok_dry.returncode == 0 and json.loads(no_tok_dry.stdout).get("downloaded") is True
+                  and no_tok_off.returncode == 0,
+                  f"rc={no_tok.returncode} ranges={sorted(no_tok_ranges)}\n{no_tok.stderr}{no_tok_off.stderr}")
     finally:
         server.shutdown()
         server.server_close()
