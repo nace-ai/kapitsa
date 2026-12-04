@@ -286,7 +286,12 @@ void Qwen4Exp::load(const std::string& dir) {
   // the trunk and the MTP head (mtp.safetensors, read by load_mtp4): every tensor but the vision tower and the n-gram
   // table (mapped below); with NI_NO_MTP the head is left out too, as plan() leaves it out. A split's share: its own
   // layers (split_holds), the head's tensors on the head only.
-  const bool no_mtp = getenv("NI_NO_MTP") != nullptr || stage;
+  // a head in a format qlin refuses is left out, said once here: its weights are not read, planned or budgeted (model_plan
+  // asks the same question); NI_NO_MTP and a split's other Macs leave it out silently
+  const bool no_mtp_asked = getenv("NI_NO_MTP") != nullptr || stage;
+  const std::string mtp_unreadable = no_mtp_asked ? std::string() : unreadable_mtp_format(dir);
+  if (!mtp_unreadable.empty()) logi("%s", mtp_off_warning(mtp_unreadable).c_str());
+  const bool no_mtp = no_mtp_asked || !mtp_unreadable.empty();
   // Q2_0 routed experts go to the expert store (init_store): left unread here (deferred: listed, their bytes in the
   // files), unless NI_EXPERT_STORE=off keeps them as stacked planes
   q20_pack_ = q20_experts_in(root);
@@ -487,11 +492,11 @@ void Qwen4Exp::load_mtp4(const std::string& dir) {
   // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs), or language_model.mtp.* (the EXL3 packs)
   const std::string mp = ws_.has("language_model.mtp.fc_embedding.weight") ? "language_model.mtp." : "mtp.";
   if (mp == "mtp." && !std::ifstream(dir + "/mtp.safetensors")) {
-    logi("no MTP head in %s (mtp.safetensors); speculative decoding off", dir.c_str());
+    logi("%s", mtp_off_warning("no mtp.safetensors in " + dir).c_str());
     return;
   }
   if (!ws_.has(mp + "fc_embedding.weight")) {
-    logi("mtp.safetensors without mtp.fc_embedding; speculative decoding off");
+    logi("%s", mtp_off_warning("mtp.safetensors has no mtp.fc_embedding").c_str());
     return;
   }
   const double t0 = now_ms();
@@ -2045,7 +2050,7 @@ std::vector<Qwen4Exp::LayerBytes> Qwen4Exp::layer_bytes(const std::string& dir, 
   std::vector<LayerBytes> out(size_t(c.layers));
   for (int i = 0; i < c.layers; ++i) out[size_t(i)].linear = c.is_linear[size_t(i)];
   *head = LayerBytes{};
-  const bool mtp = !getenv("NI_NO_MTP");
+  const bool mtp = !getenv("NI_NO_MTP") && unreadable_mtp_format(dir).empty();  // as the load: an unreadable head is left out
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string f = e->d_name;
@@ -2099,6 +2104,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
     }
     closedir(d);
   }
+  const bool mtp_readable = unreadable_mtp_format(dir).empty();  // an unreadable head is left out of the load, so of the plan
   const double share = c.experts ? double(c.top_k) / c.experts : 1.0;
   // Q2_0 routed experts are streamed (Qwen4Exp::init_store; NI_EXPERT_STORE=off keeps them resident): counted apart,
   // the weights holding the smallest store (3 layers' experts) in their place
@@ -2128,7 +2134,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
       if (!split_holds(name, lo, hi)) continue;
       const size_t al = (b + 255) / 256 * 256;
       if (is_mtp(name)) {
-        if (!getenv("NI_NO_MTP")) m.mtp += al;
+        if (!getenv("NI_NO_MTP") && mtp_readable) m.mtp += al;
         continue;
       }
       if (stream && is_trunk_expert(name)) m.streamed += b;
