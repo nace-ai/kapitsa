@@ -2588,6 +2588,24 @@ void publisher_sampling_unit() {
   d = base;
   apply_publisher_sampling(pack("array", "[1,2]"), d);
   check(d.temperature == base.temperature && d.top_k == base.top_k, "publisher sampling: a file that is not an object leaves the defaults");
+  // The request routes that take the engine's defaults (Chat Completions, Ollama chat) start an omitted field from the pack's;
+  // native Messages and Responses keep ChatRequest's 0.6 on every family but Splash, as for Nemotron and Dory. Explicit fields win.
+  ChatRequest pub = base;
+  apply_publisher_sampling(pack("qwen4routes", R"({"temperature":1.0,"top_k":20,"top_p":0.95})"), pub);
+  const ojson msg = {{"role", "user"}, {"content", "Hello"}};
+  const ojson shared = {{"messages", ojson::array({msg})}, {"max_tokens", 32}};
+  check(api::chat_request(shared, pub).temperature == 1.0f && api::chat_request(shared, pub).top_p == 0.95f,
+        "publisher sampling: Chat Completions without sampler fields starts from the pack's (1.0 / 0.95)");
+  check(api::ollama_chat_request(shared, pub).temperature == 1.0f, "publisher sampling: Ollama chat without sampler fields starts from the pack's");
+  check(api::messages_request(shared).chat.temperature == 0.6f && api::responses_request(ojson{{"input", "Hello"}}, api::ResponseStore{}).chat.temperature == 0.6f,
+        "publisher sampling: native Messages and Responses keep ChatRequest's 0.6 (they take the engine's defaults on Splash only)");
+  ojson explicit_fields = shared;
+  explicit_fields.update(ojson{{"temperature", 0.0}, {"top_p", 0.8}, {"top_k", 0}});
+  const ChatRequest ex = api::chat_request(explicit_fields, pub);
+  check(ex.temperature == 0.0f && ex.top_p == 0.8f && ex.top_k == 0, "publisher sampling: explicit temperature 0, top_p 0.8 and top_k 0 win over the pack's");
+  explicit_fields = shared;
+  explicit_fields["options"] = ojson{{"temperature", 0.3}};  // Ollama's own place for sampler fields
+  check(api::ollama_chat_request(explicit_fields, pub).temperature == 0.3f, "publisher sampling: an explicit temperature wins on Ollama chat too");
 }
 
 void unsupported_model_unit() {
