@@ -108,11 +108,32 @@ int main() {
     CHECK(ni::qwen_layout(json{{"text_config", {{"model_type", tt}}}}) == QwenLayout::qwen35, "%s text_config", tt);
     CHECK(ni::qwen_layout(json{{"model_type", tt}}) == QwenLayout::qwen35, "a flat %s", tt);
   }
-  for (const char* mt : {"qwen4_unlisted", "qwen4_unlisted_moe", "qwen3", "gemma4", ""})
+  for (const char* mt : {"qwen4_unlisted", "qwen4_unlisted_moe", "qwen4_moe_text", "qwen3", "gemma4", ""})
     CHECK(ni::qwen_layout(json{{"model_type", mt}}) == QwenLayout::none, "'%s' is no layout", mt);
   CHECK(ni::qwen_layout(json::array()) == QwenLayout::none, "a non-object is no layout");
   const json q4 = {{"model_type", "qwen4_unlisted"}};
   CHECK(ni::qwen4_family(q4) && !ni::qwen4_unsupported(q4).empty(), "an unlisted qwen4 stays Qwen 4-family and refused");
+
+  // Qwen/Qwen4-35B-A3B (@c06f0c19, 2026-12-03): model_type qwen4_moe, the same tensors and settings as Flash-Next's at
+  // other sizes (config.json diffed key by key), so it takes Flash-Next's layout and runs with nothing unapplied
+  json a3b = fn;
+  a3b["architectures"] = json::array({"Qwen4MoeForConditionalGeneration"});
+  a3b["model_type"] = "qwen4_moe";
+  json& a3bt = a3b["text_config"];
+  a3bt["model_type"] = "qwen4_moe_text";
+  const std::vector<std::pair<const char*, long long>> small = {
+      {"hc_lowrank", 256}, {"hidden_size", 2048}, {"linear_num_value_heads", 32}, {"make_ngram_vocab_size_divisible_by", 512},
+      {"max_position_embeddings", 1048576}, {"moe_intermediate_size", 512}, {"ngram_vocab_size_base", 10000000},
+      {"num_attention_heads", 16}, {"num_experts", 256}, {"num_experts_per_tok", 8}, {"num_hidden_layers", 40},
+      {"ple_embed_dim", 2048}, {"shared_expert_intermediate_size", 512}};
+  for (const auto& kv : small) a3bt[kv.first] = kv.second;
+  a3bt["layer_types"] = json::array();
+  for (int i = 0; i < 40; ++i) a3bt["layer_types"].push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
+  CHECK(ni::qwen_layout(a3b) == QwenLayout::qwen4exp && ni::qwen4_family(a3b), "qwen4_moe is Flash-Next's layout");
+  CHECK(ni::qwen_layout(json{{"text_config", {{"model_type", "qwen4_moe_text"}}}}) == QwenLayout::qwen4exp,
+        "a qwen4_moe_text text_config is Flash-Next's layout");
+  CHECK(ni::qwen4_unsupported(a3b).empty() && ni::qwen4_unapplied(a3b).empty(), "Qwen4-35B-A3B runs: %s",
+        ni::qwen4_refusal(a3b, "x").c_str());
 
   // not Qwen 4
   CHECK(!ni::qwen4_family(json{{"model_type", "qwen3_5_moe"}, {"text_config", {{"model_type", "qwen3_5_moe_text"}}}}),
