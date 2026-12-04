@@ -135,6 +135,35 @@ int main() {
   CHECK(ni::qwen4_unsupported(a3b).empty() && ni::qwen4_unapplied(a3b).empty(), "Qwen4-35B-A3B runs: %s",
         ni::qwen4_refusal(a3b, "x").c_str());
 
+  // qwen4_moe with an unsupported setting: names the setting and says qwen4_moe itself is supported (not "does not run yet")
+  json a3b_bad = a3b;
+  a3b_bad["text_config"]["num_experts"] = 1024;
+  const std::string a3b_r = ni::qwen4_refusal(a3b_bad, "x");
+  CHECK(ni::qwen4_unsupported(a3b_bad).size() == 1 &&
+            a3b_r.rfind("x is a qwen4_moe model with settings Kapitsa's Qwen3.8-Flash-Next path does not run: "
+                        "num_experts 1024:",
+                        0) == 0 &&
+            a3b_r.find("does not run yet") == std::string::npos,
+        "qwen4_moe with unsupported setting names the setting, not the model type: %s", a3b_r.c_str());
+
+  // qwen4_moe_text in text_config (no top-level model_type) with an unsupported setting uses the same supported-type wording
+  json a3b_nested_bad = {{"text_config", a3b_bad["text_config"]}};
+  const std::string a3b_nr = ni::qwen4_refusal(a3b_nested_bad, "x");
+  CHECK(ni::qwen4_unsupported(a3b_nested_bad).size() == 1 &&
+            a3b_nr.rfind("x is a qwen4_moe_text model with settings Kapitsa's Qwen3.8-Flash-Next path does not run: "
+                         "num_experts 1024:",
+                         0) == 0,
+        "qwen4_moe_text text_config with unsupported setting names the setting: %s", a3b_nr.c_str());
+
+  // flat qwen4_moe_text without a text_config: refused for missing text_config as a known Flash-Next row, not unlisted
+  json a3b_flat = a3b["text_config"];
+  const std::vector<std::string> a3b_fv = ni::qwen4_unsupported(a3b_flat);
+  const std::string a3b_fr = ni::qwen4_refusal(a3b_flat, "x");
+  CHECK(a3b_fv.size() == 1 && a3b_fv[0].rfind("model_type qwen4_moe_text without a text_config", 0) == 0 &&
+            a3b_fr.rfind("x is a qwen4_moe_text model with settings Kapitsa's Qwen3.8-Flash-Next path does not run:",
+                         0) == 0,
+        "flat qwen4_moe_text refused for missing text_config: %s", a3b_fr.c_str());
+
   // not Qwen 4
   CHECK(!ni::qwen4_family(json{{"model_type", "qwen3_5_moe"}, {"text_config", {{"model_type", "qwen3_5_moe_text"}}}}),
         "Qwen3.5 is not Qwen 4-family");
