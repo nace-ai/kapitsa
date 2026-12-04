@@ -277,7 +277,7 @@ void Qwen35::load_mtp(const std::string& dir) {
   }
   double t0 = now_ms();
   auto get = [&](const std::string& n) -> const Tensor& { return w.get(n); };
-  // Which trunk hidden the head was trained on: MTPLX packs record it ("base_hidden_variant").
+  // Which trunk hidden the head was trained on: the community MTP packs record it ("base_hidden_variant").
   {
     auto read = [](const std::string& p) -> nlohmann::json {
       std::ifstream f(p);
@@ -485,7 +485,7 @@ void Qwen35::load_mtp(const std::string& dir) {
 // drafts may differ, the verified output does not. 4B, 512-token greedy runs, depth 3: code 148.3 -> 152.5 tok/s,
 // prose 142.1 -> 147.0 (2.37 -> 2.31 / 2.26 -> 2.22 tokens per cycle for a 0.26 ms cheaper draft pass); depth 1
 // 124.8 -> 128.3 / 124.8 -> 127.0; bf16 trunk, depth 4, 256 tokens: 68.1 -> 69.4 / 55.8 -> 57.4. MoE models: 8, as
-// before (the MoE row kernels pair group-32 experts, as in MTPLX's 35B sidecar, with an 8-bit shared expert only).
+// before (the MoE row kernels pair group-32 experts, as in the community 35B MTP sidecar, with an 8-bit shared expert only).
 int Qwen35::mtp_head_bits(bool moe) {
   static const int env = env_int("NI_MTP_BITS", 4) == 8 ? 8 : 4;
   return moe ? 8 : env;

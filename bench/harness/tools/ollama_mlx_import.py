@@ -22,7 +22,7 @@ What this does instead (all inside OLLAMA_MODELS, nothing outside is modified):
     (`quant_type`/`group_size`, per-tensor overrides where needed). Data offsets are unchanged, so the tensor
     bytes are the source bytes. Only the rewritten header blocks are new on disk.
   * norms: Ollama's qwen3_5 loader adds +1 to RMSNorm weights whenever `mtp.*` tensors exist (HF zero-centred
-    convention). mlx-lm/MTPLX checkpoints already store the shifted (+1) values, so the shifted norms are
+    convention). mlx-lm checkpoints and the community MTP packs already store the shifted (+1) values, so the shifted norms are
     stored un-shifted (bf16(w-1)); Ollama's bf16 AddScalar restores them (checked: bit-exact for every element
     except a few of one MTP norm in the 35B sidecar; the count is printed, and ollama_mlx_verify.py rechecks).
   * small blobs: the un-shifted norms go through the real `ollama create` (float import of a tiny

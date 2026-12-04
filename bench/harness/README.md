@@ -377,7 +377,7 @@ The release wheel from github.com/jundot/omlx/releases into its own venv (`uv ve
 set `OMLX_BIN`. Best measured setting: DFlash2 speculative decoding with the same drafter as Kapitsa, quantized to
 4-bit at load, block 5 (the DFlash2 authors' oMLX recipe), verify mode `adaptive` on the 35B and `dflash` on the 27B
 (whichever was faster in smoke tests). On the 4B, Lightning MTP (oMLX's built-in MTP path) with the MTP head of
-MTPLX's 4B release, through the index view `tools/omlx_mtp_farm.py` makes; it was faster than DFlash with z-lab's
+the community 4B MTP release, through the index view `tools/omlx_mtp_farm.py` makes; it was faster than DFlash with z-lab's
 DFlash v1 drafter for this model at any block size and verify mode tried. Plain configs for comparison. The harness
 builds oMLX's model folder and settings file in its state directory and empties oMLX's SSD KV cache before each run.
 
@@ -487,8 +487,8 @@ template.
 ### MTPLX (`configs/mtplx.json`) [2.12.2]
 
 `uv tool install mtplx` (or `pip install mtplx`); set `MTPLX_BIN` unless `mtplx` is on PATH. The settings are the
-ones the weights' `mtplx_runtime.json` recommends: profile `sustained`, depth 1 for the 35B (whose folder is MTPLX's
-own release), and `turbo`, depth 3 for the 27B (the runtime file of MTPLX's 27B release). Inline session post-commit,
+ones the weights' `mtplx_runtime.json` recommends: profile `sustained`, depth 1 for the 35B (whose folder is the
+release MTPLX recommends), and `turbo`, depth 3 for the 27B (the runtime file of the 27B release MTPLX recommends). Inline session post-commit,
 so follow-up turns hit its session cache.
 
 ### mlx-serve (`configs/mlx-serve.json`) [26.10.2, mlx 0.32.3]

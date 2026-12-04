@@ -48,7 +48,7 @@ Companion dflash35() {
           .subdir = "dflash2"};
 }
 Companion mtp27() {
-  // the MLX packs have no MTP head; MTPLX's 27B pack ships Qwen's (mtplx_runtime.json: it reads the post-norm hidden
+  // the MLX packs have no MTP head; this community 27B MTP pack ships Qwen's (mtplx_runtime.json: it reads the post-norm hidden
   // state)
   return {.kind = "mtp",
           .repo = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
@@ -314,7 +314,8 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
        .default_variant = "4bit",
        .fallbacks = {"16gb"},
        .variants = {
-           // Nace quant (#436): a community MTP pack (Youssofal/... @ 9546051: the public 4-bit with its MTP head) with its
+           // Nace quant (#436): a community MTP pack (Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed @ 9546051:
+           // the public 4-bit with its MTP head) with its
            // quantized weights rebuilt as a Nace quant, every other file the same content, the
            // MTP head included in the repo. KL from bf16 0.059 against 0.096, GSM8K (1319) 0.952 against 0.948,
            // M5 Pro decode on 0.2.35 (T 0.6 and greedy, 2 legs each, the same drafter and MTP head on both) 235

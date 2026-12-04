@@ -55,6 +55,6 @@
           "--host", "127.0.0.1", "--port", "8082", "--no-auth", "--yes", "--context-window", "32768",
           "--no-stats-footer", "--mtp", "--profile", "sustained", "--depth", "3"],
   "requires_paths": ["{models}/qwen3.5-4b-bf16-mtplx/mtplx_runtime.json", "{models}/qwen3.5-4b-bf16-mtplx/mtp.safetensors"],
-  "note": "The bf16 trunk Kapitsa reads (APFS clones) with Qwen's bf16 MTP head (Kapitsa's mtp.safetensors) and the runtime file of MTPLX's 4B release; profile sustained, depth measured best here: 3. Smoke tests before the run (3 + 3 decodes of 512 tokens, sampled / greedy medians): depth 1 43.7 / 41.0 tok/s, depth 2 52.4 / 54.9, depth 3 54.5 / 59.0. Inline post-commit so follow-up turns hit the session cache."
+  "note": "The bf16 trunk Kapitsa reads (APFS clones) with Qwen's bf16 MTP head (Kapitsa's mtp.safetensors) and the runtime file of the 4B release MTPLX recommends; profile sustained, depth measured best here: 3. Smoke tests before the run (3 + 3 decodes of 512 tokens, sampled / greedy medians): depth 1 43.7 / 41.0 tok/s, depth 2 52.4 / 54.9, depth 3 54.5 / 59.0. Inline post-commit so follow-up turns hit the session cache."
  }
 ]

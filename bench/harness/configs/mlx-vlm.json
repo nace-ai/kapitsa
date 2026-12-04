@@ -101,7 +101,7 @@
   "requires_paths": [
    "{models}/qwen3.8-27b-4bit-mtp/config.json"
   ],
-  "note": "mlx-vlm 0.7.8 (the latest release; MLX_VLM_PYTHON = a Python with it, mlx 0.32.4) on the same MLX 4-bit folder every engine reads (lmstudio-community/Qwen3.8-27B-MLX-4bit @6067b15 with the MTP head of MTPLX's 27B release as mtp.safetensors, which is not in the index). Automatic prefix caching on (APC_ENABLED=1, in memory only); 2048-token prefill steps (its default, stated); one sequence at a time. The request's model id is the path the server was started with.",
+  "note": "mlx-vlm 0.7.8 (the latest release; MLX_VLM_PYTHON = a Python with it, mlx 0.32.4) on the same MLX 4-bit folder every engine reads (lmstudio-community/Qwen3.8-27B-MLX-4bit @6067b15 with the MTP head of the community 27B MTP release as mtp.safetensors, which is not in the index). Automatic prefix caching on (APC_ENABLED=1, in memory only); 2048-token prefill steps (its default, stated); one sequence at a time. The request's model id is the path the server was started with.",
   "display": "mlx-vlm server (no speculation)",
   "engine": "mlx-lm",
   "version": "mlx-vlm 0.7.10, mlx 0.32.4",
@@ -153,7 +153,7 @@
    "{models}/qwen3.8-27b-4bit-mtp/config.json",
    "{models}/qwen3.8-27b-4bit-mtp/mtp.safetensors"
   ],
-  "note": "As q38-27b-mlxvlm, with the model's MTP head as the drafter (--draft-model = the same folder, --draft-kind mtp): the 4-bit head of MTPLX's 27B release, the one MTPLX, oMLX and Ollama's MLX runner read. Block 3: fastest in short runs (three sampled decodes each; T = 0.6 tok/s: block 3 27.2, 4 24.6, 5 18.1; incoai's DFlash2 drafter 24.6)."
+  "note": "As q38-27b-mlxvlm, with the model's MTP head as the drafter (--draft-model = the same folder, --draft-kind mtp): the 4-bit head of the community 27B MTP release, the one MTPLX, oMLX and Ollama's MLX runner read. Block 3: fastest in short runs (three sampled decodes each; T = 0.6 tok/s: block 3 27.2, 4 24.6, 5 18.1; incoai's DFlash2 drafter 24.6)."
  },
  {
   "label": "q36-35b-mlxvlm",
@@ -229,6 +229,6 @@
    "{models}/qwen3.6-35b-a3b-4bit/config.json",
    "{models}/drafters/Qwen3.6-35B-A3B-DFlash2/model.safetensors"
   ],
-  "note": "As q36-35b-mlxvlm, with incoai's DFlash2 drafter (incoai/Qwen3.6-35B-A3B-DFlash2 @51ef7b6, the drafter Kapitsa and oMLX read; mlx-vlm's dflash2 drafter, bf16) at its default block (5 of the drafter's 8). The fastest of mlx-vlm's setups in short runs before the session (three sampled decodes each; T = 0.6 tok/s: DFlash2 85.2, DFlash2 block 8 81.6, no speculation 81.7). Its MTP path did not load this folder's head: the head of MTPLX's release stores its experts one by one, and mlx-vlm 0.7.8 stacks them only when it converts a Hugging Face checkpoint, not in an MLX-format head."
+  "note": "As q36-35b-mlxvlm, with incoai's DFlash2 drafter (incoai/Qwen3.6-35B-A3B-DFlash2 @51ef7b6, the drafter Kapitsa and oMLX read; mlx-vlm's dflash2 drafter, bf16) at its default block (5 of the drafter's 8). The fastest of mlx-vlm's setups in short runs before the session (three sampled decodes each; T = 0.6 tok/s: DFlash2 85.2, DFlash2 block 8 81.6, no speculation 81.7). Its MTP path did not load this folder's head: the head of the community release stores its experts one by one, and mlx-vlm 0.7.8 stacks them only when it converts a Hugging Face checkpoint, not in an MLX-format head."
  }
 ]

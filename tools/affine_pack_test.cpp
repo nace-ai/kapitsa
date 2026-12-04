@@ -1,10 +1,10 @@
 // The loader's pure helpers for MLX affine packs (src/model/affine_pack.h), on tiny synthetic tensors:
-//  - affine_bits: the width from a tensor's shapes (3/4/5/6/8 bits, group 64), the real MTPLX 6-bit sidecar's shapes
+//  - affine_bits: the width from a tensor's shapes (3/4/5/6/8 bits, group 64), a real community 6-bit MTP sidecar's shapes
 //    (mtp.layers.0.self_attn.q_proj [12288, 960] words / [12288, 80] groups, mlp.down_proj 3264 / 272), shapes that fit
 //    no whole width -> 0;
 //  - to_bf16: float16 / float32 -> bf16 counts the values that change. Every float16 value (subnormals, the maximum)
-//    stays finite and within bf16's rounding error; a bf16 number that float16 holds exactly comes back unchanged (an
-//    MTPLX pack exported from bf16 weights casts with 0 inexact values); a float16 with more than 8 significant bits
+//    stays finite and within bf16's rounding error; a bf16 number that float16 holds exactly comes back unchanged (a
+//    community MTP pack exported from bf16 weights casts with 0 inexact values); a float16 with more than 8 significant bits
 //    is counted.
 //   affine_pack_test      (no model, no GPU)
 #include "model/affine_pack.h"
@@ -72,8 +72,8 @@ int main() {
   for (int bits : {2, 3, 4, 5, 6, 8})
     for (int64_t K : {64, 128, 5120, 17408})
       if (K * bits % 32 == 0) check(affine_bits(K * bits / 32, K / 64, 64) == bits, "width from shapes");
-  check(affine_bits(960, 80, 64) == 6, "q_proj of the MTPLX 6-bit sidecar");
-  check(affine_bits(3264, 272, 64) == 6, "down_proj of the MTPLX 6-bit sidecar");
+  check(affine_bits(960, 80, 64) == 6, "q_proj of the community 6-bit MTP sidecar");
+  check(affine_bits(3264, 272, 64) == 6, "down_proj of the community 6-bit MTP sidecar");
   check(affine_bits(640, 80, 64) == 4 && affine_bits(1280, 80, 64) == 8, "4- and 8-bit rows of the same K");
   check(affine_bits(961, 80, 64) == 0, "words that fit no width");
   check(affine_bits(0, 80, 64) == 0 && affine_bits(960, 0, 64) == 0 && affine_bits(960, 80, 0) == 0, "empty shapes");

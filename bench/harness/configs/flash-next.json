@@ -579,7 +579,7 @@
   "ready_timeout": 900,
   "requires_paths": ["{models}/qwen3.8-flash-next-mtplx-bare/mtplx_runtime.json"],
   "bench_args": ["--ref-prompt-tokens", "4000:4133,16000:16286"],
-  "note": "MTPLX 2.12.2 on its author's Bare-Speed pack (Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed @ 4285a4a0, 106.3 GB) at the settings its mtplx_runtime.json recommends (profile turbo, MTP depth 3). The larger Optimized-Speed pack (115.1 GB) was not run: it exceeds this Mac's GPU working-set limit (about 107.5 GiB)."
+  "note": "MTPLX 2.12.2 on the community Bare-Speed pack (Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed @ 4285a4a0, 106.3 GB) at the settings its mtplx_runtime.json recommends (profile turbo, MTP depth 3). The larger Optimized-Speed pack (115.1 GB) was not run: it exceeds this Mac's GPU working-set limit (about 107.5 GiB)."
  },
  {
   "label": "flash-mlxserve-mtp",
