@@ -90,7 +90,7 @@ void parse4(const json& root, Qwen4ExpConfig& c) {
   c.eos = eos.is_array() ? eos[0].get<int>() : eos.get<int>();
 }
 
-// the MTP head's tensors: mtp.* (Nace AI's packs) or language_model.mtp.* (Sushi's)
+// the MTP head's tensors: mtp.* (Nace AI's packs) or language_model.mtp.* (the EXL3 packs)
 bool is_mtp(const std::string& n) { return n.rfind("mtp.", 0) == 0 || n.rfind("language_model.mtp.", 0) == 0; }
 
 // a trunk layer's routed experts (the MTP head's, mtp.layers.*, stay with the head)
@@ -313,10 +313,10 @@ void Qwen4Exp::load(const std::string& dir) {
     else fatal("%s: unrecognized weight naming (expected the MLX qwen4_exp layout)", dir.c_str());
   }
   {
-    // The RMSNorm weights are Qwen's zero-centred ones (applied as 1 + w), or a converter added the 1 (Sushi's packs:
+    // The RMSNorm weights are Qwen's zero-centred ones (applied as 1 + w), or a converter added the 1 (the EXL3 packs:
     // the same weights + 1). The first attention layer's indexer q / k layernorms tell which, read from the files so
     // every Mac of a split decides alike whatever layers it holds: their means are -0.08 to -0.02 in Nace AI's 4-bit
-    // pack and 0.92 to 0.98 in Sushi's, in every attention layer (the hyper-connection norms reach 0.77 in the 4-bit
+    // pack and 0.92 to 0.98 in the EXL3 pack, in every attention layer (the hyper-connection norms reach 0.77 in the 4-bit
     // pack: too close to tell).
     int a0 = 0;
     while (a0 < cfg_.layers - 1 && cfg_.is_linear[size_t(a0)]) ++a0;
@@ -419,7 +419,7 @@ void Qwen4Exp::load(const std::string& dir) {
   check_formats();
 
   // the n-gram table: ple.safetensors' row shards, a GGUF's own table (ple.gguf: tools/qwen4_exp_q20.py --table
-  // gguf) or Sushi's ngram_table.bin, mapped (never in GPU memory); the head's
+  // gguf) or an EXL3 pack's ngram_table.bin, mapped (never in GPU memory); the head's
   if (head && c4_.ple_layer >= 0) {
     hash_ = NgramHash::make(cfg_.vocab, c4_.seed, 0, c4_.ngram_base, c4_.per_ngram, c4_.ngram, c4_.eos);
     const std::string tp = prefix_ + "model.layers." + std::to_string(c4_.ple_layer) + ".ple.ple_embedding.";
@@ -435,7 +435,7 @@ void Qwen4Exp::load(const std::string& dir) {
     if (std::ifstream(gfile)) {
       table_.open_gguf(gfile, "per_layer_token_embd.weight", cfg_.hidden / hash_.heads);
     } else if (!std::ifstream(file) && std::ifstream(merged)) {
-      // Sushi's packs: the table as one [rows, dim] tensor in a safetensors file of its own: affine (weight / scales /
+      // the EXL3 packs: the table as one [rows, dim] tensor in a safetensors file of its own: affine (weight / scales /
       // biases; mlx-serve's quantization of the released table) or bf16 (weight alone)
       parts.push_back({merged, "weight", "scales", "biases"});
       table_.open(parts, NgramTable::has_tensor(merged, "scales") ? NgramTable::Fmt::Affine : NgramTable::Fmt::BF16,
@@ -484,7 +484,7 @@ void Qwen4Exp::load(const std::string& dir) {
 }
 
 void Qwen4Exp::load_mtp4(const std::string& dir) {
-  // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs), or language_model.mtp.* (Sushi's)
+  // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs), or language_model.mtp.* (the EXL3 packs)
   const std::string mp = ws_.has("language_model.mtp.fc_embedding.weight") ? "language_model.mtp." : "mtp.";
   if (mp == "mtp." && !std::ifstream(dir + "/mtp.safetensors")) {
     logi("no MTP head in %s (mtp.safetensors); speculative decoding off", dir.c_str());
@@ -519,7 +519,7 @@ void Qwen4Exp::load_mtp4(const std::string& dir) {
   mtp4_.ikn = norm32(&ws_.get(p + "self_attn.indexer.k_layernorm.weight"), norm1_);
   L.router = qlin(p + "mlp.gate");
   L.shared_gate = qlin(p + "mlp.shared_expert_gate");
-  // EXL3 experts (Sushi's head) are read as the trunk's
+  // EXL3 experts (the EXL3 packs' head) are read as the trunk's
   const bool tr = ws_.has(p + "mlp.switch_mlp.gate_proj.trellis");
   L.eg = qlin(p + "mlp.switch_mlp.gate_proj", true, tr);
   L.eu = qlin(p + "mlp.switch_mlp.up_proj", true, tr);

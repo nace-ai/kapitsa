@@ -198,7 +198,7 @@
    "[Dd]raft|MTP|mtp|accept|DFlash|dflash",
    "[Ee]rror|Traceback|WARNING"
   ],
-  "note": "mlx-vlm 0.7.8 (the latest release; MLX_VLM_PYTHON = a Python with it, mlx 0.32.4) on the same MLX 4-bit folder every engine reads (mlx-community's 4-bit conversion with its MTP head as published by MTPLX, Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed @9546051; mtp.safetensors is not in the index, so the trunk loads without it). Automatic prefix caching on (APC_ENABLED=1, in memory only), mlx-vlm's own switch for reusing a conversation's prefix in follow-up turns (off by default); 2048-token prefill steps (its default, stated); one sequence at a time. The request's model id is the path the server was started with."
+  "note": "mlx-vlm 0.7.8 (the latest release; MLX_VLM_PYTHON = a Python with it, mlx 0.32.4) on the same MLX 4-bit folder every engine reads (a public 4-bit conversion with its MTP head, as a community release publishes it: Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed @9546051; mtp.safetensors is not in the index, so the trunk loads without it). Automatic prefix caching on (APC_ENABLED=1, in memory only), mlx-vlm's own switch for reusing a conversation's prefix in follow-up turns (off by default); 2048-token prefill steps (its default, stated); one sequence at a time. The request's model id is the path the server was started with."
  },
  {
   "label": "q36-35b-mlxvlm-dflash2",

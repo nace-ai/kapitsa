@@ -1,5 +1,5 @@
 // What a Qwen 4-family config.json asks that the Qwen3.8-Flash-Next path does not run (src/model/qwen4_config.h), on
-// Flash-Next's published config: it runs as it is and with Sushi's YaRN (named, not applied), and each setting the
+// Flash-Next's published config: it runs as it is and with the 2-bit EXL3 pack's YaRN (named, not applied), and each setting the
 // path does not run is refused alone. CPU only, no model.
 #include "model/qwen4_config.h"
 
@@ -60,15 +60,15 @@ int main() {
   CHECK(ni::qwen4_refusal(fn, "x").empty(), "Flash-Next runs: %s", ni::qwen4_refusal(fn, "x").c_str());
   CHECK(ni::qwen4_unapplied(fn).empty(), "Flash-Next: nothing unapplied (%zu)", ni::qwen4_unapplied(fn).size());
 
-  // Sushi's 2bpw pack (beamster/Qwen3.8-Flash-Next-Sushi-2bpw@cb6c85e, the catalog's 64gb variant): YaRN for 1M,
+  // the 2bpw EXL3 pack (beamster/Qwen3.8-Flash-Next-Sushi-2bpw@cb6c85e, the catalog's 64gb variant): YaRN for 1M,
   // which runs unscaled as before; refusing it would fail a pack that loads today
-  json sushi = fn;
-  sushi["text_config"]["rope_parameters"].update(
+  json yarn = fn;
+  yarn["text_config"]["rope_parameters"].update(
       {{"rope_type", "yarn"}, {"factor", 4.0}, {"original_max_position_embeddings", 262144}});
-  sushi["text_config"]["max_position_embeddings"] = 1048576;
-  const std::vector<std::string> su = ni::qwen4_unapplied(sushi);
-  CHECK(ni::qwen4_refusal(sushi, "x").empty(), "Sushi's YaRN runs: %s", ni::qwen4_refusal(sushi, "x").c_str());
-  CHECK(su.size() == 1 && su[0] == "rope_type yarn (RoPE runs unscaled)", "Sushi: one unapplied line (%zu)", su.size());
+  yarn["text_config"]["max_position_embeddings"] = 1048576;
+  const std::vector<std::string> su = ni::qwen4_unapplied(yarn);
+  CHECK(ni::qwen4_refusal(yarn, "x").empty(), "the EXL3 pack's YaRN runs: %s", ni::qwen4_refusal(yarn, "x").c_str());
+  CHECK(su.size() == 1 && su[0] == "rope_type yarn (RoPE runs unscaled)", "YaRN: one unapplied line (%zu)", su.size());
 
   // a deeper MTP head: runs (drafting with its first layer), named
   json mtp2 = fn;

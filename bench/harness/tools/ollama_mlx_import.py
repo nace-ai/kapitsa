@@ -13,7 +13,7 @@ which `ollama create` talks to:
 Why not plain `ollama create FROM <dir>`: Ollama's safetensors importer rewrites every tensor into its own
 content-addressed blob (create/prequant.go + create/writer.go), i.e. a full second copy of the weights
 (~20 GB for the 35B, ~16 GB for the 27B), and it labels every prequantized blob with the config's global
-quant type (int4/g64), which is wrong for mlx-community's 8-bit router gates and for the g32 MTP experts.
+quant type (int4/g64), which is wrong for the public pack's 8-bit router gates and for the g32 MTP experts.
 
 What this does instead (all inside OLLAMA_MODELS, nothing outside is modified):
   * big blobs: each source .safetensors file is APFS-cloned (`cp -c`, copy-on-write, no data copied) and its

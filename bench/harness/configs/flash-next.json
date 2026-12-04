@@ -478,7 +478,7 @@
    "--ref-prompt-tokens",
    "4000:4133,16000:16286"
   ],
-  "note": "llama.cpp v0.7.0 (build b11669, the latest release; qwen4exp since b10660, its MTP since b11330) on ggml-org's official GGUF of the model: ggml-org/Qwen3.8-Flash-Next-GGUF @ 0a61d2b8, IQ4_NL (two files, 102.05 GB: routed experts and the MoE-side hyper-connections IQ4_NL, attention, Gated DeltaNet, shared experts, embedding and LM head Q8_0, routers F32; the n-gram table, Q4_0, is in the GGUF and llama.cpp memory-maps it and reads its rows on the CPU, so it stays outside the process footprint even with -lm none). The closest of the GGUFs that fit this Mac's disk to the pack's size and format: ggml-org's other quantizations are Q2_K (83.1 GB) and Q8_0 (162.6 GB); a community UD-IQ4_XS (93.7 GB) is smaller with mixed 3-4-bit tensors, UD-Q4_K_XL (111.3 GB) and Q4_K_M GGUFs (119-120 GB) did not fit beside the other weights. Settings as llama.cpp.json: one 32K slot, all layers on the GPU, flash attention, 2048-token batches, -lm none so the weights count in the footprint, the chat template inside the GGUF with --jinja, --min-p 0, prompt cache and 32 context checkpoints (the Gated DeltaNet layers' state for prefix reuse)."
+  "note": "llama.cpp v0.7.0 (build b11669, the latest release; qwen4exp since b10660, its MTP since b11330) on the official GGUF of the model: ggml-org/Qwen3.8-Flash-Next-GGUF @ 0a61d2b8, IQ4_NL (two files, 102.05 GB: routed experts and the MoE-side hyper-connections IQ4_NL, attention, Gated DeltaNet, shared experts, embedding and LM head Q8_0, routers F32; the n-gram table, Q4_0, is in the GGUF and llama.cpp memory-maps it and reads its rows on the CPU, so it stays outside the process footprint even with -lm none). The closest of the GGUFs that fit this Mac's disk to the pack's size and format: that repo's other quantizations are Q2_K (83.1 GB) and Q8_0 (162.6 GB); a community UD-IQ4_XS (93.7 GB) is smaller with mixed 3-4-bit tensors, UD-Q4_K_XL (111.3 GB) and Q4_K_M GGUFs (119-120 GB) did not fit beside the other weights. Settings as llama.cpp.json: one 32K slot, all layers on the GPU, flash attention, 2048-token batches, -lm none so the weights count in the footprint, the chat template inside the GGUF with --jinja, --min-p 0, prompt cache and 32 context checkpoints (the Gated DeltaNet layers' state for prefix reuse)."
  },
  {
   "label": "flash-llamacpp-mtp4",
@@ -496,7 +496,7 @@
    "{env:FLASH_NEXT_GGUF_DIR={models}/qwen3.8-flash-next-gguf}/Qwen3.8-Flash-Next-IQ4_NL-00001-of-00002.gguf",
    "{env:FLASH_NEXT_GGUF_DIR={models}/qwen3.8-flash-next-gguf}/mtp-Qwen3.8-Flash-Next-Q4_0.gguf"
   ],
-  "note": "MTP speculative decoding with the model's MTP head, which ggml-org ships as a separate GGUF next to the trunk (mtp-Qwen3.8-Flash-Next-Q4_0.gguf, 2.20 GB, the file llama.cpp's own -hf download pairs with the 4-bit trunks). n-max 4: the fastest at T = 0.6 of 1-6 in smoke tests on this Mac (2 runs each, 4K prompt; T = 0.6 / greedy tok/s: n-max 1 65.7 / 67.1, 2 82.6 / 86.0, 3 (llama-server's default) 85.5 / 91.1, 4 94.7 / 97.3, 5 89.0 / 100.9, 6 83.7 / 96.2)."
+  "note": "MTP speculative decoding with the model's MTP head, which the official GGUF repo ships as a separate GGUF next to the trunk (mtp-Qwen3.8-Flash-Next-Q4_0.gguf, 2.20 GB, the file llama.cpp's own -hf download pairs with the 4-bit trunks). n-max 4: the fastest at T = 0.6 of 1-6 in smoke tests on this Mac (2 runs each, 4K prompt; T = 0.6 / greedy tok/s: n-max 1 65.7 / 67.1, 2 82.6 / 86.0, 3 (llama-server's default) 85.5 / 91.1, 4 94.7 / 97.3, 5 89.0 / 100.9, 6 83.7 / 96.2)."
  },
  {
   "label": "flash-ollama-mlx",
@@ -619,6 +619,6 @@
   "ready_timeout": 1200,
   "requires_paths": ["{env:LMS_BIN=~/.lmstudio/bin/lms}", "~/.lmstudio/hub/models/qwen/qwen3.8-flash-next/model.yaml", "~/.lmstudio/models/lmstudio-community/Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-Q4_K_M-00001-of-00003.gguf"],
   "bench_args": ["--ref-prompt-tokens", "4000:4133,16000:16286"],
-  "note": "LM Studio's staff pick for Flash-Next is GGUF only (lmstudio-community Q4_K_M @ 158fc825, 119.2 GB, no MTP head), so it runs on LM Studio's llama.cpp engine at its defaults."
+  "note": "LM Studio's staff pick for Flash-Next is GGUF only (its Q4_K_M @ 158fc825, 119.2 GB, no MTP head), so it runs on LM Studio's llama.cpp engine at its defaults."
  }
 ]

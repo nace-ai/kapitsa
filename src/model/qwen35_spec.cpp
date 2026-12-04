@@ -252,7 +252,7 @@ void Qwen35::load_mtp(const std::string& dir) {
   WeightStore w;
   // Kapitsa's sidecar (mtp.safetensors next to the model: MLX conventions), else the head inside the checkpoint's
   // own shards: the official Hugging Face checkpoints keep it there (mtp.*, norms zero-centred), and so do MLX packs
-  // that keep it (language_model.mtp.*, quantized as config.json says, norms with MLX's 1 added: Jundot's oQ "-mtp")
+  // that keep it (language_model.mtp.*, quantized as config.json says, norms with MLX's 1 added: community oQ "-mtp" packs)
   bool in_shards = false;
   {
     std::ifstream sidecar(dir + "/mtp.safetensors");

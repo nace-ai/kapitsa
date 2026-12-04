@@ -180,7 +180,7 @@ std::vector<std::string> qwen4_unsupported(const json& c) {
 }
 
 std::vector<std::string> qwen4_unapplied(const json& c) {
-  // Flash-Next's text_config (Qwen/Qwen3.8-Flash-Next, its FP8 copy, Nace AI's and Sushi's packs), Transformers'
+  // Flash-Next's text_config (Qwen/Qwen3.8-Flash-Next, its FP8 copy, Nace AI's and the EXL3 packs), Transformers'
   // Qwen4ExpTextConfig and PreTrainedConfig, what converters add (ple_storage, quantization), and the top level's of a
   // config without a text_config
   static const std::set<std::string> kKnown = {

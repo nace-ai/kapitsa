@@ -45,7 +45,7 @@
   "model": "qwen3.5-4b",
   "requires_paths": ["{models}/qwen3.5-4b-4bit-mtp/config.json", "{models}/qwen3.5-4b-4bit-mtp/mtp.safetensors",
                      "{models}/drafters/Qwen3.5-4B-DFlash/model.safetensors"],
-  "note": "Kapitsa's default settings for the 4B (`kapitsa pull 4b`: lmstudio-community's MLX 4-bit plus Qwen's own MTP head, mtp.safetensors built from the official checkpoint's mtp.* tensors, and z-lab's DFlash drafter z-lab/Qwen3.5-4B-DFlash, the companion the default --dflash auto finds in the model's dflash2/ folder). --dflash names the drafter so a missing one fails the run instead of falling back to the MTP head; dense prefill is split between the GPU and the Neural Engine. --slots 1 for parity with llama.cpp -np 1."
+  "note": "Kapitsa's default settings for the 4B (`kapitsa pull 4b`: the public MLX 4-bit plus Qwen's own MTP head, mtp.safetensors built from the official checkpoint's mtp.* tensors, and z-lab's DFlash drafter z-lab/Qwen3.5-4B-DFlash, the companion the default --dflash auto finds in the model's dflash2/ folder). --dflash names the drafter so a missing one fails the run instead of falling back to the MTP head; dense prefill is split between the GPU and the Neural Engine. --slots 1 for parity with llama.cpp -np 1."
  },
  {
   "label": "q35-4b-kapitsa-4slots",

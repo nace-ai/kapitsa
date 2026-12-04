@@ -265,19 +265,19 @@ Every MLX engine reads the same 4-bit weights (MLX affine 4-bit, group 64), from
 
 ```bash
 M=~/models   # = BENCH_MODELS
-# Qwen3.6-35B-A3B: mlx-community/Qwen3.6-35B-A3B-4bit with its MTP head (MTPLX's release of it)
+# Qwen3.6-35B-A3B: mlx-community/Qwen3.6-35B-A3B-4bit with its MTP head (a community release that keeps it)
 hf download Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed --revision 95460516fbfe34c48f577f67c9ed191f5d61fbaf --local-dir $M/qwen3.6-35b-a3b-4bit
-# Qwen3.8-27B: lmstudio-community's 4-bit trunk, plus the MTP head and MTPLX runtime file of MTPLX's release
+# Qwen3.8-27B: the public 4-bit trunk, plus the MTP head and MTPLX runtime file of a community MTP release
 hf download lmstudio-community/Qwen3.8-27B-MLX-4bit --revision 6067b15cf581666a4aecf6af3afaba4bb5efc20c --local-dir $M/qwen3.8-27b-4bit-mtp
 hf download Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed mtp.safetensors mtplx_runtime.json --revision 1d5087d2062c02b279180a53e4016cf9cd7a3d7e --local-dir $M/qwen3.8-27b-4bit-mtp
 # DFlash2 drafters (Kapitsa and oMLX)
 hf download incoai/Qwen3.6-35B-A3B-DFlash2 --revision 51ef7b6923ad6c14cb1bb41c37a9041446496ab6 --local-dir $M/drafters/Qwen3.6-35B-A3B-DFlash2
 hf download incoai/Qwen3.8-27B-DFlash2 --revision 015e795645c74b1a0eeef3b570031fb62e769bc5 --local-dir $M/drafters/Qwen3.8-27B-DFlash2
-# Qwen3.5-4B: lmstudio-community's 4-bit trunk plus Qwen's own MTP head (the files `kapitsa pull 4b` puts in
+# Qwen3.5-4B: the public 4-bit trunk plus Qwen's own MTP head (the files `kapitsa pull 4b` puts in
 # ~/.cache/kapitsa/models/qwen3.5-4b-4bit; a link to that folder works too)
 hf download lmstudio-community/Qwen3.5-4B-MLX-4bit --revision c43ee1d65576a5d98de1e8405cac93c371a655c1 --local-dir $M/qwen3.5-4b-4bit-mtp
 python3 ../../tools/mtp_sidecar.py Qwen/Qwen3.5-4B $M/qwen3.5-4b-4bit-mtp/mtp.safetensors
-# ... and for MTPLX and Ollama's MLX runner the same trunk with the MTP head and runtime file of MTPLX's 4B release
+# ... and for MTPLX and Ollama's MLX runner the same trunk with the MTP head and runtime file of a community 4B MTP release
 mkdir $M/qwen3.5-4b-4bit-mtplx && cp -c $M/qwen3.5-4b-4bit-mtp/*.json $M/qwen3.5-4b-4bit-mtp/*.jinja $M/qwen3.5-4b-4bit-mtp/model.safetensors $M/qwen3.5-4b-4bit-mtplx/
 hf download Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed mtp.safetensors mtplx_runtime.json --revision 550153beba237bb1f2f6ccba31ccedfe48ff78ec --local-dir $M/qwen3.5-4b-4bit-mtplx
 # ... and for oMLX's Lightning MTP a view of that folder whose index lists the head (no data copied)
@@ -357,7 +357,7 @@ slot and flash attention, so the app's settings do not leak in.
 
 Headless LM Studio: `curl -fsSL https://lmstudio.ai/install.sh | bash`, then `lms runtime update --all`. Get LM Studio's
 staff picks as its users do: `lms get qwen/qwen3.6-35b-a3b`, `lms get qwen/qwen3.8-27b` and `lms get qwen/qwen3.5-4b`,
-MLX 4-bit variants (lmstudio-community's MLX repos: the same shards as the MLX folders above, so you can link those
+MLX 4-bit variants (the MLX repos its hub lists: the same shards as the MLX folders above, so you can link those
 files into `~/.lmstudio/models/lmstudio-community/<repo>/` instead of downloading them again, but keep the hub entry:
 only its `model.yaml` lets `reasoning_effort: "none"` switch thinking off). `launchers/lmstudio_serve.sh` starts a fresh
 daemon per run, loads the model with `--context-length 32768 --parallel 1`, starts the server and streams LM
@@ -405,7 +405,7 @@ NVFP4 checkpoint, the folder `kapitsa pull super-vl` writes (the LiLiCorr drafte
 0.7.8 release, so `MLX_VLM_MAIN_PYTHON` names a venv with git main
 (`uv pip install "mlx-vlm @ git+https://github.com/Blaizzy/mlx-vlm@73d366ecf923"`). oMLX and mlx-lm cannot read
 NVIDIA's checkpoint (model type `nemotron_h_omni`) and run the text-only MLX 4-bit conversion instead; llama.cpp runs
-ggml-org's official Q4_0 GGUF, its MTP head and NVIDIA's LiLiCorr drafter converted by ggml-org:
+the official Q4_0 GGUF, its MTP head and NVIDIA's LiLiCorr drafter converted to GGUF:
 
 ```bash
 hf download rapid-mlx/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-MLX-4bit --revision 016789035d80736393d9bfcdb63d6911002e424d --local-dir $M/super-vl-mlx-4bit-rapid
@@ -423,8 +423,8 @@ Kapitsa and mlx-vlm read NVIDIA's own NVFP4 checkpoint, the folder `kapitsa pull
 in `dflash/`), linked as `$M/nemotron-3.5-lightning-nvfp4`; mlx-vlm 0.7.8 runs it plain and with the DSpark drafter,
 and its MTP drafter for Nemotron-H is newer than that release, so `lightning-mlxvlm-mtp` uses `MLX_VLM_MAIN_PYTHON`
 (git main 73d366e, as for Super-VL). oMLX and mlx-lm cannot read NVIDIA's checkpoint (ModelOpt `MIXED_PRECISION`:
-NVFP4 experts with FP8 Mamba projections) and run mlx-community's MLX 4-bit conversion; oMLX's MTP path runs a 4-bit
-conversion that keeps the MTP head. llama.cpp runs ggml-org's official Q4_0 GGUF with its MTP head, and NVIDIA's
+NVFP4 experts with FP8 Mamba projections) and run a public MLX 4-bit conversion; oMLX's MTP path runs a 4-bit
+conversion that keeps the MTP head. llama.cpp runs the official Q4_0 GGUF with its MTP head, and NVIDIA's
 DSpark drafter as a GGUF:
 
 ```bash
@@ -443,7 +443,7 @@ model's tokenizer and chat template.
 
 A 128 GB model (105.9 GB of weights, a 32 GB n-gram table among them); the published runs used a 128 GB M5 Max.
 Kapitsa, mlx-vlm and oMLX read the same folder, Nace AI's MLX pack (the one `kapitsa pull flash-next` downloads),
-linked as `$M/qwen3.8-flash-next-4bit`. oMLX also runs its author's own quantization (oQ4e), llama.cpp ggml-org's
+linked as `$M/qwen3.8-flash-next-4bit`. oMLX also runs its author's own quantization (oQ4e), llama.cpp the
 official IQ4_NL GGUF with its MTP head, and Ollama the MLX tag it serves on Apple silicon and its GGUF tag:
 
 ```bash
@@ -507,7 +507,7 @@ On the 35B that is the vendor's pack itself: the same trunk shards (sha256-ident
 `mtp/weights.safetensors`. On the 27B the vendor's pack is its own conversion (bf16 embedding, some tensors
 quantized differently, 18.2 GB), so the folder holds the trunk every engine reads plus the vendor's MTP head (its 29
 `mtp.*` tensors, byte for byte, as a sidecar) and the vendor's `drafter/` (the same file as the DFlash2 drafter above).
-The vendor publishes no 4B pack: that folder is the 4B trunk every engine reads plus mlx-community's 4-bit MTP head
+The vendor publishes no 4B pack: that folder is the 4B trunk every engine reads plus a public 4-bit MTP head
 (above) with its tensors renamed to `mtp.*`, as the vendor's 35B pack does with the 35B head. Its DFlash config reads
 z-lab's 4B drafter, a DFlash v1 drafter, which mlx-serve detects from its config.
 

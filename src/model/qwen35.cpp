@@ -784,7 +784,7 @@ QLinear Qwen35::qlin(const std::string& name, bool required, bool q20_ok, const 
       const std::string cb = expert_quant_.value("codebook", std::string());
       if (fmt != "exl3" || cb != "mcg")
         fatal("%s: EXL3 experts with config.json's expert_quant format \"%s\", codebook \"%s\": Kapitsa decodes the "
-              "MCG codebook (format exl3; Sushi's Qwen3.8-Flash-Next-Sushi-2bpw and -4bpw), not the STQ codebooks "
+              "MCG codebook (format exl3; beamster/Qwen3.8-Flash-Next-Sushi-2bpw and -4bpw), not the STQ codebooks "
               "(std1, spec1, pair1)", full.c_str(), fmt.c_str(), cb.c_str());
       const Tensor *suh = ws.find(full + ".suh"), *svh = ws.find(full + ".svh");
       const uint32_t n = exl3::rate_of(t->shape);
