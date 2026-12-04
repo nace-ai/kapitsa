@@ -14,12 +14,6 @@ where each of their numbers comes from and how it was measured.
 [M4 Pro](#m4-pro) · [M3 Pro](#m3-pro) · [M1 Pro](#m1-pro) · [Deep dives](#deep-dives) · [Run it yourself](#run-it-yourself) ·
 [Archive](#archive)
 
-## Qwen 4
-
-Qwen4-35B-A3B on a MacBook Pro with Apple M5 Pro, 20-core GPU and 48 GB RAM, measured on 4 December 2026. MTP drafting at depth 2; 512 generated tokens per run.
-
-Kapitsa 0.2.41 with the Qwen 4 chat fix writes at **128 tok/s** and reads at **about 2,000 tok/s**, measured at 2,030 tok/s with a 4K prompt. [Model card and speed details](https://huggingface.co/nace-ai/Qwen4-35B-A3B-MLX-4bit#speed).
-
 ## At a glance
 
 Decode is the writing speed of a 512-token coding answer at T 0.6 (Flint at its card's T 1.0; the M5 Pro's Flash-Next
