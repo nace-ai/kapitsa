@@ -48,7 +48,7 @@ def download_checks(kapitsa, check):
                 data = json.dumps(make_listing(rev, file_map)).encode()
             elif self.path.startswith(f"/test/resume/resolve/{rev}/"):
                 name = self.path.rsplit("/", 1)[1]
-                if name not in file_map:
+                if name not in file_map or name in self.server.missing_files:
                     self.send_error(404)
                     return
                 data = file_map[name]
@@ -75,6 +75,7 @@ def download_checks(kapitsa, check):
     server.requests = []
     server.unavailable = False
     server.corrupt = False
+    server.missing_files = set()
     server.commit = "fixture-revision"
     server.files = dict(files)
     thread = threading.Thread(target=server.serve_forever)
@@ -91,6 +92,11 @@ def download_checks(kapitsa, check):
 
             def pull(home, model_ref="test/resume"):
                 return subprocess.run([kapitsa, "pull", model_ref],
+                                      env=dict(env, KAPITSA_HOME=str(home)),
+                                      capture_output=True, text=True, timeout=30)
+
+            def dry_run(home, model_ref="test/resume"):
+                return subprocess.run([kapitsa, "pull", "--dry-run", "--json", model_ref],
                                       env=dict(env, KAPITSA_HOME=str(home)),
                                       capture_output=True, text=True, timeout=30)
 
@@ -309,23 +315,119 @@ def download_checks(kapitsa, check):
                   and server.requests == [("/api/models/test/resume/revision/main?blobs=true", None)],
                   second.stdout + second.stderr)
 
-            # Interrupted refresh (corrupt weight during v2 -> v3): fails without publishing v3, retry completes.
+            # Failed refresh (HTTP 404 on same-size weight transfer during v2 -> v3): keeps v2 complete and usable offline.
             v3_files = {k: v for k, v in v2_files.items() if k != "added.txt"}
             v3_files["model.safetensors"] = b"weights v3!"
+            v3_files["chat_template.jinja"] = b"{{ template v3 }}"
+            v3_files["README.md"] = b"readme v3"
+            v3_files["drop_me.txt"] = b"dropped in v4"
             server.commit = "commit-v3"
             server.files = dict(v3_files)
+            server.missing_files = {"model.safetensors"}
+            missing_refresh = pull(refresh_home)
+            check("pull: 404 weight transfer during unpinned refresh fails while keeping complete v2 copy",
+                  missing_refresh.returncode != 0
+                  and refresh_manifest.exists()
+                  and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
+                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items())
+                  and not (refresh_model / "README.md").exists(),
+                  missing_refresh.stdout + missing_refresh.stderr)
+
+            server.missing_files = set()
+            server.unavailable = True
+            server.requests.clear()
+            offline_dry = dry_run(refresh_home)
+            offline_after_404 = pull(refresh_home)
+            check("pull: going offline right after failed 404 refresh still reuses complete v2 copy",
+                  offline_dry.returncode == 0 and json.loads(offline_dry.stdout).get("downloaded") is True
+                  and offline_after_404.returncode == 0
+                  and "Using the copy of test/resume already here" in offline_after_404.stderr
+                  and not any(span for _, span in server.requests)
+                  and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
+                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items()),
+                  offline_dry.stdout + offline_dry.stderr + offline_after_404.stdout + offline_after_404.stderr)
+
+            # Corrupt weight during v2 -> v3: fails with checksum mismatch, keeps complete v2 usable offline, then retry completes.
+            server.unavailable = False
             server.corrupt = True
             bad_refresh = pull(refresh_home)
-            check("pull: corrupt weight during unpinned refresh does not publish commit-v3",
+            check("pull: corrupt weight during unpinned refresh fails while keeping complete v2 copy",
                   bad_refresh.returncode != 0 and "checksum mismatch" in bad_refresh.stderr
-                  and not refresh_manifest.exists(), bad_refresh.stderr)
+                  and refresh_manifest.exists()
+                  and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
+                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items()),
+                  bad_refresh.stdout + bad_refresh.stderr)
+
             server.corrupt = False
+            server.unavailable = True
+            server.requests.clear()
+            offline_after_corrupt = pull(refresh_home)
+            check("pull: going offline right after corrupt refresh still reuses complete v2 copy",
+                  offline_after_corrupt.returncode == 0
+                  and "Using the copy of test/resume already here" in offline_after_corrupt.stderr
+                  and not any(span for _, span in server.requests)
+                  and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
+                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items()),
+                  offline_after_corrupt.stdout + offline_after_corrupt.stderr)
+
+            server.unavailable = False
+            server.requests.clear()
             ok_refresh = pull(refresh_home)
-            check("pull: retry after interrupted refresh finishes commit-v3 and removes dropped files",
-                  ok_refresh.returncode == 0 and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v3"
+            retry_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            ok_dry = dry_run(refresh_home)
+            check("pull: online retry after failed refresh finishes commit-v3, reuses staged files, and removes dropped files",
+                  ok_refresh.returncode == 0 and "is ready" in ok_refresh.stdout
+                  and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v3"
                   and not (refresh_model / "added.txt").exists()
-                  and all((refresh_model / name).read_bytes() == data for name, data in v3_files.items()),
-                  ok_refresh.stderr)
+                  and not (refresh_model / ".kapitsa" / "stage").exists()
+                  and retry_ranges == {"model.safetensors"}
+                  and all((refresh_model / name).read_bytes() == data for name, data in v3_files.items())
+                  and ok_dry.returncode == 0 and json.loads(ok_dry.stdout).get("downloaded") is True,
+                  f"rc={ok_refresh.returncode} ranges={sorted(retry_ranges)}\n{ok_refresh.stdout}{ok_refresh.stderr}")
+
+            # Case-only renames on case-insensitive volumes: preserve kept entity (identical & changed bytes) and dry-run downloaded=true.
+            probe_lo = root / ".case-probe"
+            probe_hi = root / ".CASE-PROBE"
+            probe_lo.write_bytes(b"p")
+            case_insensitive = probe_hi.exists() and os.lstat(probe_lo).st_ino == os.lstat(probe_hi).st_ino
+
+            v4_files = {k: v for k, v in v3_files.items() if k not in ("README.md", "drop_me.txt")}
+            v4_files["README.MD"] = v3_files["README.md"]  # identical bytes, case-only rename
+            server.commit = "commit-v4"
+            server.files = dict(v4_files)
+            server.requests.clear()
+            case_same = pull(refresh_home)
+            case_same_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            case_same_dry = dry_run(refresh_home)
+            entries_v4 = set(os.listdir(refresh_model))
+            check("pull: case-only rename with identical bytes preserves file, prunes dropped file, and stays downloaded",
+                  case_same.returncode == 0 and "is ready" in case_same.stdout
+                  and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v4"
+                  and (refresh_model / "README.MD").exists()
+                  and (refresh_model / "README.MD").read_bytes() == v4_files["README.MD"]
+                  and "README.MD" in entries_v4
+                  and not (refresh_model / "drop_me.txt").exists()
+                  and (not case_insensitive or not case_same_ranges)
+                  and case_same_dry.returncode == 0 and json.loads(case_same_dry.stdout).get("downloaded") is True,
+                  f"ci={case_insensitive} entries={sorted(entries_v4)} ranges={sorted(case_same_ranges)}\n"
+                  f"{case_same.stdout}{case_same.stderr}{case_same_dry.stdout}")
+
+            v5_files = {k: v for k, v in v4_files.items() if k != "README.MD"}
+            v5_files["readme.md"] = b"updated readme bytes in v5"  # changed bytes, case-only rename
+            server.commit = "commit-v5"
+            server.files = dict(v5_files)
+            server.requests.clear()
+            case_diff = pull(refresh_home)
+            case_diff_dry = dry_run(refresh_home)
+            entries_v5 = set(os.listdir(refresh_model))
+            check("pull: case-only rename with changed bytes updates content, preserves file, and stays downloaded",
+                  case_diff.returncode == 0 and "is ready" in case_diff.stdout
+                  and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v5"
+                  and (refresh_model / "readme.md").exists()
+                  and (refresh_model / "readme.md").read_bytes() == v5_files["readme.md"]
+                  and "readme.md" in entries_v5
+                  and case_diff_dry.returncode == 0 and json.loads(case_diff_dry.stdout).get("downloaded") is True,
+                  f"ci={case_insensitive} entries={sorted(entries_v5)}\n{case_diff.stdout}{case_diff.stderr}{case_diff_dry.stdout}")
     finally:
         server.shutdown()
         server.server_close()

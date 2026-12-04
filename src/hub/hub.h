@@ -140,6 +140,9 @@ struct PullOptions {
   std::function<bool(const SpaceShort&)> make_room;
   // Set to true when ensure() writes a fresh or refreshed manifest (left unchanged when already up to date or reused offline)
   bool* updated = nullptr;
+  // On an unpinned repo refresh, surface transfer/verification errors instead of silently falling back (the complete
+  // old copy stays untouched on disk, and Hub listing failures still fall back to it).
+  bool fail_on_refresh_transfer = false;
 };
 
 // Makes sure everything the model needs is in ref.dir and returns it. A finished catalog download or pinned @revision

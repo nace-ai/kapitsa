@@ -47,6 +47,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifndef KAPITSA_VERSION
@@ -467,7 +468,7 @@ struct Piece {
 
 // One file to produce.
 struct Target {
-  std::string label, final_path, part_path, state_path;
+  std::string label, final_path, stage_path, part_path, state_path;
   uint64_t size = 0;
   std::string sha256, blob;  // expected content (either; both empty: size only)
   std::string id;            // identifies the content a part file holds (a changed listing restarts it)
@@ -585,14 +586,15 @@ bool finalize(Target& t, std::string& err) {
       return false;
     }
   }
+  const std::string& dst = t.stage_path.empty() ? t.final_path : t.stage_path;
   try {
-    mkdirs(dirname_of(t.final_path));
+    mkdirs(dirname_of(dst));
   } catch (const Error& e) {
     err = e.what();
     return false;
   }
-  if (rename(t.part_path.c_str(), t.final_path.c_str()) != 0) {
-    err = disk_error(errno, t.final_path);
+  if (rename(t.part_path.c_str(), dst.c_str()) != 0) {
+    err = disk_error(errno, dst);
     return false;
   }
   unlink(t.state_path.c_str());
@@ -1347,6 +1349,22 @@ bool is_safe_manifest_relpath(const std::string& p) {
   return true;
 }
 
+struct FileId {
+  dev_t dev;
+  ino_t ino;
+  bool operator==(const FileId& o) const { return dev == o.dev && ino == o.ino; }
+};
+
+struct FileIdHash {
+  size_t operator()(const FileId& f) const {
+    return std::hash<uint64_t>{}(uint64_t(f.dev)) ^ (std::hash<uint64_t>{}(uint64_t(f.ino)) * 0x9e3779b97f4a7c15ull);
+  }
+};
+
+struct RefreshTransferError : Error {
+  using Error::Error;
+};
+
 std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   for (const auto& d : opt.from) {
     uint64_t sz;
@@ -1410,6 +1428,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
     t->blob = f.sha256.empty() ? f.blob : "";
     t->id = !f.sha256.empty() ? f.sha256 : f.blob;
     t->final_path = ref.dir + "/" + rel;
+    t->stage_path = had_complete ? (ref.dir + "/.kapitsa/stage/" + rel) : "";
     t->part_path = ref.dir + "/.kapitsa/parts/" + rel + ".part";
     t->state_path = t->part_path + ".json";
     t->pieces.push_back(Piece{file_url(L.repo, L.commit, f.path), 0, 0, f.size, false, L.repo});
@@ -1502,14 +1521,14 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   else if (opt.progress && !opt.from.empty()) fprintf(stderr, "Checking the files in %s against the pinned checksums...\n",
                                                   opt.from.size() == 1 ? tilde(opt.from[0]).c_str() : "the --from folders");
   const dev_t dest_dev = device_of(ref.dir);
-  std::vector<Target*> todo;
+  std::vector<Target*> todo, staged_empty, staged_commit;
   std::vector<std::pair<std::string, Target*>> reuse;
   uint64_t need = 0, total = 0, have = 0;
   int n_hf = 0, n_from = 0;
-  // A manifest that is no longer current is replaced once the files match the new listing. Check existing
-  // files on every incomplete pull: a failed adoption or update can leave .kapitsa/ without a manifest, so neither
-  // its presence nor a matching length proves the content. Checks run in parallel (8 files at a time).
-  const bool recheck = unlink(manifest_path(ref.dir).c_str()) == 0;
+  // When refreshing a complete unpinned repo, keep the existing manifest and live files untouched until every
+  // replacement is staged and verified under .kapitsa/stage/. On all other pulls, a stale manifest is unlinked before
+  // replacing mismatched files, and existing files are re-hashed on every incomplete pull. Checks run in parallel.
+  const bool recheck = !had_complete && unlink(manifest_path(ref.dir).c_str()) == 0;
   std::vector<char> matches(targets.size(), 1);
   {
     std::vector<size_t> check;
@@ -1549,6 +1568,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
     if (file_size(t->final_path, sz) && sz == t->size) {
       if (matches[i]) {
         have += t->size;
+        if (had_complete && !t->stage_path.empty()) unlink(t->stage_path.c_str());
         continue;
       }
       if (recheck) unlink(t->final_path.c_str());  // (an adopted folder's own file stays until the pinned one replaces it)
@@ -1557,13 +1577,31 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
       ++n_differ;
     }
     if (t->size == 0) {
-      write_atomic(t->final_path, "");
+      if (had_complete) {
+        staged_empty.push_back(t.get());
+        staged_commit.push_back(t.get());
+      } else {
+        write_atomic(t->final_path, "");
+      }
       continue;
+    }
+    if (had_complete && !t->stage_path.empty()) {
+      if (file_size(t->stage_path, sz) && sz == t->size && (!t->sha256.empty() || !t->blob.empty())) {
+        std::string s256, s1;
+        if (hash_file(t->stage_path, t->sha256.empty() ? nullptr : &s256, t->sha256.empty() ? &s1 : nullptr) &&
+            (t->sha256.empty() ? s1 == t->blob : s256 == t->sha256)) {
+          have += t->size;
+          staged_commit.push_back(t.get());
+          continue;
+        }
+      }
+      unlink(t->stage_path.c_str());
     }
     bool hf = false;
     const std::string src = reusable(*t, from, hf);
     if (!src.empty()) {
       reuse.emplace_back(src, t.get());
+      if (had_complete) staged_commit.push_back(t.get());
       (hf ? n_hf : n_from)++;
       if (device_of(src) != dest_dev) need += t->size;
       continue;
@@ -1572,91 +1610,131 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
     have += part;
     need += t->size - part;
     todo.push_back(t.get());
+    if (had_complete) staged_commit.push_back(t.get());
   }
-  // a GGUF variant: its import then writes the trunk beside the file (the experts are an APFS clone of it) and, as
-  // `kapitsa import` does, leaves 6 GB free
-  uint64_t margin = 1ull << 30;
-  if (gguf) {
-    if (spin) spin->label("Planning the import of " + term::bold(ref.variant->gguf.path) + term::dim(" (its header)"));
-    ImportSize is;
-    if (import_size(ref, &is)) need += is.write;
-    margin = 6ull << 30;
-  }
-  uint64_t free = free_bytes(ref.dir);
-  if (need + margin > free && opt.make_room) {  // a person at a terminal: which models to delete, asked
-    if (spin) spin->done();
-    spin.reset();
-    if (opt.make_room(SpaceShort{ref.name, ref.dir, need, free > margin ? free - margin : 0})) free = free_bytes(ref.dir);
-  }
-  if (need + margin > free) {
-    // the downloaded models that would make room, by what deleting each gives back
-    std::vector<std::pair<uint64_t, std::string>> rm;
-    for (const auto& m : installed())
-      if (m.dir != ref.dir)
-        if (const uint64_t b = freeable_bytes(m.dir); b >= (100ull << 20)) rm.emplace_back(b, m.name);
-    std::sort(rm.rbegin(), rm.rend());
-    std::string hint;
-    for (size_t i = 0; i < rm.size() && i < 3; ++i)
-      hint += std::string(i ? ", " : "") + "kapitsa rm " + rm[i].second + " (" + fmt_bytes(rm[i].first) + ")";
-    throw Error("Not enough disk space for " + ref.name + ": it needs " + fmt_bytes(need) + " more and " +
-                fmt_bytes(free > margin ? free - margin : 0) + " is free (keeping " + (gguf ? "6" : "1") +
-                " GB spare) on the disk of " +
-                tilde(models_dir()) + "." + (hint.empty() ? " Free some space," : " Deleting a model frees space: " + hint + ";") +
-                " or set KAPITSA_HOME to a folder on a bigger disk.");
-  }
-  for (auto& [src, t] : reuse) place(src, t->final_path);
-  if (!old_manifest_files.empty()) {
-    std::unordered_set<std::string> keep;
-    for (const auto& e : mfiles)
-      if (e.contains("path") && e["path"].is_string()) keep.insert(e["path"].get<std::string>());
-    for (const auto& old_rel : old_manifest_files)
-      if (is_safe_manifest_relpath(old_rel) && keep.find(old_rel) == keep.end())
-        unlink((ref.dir + "/" + old_rel).c_str());
-  }
-  const bool tui = opt.progress && term::fancy();
-  if (spin) spin->done();
-  if (tui && adopt && n_differ)
-    term::line("  " + term::warn(term::kWarn) + " " + std::to_string(n_differ) + (n_differ == 1 ? " file here differs" : " files here differ") +
-                   " from the pinned ones and will be replaced", stderr);
-  else if (opt.progress && adopt && n_differ)
-    fprintf(stderr, "%d file%s here differ%s from the pinned ones and will be replaced.\n", n_differ, n_differ == 1 ? "" : "s",
-            n_differ == 1 ? "s" : "");
-  if (tui && (n_hf || n_from))
-    term::line("  " + term::accent(term::kOk) + " Reused " + std::to_string(n_hf + n_from) + (n_hf + n_from == 1 ? " file" : " files") +
-                   " already on this Mac" +
-                   term::dim(std::string(n_hf ? (n_from ? " (the Hugging Face cache and other folders" : " (the Hugging Face cache")
-                                              : " (other folders") +
-                             "; APFS clones take no extra space)"),
-               stderr);
-  else if (opt.progress && (n_hf || n_from))
-    fprintf(stderr, "Reused %d file%s already on this Mac (%schecksums match; APFS clones take no extra space).\n",
-            n_hf + n_from, n_hf + n_from == 1 ? "" : "s",
-            n_hf ? (n_from ? "from the Hugging Face cache and other folders; " : "from the Hugging Face cache; ") : "");
-  if (!todo.empty()) {
-    Progress prog;  // its total is set by download(): what is fetched now
-    prog.show = opt.progress;
-    prog.tty = isatty(2);
-    std::string what = (gguf ? ref.variant->gguf.path + " " : "weights ") + fmt_bytes(weights_bytes);
-    if (tui) {
-      for (const auto& e : extras) what += std::string(" ") + term::kDot + " " + e;
-      term::line("  " + term::accent("↓") + " Downloading " + term::bold(ref.name) + "  " + term::dim(what), stderr);
-      term::line("    " + term::dim(term::clip("into " + tilde(ref.dir) + (have ? " (" + fmt_bytes(have) + " already here)" : ""),
-                                         term::columns() - 5)),
-                 stderr);
-    } else if (opt.progress) {
-      for (const auto& e : extras) what += ", " + e;
-      fprintf(stderr, "Downloading %s (%s) into %s%s\n", ref.name.c_str(), what.c_str(), tilde(ref.dir).c_str(),
-              have ? (", " + fmt_bytes(have) + " already here").c_str() : "");
+  auto run_transfer = [&] {
+    // a GGUF variant: its import then writes the trunk beside the file (the experts are an APFS clone of it) and, as
+    // `kapitsa import` does, leaves 6 GB free
+    uint64_t margin = 1ull << 30;
+    if (gguf) {
+      if (spin) spin->label("Planning the import of " + term::bold(ref.variant->gguf.path) + term::dim(" (its header)"));
+      ImportSize is;
+      if (import_size(ref, &is)) need += is.write;
+      margin = 6ull << 30;
     }
-    download(todo, prog, auth);
-    if (tui)
-      term::line("  " + term::accent(term::kOk) + " Downloaded " + fmt_bytes(prog.total) +
-                     term::dim(" in " + fmt_duration(prog.secs()) + " (" +
-                               std::to_string(int(double(prog.total) / 1e6 / std::max(0.001, prog.secs()))) + " MB/s)"),
+    uint64_t free = free_bytes(ref.dir);
+    if (need + margin > free && opt.make_room) {  // a person at a terminal: which models to delete, asked
+      if (spin) spin->done();
+      spin.reset();
+      if (opt.make_room(SpaceShort{ref.name, ref.dir, need, free > margin ? free - margin : 0})) free = free_bytes(ref.dir);
+    }
+    if (need + margin > free) {
+      // the downloaded models that would make room, by what deleting each gives back
+      std::vector<std::pair<uint64_t, std::string>> rm;
+      for (const auto& m : installed())
+        if (m.dir != ref.dir)
+          if (const uint64_t b = freeable_bytes(m.dir); b >= (100ull << 20)) rm.emplace_back(b, m.name);
+      std::sort(rm.rbegin(), rm.rend());
+      std::string hint;
+      for (size_t i = 0; i < rm.size() && i < 3; ++i)
+        hint += std::string(i ? ", " : "") + "kapitsa rm " + rm[i].second + " (" + fmt_bytes(rm[i].first) + ")";
+      throw Error("Not enough disk space for " + ref.name + ": it needs " + fmt_bytes(need) + " more and " +
+                  fmt_bytes(free > margin ? free - margin : 0) + " is free (keeping " + (gguf ? "6" : "1") +
+                  " GB spare) on the disk of " +
+                  tilde(models_dir()) + "." + (hint.empty() ? " Free some space," : " Deleting a model frees space: " + hint + ";") +
+                  " or set KAPITSA_HOME to a folder on a bigger disk.");
+    }
+    for (Target* t : staged_empty) write_atomic(t->stage_path, "");
+    for (auto& [src, t] : reuse) place(src, had_complete ? t->stage_path : t->final_path);
+    const bool tui = opt.progress && term::fancy();
+    if (spin) spin->done();
+    if (tui && adopt && n_differ)
+      term::line("  " + term::warn(term::kWarn) + " " + std::to_string(n_differ) + (n_differ == 1 ? " file here differs" : " files here differ") +
+                     " from the pinned ones and will be replaced", stderr);
+    else if (opt.progress && adopt && n_differ)
+      fprintf(stderr, "%d file%s here differ%s from the pinned ones and will be replaced.\n", n_differ, n_differ == 1 ? "" : "s",
+              n_differ == 1 ? "s" : "");
+    if (tui && (n_hf || n_from))
+      term::line("  " + term::accent(term::kOk) + " Reused " + std::to_string(n_hf + n_from) + (n_hf + n_from == 1 ? " file" : " files") +
+                     " already on this Mac" +
+                     term::dim(std::string(n_hf ? (n_from ? " (the Hugging Face cache and other folders" : " (the Hugging Face cache")
+                                                : " (other folders") +
+                               "; APFS clones take no extra space)"),
                  stderr);
-    else if (opt.progress)
-      fprintf(stderr, "Downloaded %s in %s (%.0f MB/s).\n", fmt_bytes(prog.total).c_str(), fmt_duration(prog.secs()).c_str(),
-              double(prog.total) / 1e6 / std::max(0.001, prog.secs()));
+    else if (opt.progress && (n_hf || n_from))
+      fprintf(stderr, "Reused %d file%s already on this Mac (%schecksums match; APFS clones take no extra space).\n",
+              n_hf + n_from, n_hf + n_from == 1 ? "" : "s",
+              n_hf ? (n_from ? "from the Hugging Face cache and other folders; " : "from the Hugging Face cache; ") : "");
+    if (!todo.empty()) {
+      Progress prog;  // its total is set by download(): what is fetched now
+      prog.show = opt.progress;
+      prog.tty = isatty(2);
+      std::string what = (gguf ? ref.variant->gguf.path + " " : "weights ") + fmt_bytes(weights_bytes);
+      if (tui) {
+        for (const auto& e : extras) what += std::string(" ") + term::kDot + " " + e;
+        term::line("  " + term::accent("↓") + " Downloading " + term::bold(ref.name) + "  " + term::dim(what), stderr);
+        term::line("    " + term::dim(term::clip("into " + tilde(ref.dir) + (have ? " (" + fmt_bytes(have) + " already here)" : ""),
+                                           term::columns() - 5)),
+                   stderr);
+      } else if (opt.progress) {
+        for (const auto& e : extras) what += ", " + e;
+        fprintf(stderr, "Downloading %s (%s) into %s%s\n", ref.name.c_str(), what.c_str(), tilde(ref.dir).c_str(),
+                have ? (", " + fmt_bytes(have) + " already here").c_str() : "");
+      }
+      download(todo, prog, auth);
+      if (tui)
+        term::line("  " + term::accent(term::kOk) + " Downloaded " + fmt_bytes(prog.total) +
+                       term::dim(" in " + fmt_duration(prog.secs()) + " (" +
+                                 std::to_string(int(double(prog.total) / 1e6 / std::max(0.001, prog.secs()))) + " MB/s)"),
+                   stderr);
+      else if (opt.progress)
+        fprintf(stderr, "Downloaded %s in %s (%.0f MB/s).\n", fmt_bytes(prog.total).c_str(), fmt_duration(prog.secs()).c_str(),
+                double(prog.total) / 1e6 / std::max(0.001, prog.secs()));
+    }
+  };
+  if (had_complete && opt.fail_on_refresh_transfer) {
+    try {
+      run_transfer();
+    } catch (const Stopped&) {
+      throw;
+    } catch (const Error& e) {
+      throw RefreshTransferError(e.what());
+    }
+  } else {
+    run_transfer();
+  }
+  // All replacement files are now verified on disk: commit staged files into ref.dir before pruning dropped files.
+  for (Target* t : staged_commit) {
+    mkdirs(dirname_of(t->final_path));
+    if (rename(t->stage_path.c_str(), t->final_path.c_str()) != 0) throw Error(disk_error(errno, t->final_path));
+  }
+  if (had_complete) {
+    std::error_code ec;
+    std::filesystem::remove_all(ref.dir + "/.kapitsa/stage", ec);
+  }
+  if (!old_manifest_files.empty()) {
+    std::unordered_set<std::string> keep_names;
+    std::unordered_map<FileId, std::string, FileIdHash> keep_ids;
+    for (const auto& e : mfiles) {
+      if (!e.contains("path") || !e["path"].is_string()) continue;
+      const std::string rel = e["path"].get<std::string>();
+      keep_names.insert(rel);
+      struct stat st;
+      if (lstat((ref.dir + "/" + rel).c_str(), &st) == 0) keep_ids.emplace(FileId{st.st_dev, st.st_ino}, rel);
+    }
+    for (const auto& old_rel : old_manifest_files) {
+      if (!is_safe_manifest_relpath(old_rel) || keep_names.count(old_rel)) continue;
+      const std::string old_path = ref.dir + "/" + old_rel;
+      struct stat st;
+      if (lstat(old_path.c_str(), &st) != 0) continue;
+      if (const auto it = keep_ids.find(FileId{st.st_dev, st.st_ino}); it != keep_ids.end()) {
+        // Same filesystem entity as a kept manifest path (e.g., case-only rename on a case-insensitive volume):
+        // preserve the file and align its directory entry with the new manifest's spelling.
+        rename(old_path.c_str(), (ref.dir + "/" + it->second).c_str());
+        continue;
+      }
+      unlink(old_path.c_str());
+    }
   }
   ojson m{{"name", ref.name}, {"repo", main.repo}, {"revision", main.revision}, {"commit", main.commit}};
   if (ref.variant) {
@@ -1719,6 +1797,8 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
   try {
     return ensure_impl(ref, opt);
   } catch (const Stopped&) {
+    throw;
+  } catch (const RefreshTransferError&) {
     throw;
   } catch (const Error& e) {
     // a finished download of older pinned revisions still runs: better than nothing while offline

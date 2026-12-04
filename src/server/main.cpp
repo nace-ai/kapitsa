@@ -2314,6 +2314,7 @@ static int pull(int argc, char** argv) {
     const bool had = hub::is_current(ref);
     bool updated = false;
     po.updated = &updated;
+    po.fail_on_refresh_transfer = true;
     try {
       hub::ensure(ref, po);
     } catch (const hub::Stopped& e) {
