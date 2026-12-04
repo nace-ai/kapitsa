@@ -2694,6 +2694,63 @@ void unsupported_model_unit() {
     check(plan_mtp("planmtpoff", g64) == 0, "mtp plan: NI_NO_MTP leaves the head out of the plan");
     unsetenv("NI_NO_MTP");
   }
+  // A Qwen 4 pack (qwen4_moe / qwen4_exp, read with Qwen35's qlin) is refused for its quantization before its weights are
+  // read, as the Qwen3.5 family is: one 4-bit group-128 expert module is enough (the staged Qwen4-35B-A3B g128 pack, whose
+  // load died in qlin after 20 GB). The config is Flash-Next's text_config (src/model/qwen4_config).
+  {
+    nlohmann::json t4 = nlohmann::json::parse(R"({"attention_bias": false, "full_attention_interval": 4, "hc_count": 4,
+      "hc_lowrank": 320, "head_dim": 256, "heads_per_ngram": 8, "hidden_act": "silu", "hidden_size": 2560,
+      "indexer_budget": 2048, "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_kv_heads": 1,
+      "indexer_n_heads": 4, "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_num_key_heads": 16,
+      "linear_num_value_heads": 48, "linear_value_head_dim": 128, "make_ngram_vocab_size_divisible_by": 128,
+      "max_position_embeddings": 262144, "model_type": "qwen4_exp_text", "moe_intermediate_size": 640,
+      "mtp": {"hybrid": true, "layer_types": ["full_attention"], "mtp_use_hidden_state_from_layer": null,
+      "num_hidden_layers": 1, "rope_theta": 10000000}, "mtp_num_hidden_layers": 1, "mtp_use_dedicated_embeddings": false,
+      "ngram_size": 3, "ngram_vocab_size_base": 20000000, "num_attention_heads": 24, "num_experts": 512,
+      "num_experts_per_tok": 10, "num_hidden_layers": 48, "num_key_value_heads": 2, "output_gate_type": "sigmoid",
+      "partial_rotary_factor": 0.25, "ple_conv_kernel_size": 4, "ple_embed_dim": 2560, "ple_layer_ids": [2],
+      "rms_norm_eps": 1e-06, "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
+      "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
+      "shared_expert_intermediate_size": 640, "split_ngram_parts": 128, "tie_word_embeddings": false,
+      "vocab_size": 248320})");
+    t4["layer_types"] = nlohmann::json::array();
+    for (int i = 0; i < 48; ++i) t4["layer_types"].push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
+    const auto quantized4 = [&](const std::string& name, const nlohmann::json& q) {
+      nlohmann::json c = {{"architectures", {"Qwen4ExpForConditionalGeneration"}}, {"model_type", "qwen4_exp"},
+                          {"language_model_only", false}, {"tie_word_embeddings", false}, {"text_config", t4}};
+      if (!q.is_null()) c["quantization"] = q;
+      return refused(folder(name, c.dump()));
+    };
+    const std::string e = "language_model.model.layers.0.mlp.switch_mlp.";
+    const std::string g128_4 = quantized4("q4g128", {{"group_size", 64}, {"bits", 8}, {e + "gate_proj", {{"group_size", 128}, {"bits", 4}}},
+                                                       {e + "up_proj", {{"group_size", 128}, {"bits", 4}}},
+                                                       {e + "down_proj", {{"group_size", 128}, {"bits", 4}}}});
+    check(g128_4.find("3 modules in 4-bit group 128") != std::string::npos && g128_4.find(e + "down_proj") != std::string::npos && /* keys are read in sorted order */
+              g128_4.find("q4g128: its config.json") != std::string::npos,
+          "unsupported_model: a qwen4 pack with 4-bit group-128 experts is refused up front, naming the first module", g128_4);
+    check(quantized4("q4g128one", {{"group_size", 64}, {"bits", 4}, {e + "down_proj", {{"group_size", 128}, {"bits", 4}}}})
+                  .find("1 module in 4-bit group 128") != std::string::npos,
+          "unsupported_model: one 4-bit group-128 expert module of a qwen4 pack is enough");
+    check(quantized4("q4ok", {{"group_size", 64}, {"bits", 8}, {e + "gate_proj", {{"group_size", 64}, {"bits", 4}}},
+                               {"language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0", {{"group_size", 32}, {"bits", 4}}},
+                               {e + "up_proj", {{"mode", "q2_0"}, {"bits", 2}, {"group_size", 64}}}})
+              .empty(),
+          "unsupported_model: a qwen4 pack of 8-bit g64, 4-bit g64, 4-bit g32 and q2_0 modules is not refused");
+    check(quantized4("q4mtp", {{"group_size", 64}, {"bits", 4}, {"mtp.layers.0.mlp.switch_mlp.gate_proj", {{"group_size", 128}, {"bits", 4}}}}).empty(),
+          "unsupported_model: this check is the trunk's: an unreadable MTP module of a qwen4 pack is left to the head's own load (not counted here)");
+    check(quantized4("q4none", nlohmann::json()).empty(), "unsupported_model: a qwen4 pack with no quantization is not refused");
+    // the n-gram tables are read by qwen4_exp.cpp's CPU reader (the formats the converter writes), not by qlin: a 4-bit
+    // group-128 or 8-bit group-32 table is not refused; the PLE's key_proj / value_proj are qlin's and are
+    const std::string tab = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0";
+    check(quantized4("q4tab128", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 128}, {"bits", 4}}}}).empty(),
+          "unsupported_model: a qwen4 n-gram table in 4-bit group 128 is not refused (the CPU table reader reads it)");
+    check(quantized4("q4tab32x8", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 32}, {"bits", 8}}}}).empty(),
+          "unsupported_model: a qwen4 n-gram table in 8-bit group 32 is not refused");
+    const std::string ple = quantized4("q4plekey", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 128}, {"bits", 4}}},
+                                                     {"language_model.model.layers.1.ple.key_proj", {{"group_size", 128}, {"bits", 4}}}});
+    check(ple.find("1 module in 4-bit group 128 (language_model.model.layers.1.ple.key_proj)") != std::string::npos,
+          "unsupported_model: a qwen4 PLE key_proj in 4-bit group 128 is refused (qlin reads it), the table beside it is not counted", ple);
+  }
   // a mode with no loader is refused too, whatever its bits and group size: mxfp4 4-bit group 32 is a "supported" shape
   // for affine, and would have been read in full before qlin refused it
   const std::string fp4 = quantized("mxfp4", R"({"group_size": 32, "bits": 4, "mode": "mxfp4"})");

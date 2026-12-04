@@ -909,7 +909,13 @@ std::string unsupported_model(const std::string& model_dir) {
   const nlohmann::json& j = *jp;
   if (!j.is_object()) return model_dir + ": its config.json is not valid JSON.";
   // Qwen 4 (qwen4*): what the Qwen3.8-Flash-Next path does not run, or "" (model/qwen4_config.h)
-  if (qwen4_family(j)) return qwen4_refusal(j, model_dir);
+  // (its weights are read with Qwen35's qlin, so a pack in a quantization format with no kernels is refused here too, before
+  // 20 GB are read: a 4-bit group-128 expert module of a qwen4_moe pack died in qlin after all of them)
+  if (qwen4_family(j)) {
+    if (std::string why = qwen4_refusal(j, model_dir); !why.empty()) return why;
+    const std::string bad = unsupported_quantization(model_dir);
+    return bad.empty() ? bad : model_dir + ": " + bad;
+  }
   // (Flint with NI_KV_I8: refused here, not by the constructor's fatal, which exits a running server on a model switch;
   // #1257)
   if (Flint::is_model(model_dir)) {
