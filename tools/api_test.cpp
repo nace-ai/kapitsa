@@ -3282,6 +3282,109 @@ void chat_template_format_unit() {
   rmdir(dir.c_str());
 }
 
+// minja's `sort` filter (Jinja's sort(value, reverse, case_sensitive, attribute)), then Qwen4's chat template ordering
+// block, which sorts a run of tool results by their call's position with `| sort(attribute='position')`. The block
+// (Qwen4-35B-A3B's chat_template.jinja, lines 126-173, unchanged) lists the roles and call ids of `order.messages`.
+void minja_sort_unit() {
+  using J = nlohmann::json;
+  const auto run = [](const std::string& tpl, const J& vars) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(vars.dump())));
+      return minja::Parser::parse(tpl, {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("(error: ") + e.what() + ")";
+    }
+  };
+  const J v = {{"n", {3, 1, 2, 1}},
+               {"w", {"b", "B", "a", "C"}},
+               {"d", {{{"p", 2}, {"t", "x"}}, {{"p", 0}, {"t", "y"}}, {{"p", 1}, {"t", "z"}}, {{"p", 0}, {"t", "w"}}}},
+               {"nest", {{{"a", {{"b", 2}}}, {"t", "x"}}, {{"a", {{"b", 1}}}, {"t", "y"}}}},
+               {"pairs", {{2, "x"}, {1, "y"}, {2, "a"}}},
+               {"map", {{"b", 1}, {"A", 2}, {"c", 3}}}};
+  const auto join = [](const char* f) { return std::string("{{ ") + f + " | join(',') }}"; };
+  check(run(join("n | sort"), v) == "1,1,2,3", "minja sort: numbers", run(join("n | sort"), v));
+  check(run(join("n | sort(reverse=true)"), v) == "3,2,1,1", "minja sort: reverse", run(join("n | sort(reverse=true)"), v));
+  check(run(join("w | sort"), v) == "a,b,B,C", "minja sort: strings ignore case, ties stay in order", run(join("w | sort"), v));
+  check(run(join("w | sort(case_sensitive=true)"), v) == "B,C,a,b", "minja sort: case_sensitive", run(join("w | sort(case_sensitive=true)"), v));
+  check(run(join("w | sort(true, false)"), v) == "C,b,B,a", "minja sort: positional reverse, case-insensitive", run(join("w | sort(true, false)"), v));
+  check(run("{% for x in d | sort(attribute='p') %}{{ x.t }}{% endfor %}", v) == "ywzx", "minja sort: attribute, stable", run("{% for x in d | sort(attribute='p') %}{{ x.t }}{% endfor %}", v));
+  check(run("{% for x in d | sort(attribute='p', reverse=true) %}{{ x.t }}{% endfor %}", v) == "xzyw", "minja sort: attribute reversed, stable", run("{% for x in d | sort(attribute='p', reverse=true) %}{{ x.t }}{% endfor %}", v));
+  check(run("{% for x in nest | sort(attribute='a.b') %}{{ x.t }}{% endfor %}", v) == "yx", "minja sort: dotted attribute", run("{% for x in nest | sort(attribute='a.b') %}{{ x.t }}{% endfor %}", v));
+  check(run("{% for x in pairs | sort(attribute='0') %}{{ x[1] }}{% endfor %}", v) == "yxa", "minja sort: index attribute", run("{% for x in pairs | sort(attribute='0') %}{{ x[1] }}{% endfor %}", v));
+  check(run(join("map | sort"), v) == "A,b,c", "minja sort: a mapping sorts its keys", run(join("map | sort"), v));
+  check(run(join("[] | sort"), v) == "", "minja sort: empty");
+  check(run("{{ 5 | sort }}", v).rfind("(error:", 0) == 0, "minja sort: a non-iterable is an error");
+  const std::string tail = "{%- for m in order.messages -%}{{ m.get('role') }}:{{ m.get('tool_call_id') or '-' }};{%- endfor -%}";
+  const std::string src0 = std::string(R"JINJA({#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {#- Do not reorder media independently of the processor's already-collected inputs. -#}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%})JINJA") + "\n" + tail;
+  const std::string& src = src0;
+  const auto render = [&](const nlohmann::json& messages) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(nlohmann::json{{"messages", messages}}.dump())));
+      return minja::Parser::parse(src, {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("(error: ") + e.what() + ")";
+    }
+  };
+  const J calls = J::array({{{"id", "a"}}, {{"id", "b"}}, {{"id", "c"}}});
+  const J asst = {{"role", "assistant"}, {"content", ""}, {"tool_calls", calls}};
+  const auto tool = [](const char* id) { return J{{"role", "tool"}, {"tool_call_id", id}, {"content", "r"}}; };
+  const J user = {{"role", "user"}, {"content", "hi"}};
+  std::string out = render(J::array({user, asst, tool("c"), tool("a"), tool("b"), user}));
+  check(out == "user:-;assistant:-;tool:a;tool:b;tool:c;user:-;", "qwen4 tool order: results come out in their calls' order", out);
+  out = render(J::array({user, asst, tool("a"), tool("b"), tool("c")}));
+  check(out == "user:-;assistant:-;tool:a;tool:b;tool:c;", "qwen4 tool order: already ordered, a run at the end", out);
+  // a result whose id matches no call leaves the run as it came
+  out = render(J::array({user, asst, tool("c"), tool("zz"), tool("a")}));
+  check(out == "user:-;assistant:-;tool:c;tool:zz;tool:a;", "qwen4 tool order: an unresolved id keeps the order", out);
+}
+
 // GLM and Hy4 output parsing on a byte-level vocabulary: issue 1400's malformed calls, typed values, and Hy4's
 // :opensource tags as added (non-special) tokens. No model folder needed.
 void glm_hy4_parser_unit() {
@@ -4149,6 +4252,7 @@ int main(int argc, char** argv) {
   disk_wait_unit();
   disk_saved_unit();
   chat_template_format_unit();
+  minja_sort_unit();
   disk_retry_wiring_unit();
   history_gate_unit();
   kflash_lookup_unit();

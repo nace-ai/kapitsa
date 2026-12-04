@@ -2882,6 +2882,60 @@ inline std::shared_ptr<Context> Context::builtins() {
       }
       return result;
   }));
+  // Jinja's sort(value, reverse=false, case_sensitive=false, attribute=none): a stable sort of an array's items, or of
+  // the values an `attribute` (a dotted path of keys, or array indexes) picks from them; strings compare lowercased
+  // unless case_sensitive
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive", "attribute" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & items = args.at("value");
+      if (items.is_null()) return Value::array();
+      if (!items.is_array() && !items.is_object()) throw std::runtime_error("object is not iterable: " + items.dump());
+      std::vector<Value> elems;
+      if (items.is_object()) {
+        for (auto & key : items.keys()) elems.push_back(key);
+      } else {
+        for (size_t i = 0, n = items.size(); i < n; i++) elems.push_back(items.at(i));
+      }
+      const bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+      std::vector<std::string> path;
+      if (args.contains("attribute") && !args.at("attribute").is_null()) {
+        auto & attr = args.at("attribute");
+        const std::string spec = attr.is_string() ? attr.get<std::string>() : attr.dump();
+        size_t start = 0;
+        for (;;) {
+          const size_t dot = spec.find('.', start);
+          path.push_back(spec.substr(start, dot == std::string::npos ? std::string::npos : dot - start));
+          if (dot == std::string::npos) break;
+          start = dot + 1;
+        }
+      }
+      auto key_of = [&](const Value & item) -> Value {
+        Value v = item;
+        for (const auto & part : path) {
+          const bool index = !part.empty() && part.find_first_not_of("0123456789") == std::string::npos;
+          if (index && v.is_array()) {
+            const size_t i = (size_t) std::stoul(part);
+            v = i < v.size() ? v.at(i) : Value();
+          } else {
+            v = v.get(Value(part));
+          }
+        }
+        if (!case_sensitive && v.is_string()) {
+          std::string s = v.get<std::string>();
+          for (auto & c : s) c = (char) std::tolower((unsigned char) c);
+          return Value(s);
+        }
+        return v;
+      };
+      std::vector<std::pair<Value, Value>> keyed;
+      for (auto & e : elems) keyed.emplace_back(key_of(e), e);
+      std::stable_sort(keyed.begin(), keyed.end(), [&](const std::pair<Value, Value> & x, const std::pair<Value, Value> & y) {
+        return reverse ? y.first < x.first : x.first < y.first;
+      });
+      auto result = Value::array();
+      for (auto & kv : keyed) result.push_back(kv.second);
+      return result;
+  }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {
     return simple_function("", { "value" }, [=](const std::shared_ptr<Context> & context, Value & args) {
       auto & value = args.at("value");
