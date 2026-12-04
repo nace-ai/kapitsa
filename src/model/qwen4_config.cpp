@@ -51,6 +51,12 @@ constexpr QwenType kQwenTypes[] = {
     {"qwen3_5_moe", "qwen3_5_moe_text", QwenLayout::qwen35},
 };
 
+const QwenType* qwen4exp_text_row(const std::string& mt) {
+  for (const QwenType& r : kQwenTypes)
+    if (r.layout == QwenLayout::qwen4exp && mt == r.text_type) return &r;
+  return nullptr;
+}
+
 }  // namespace
 
 QwenLayout qwen_layout(const json& c) {
@@ -75,12 +81,12 @@ std::vector<std::string> qwen4_unsupported(const json& c) {
   if (!c.is_object()) return {"config.json is not a JSON object"};
   const json& t = text_of(c);
   const std::string mt = type_of(c), tt = type_of(t);
-  if (mt == "qwen4_exp_text" && &t == &c)
-    v.push_back("model_type qwen4_exp_text without a text_config: Kapitsa loads Qwen3.8-Flash-Next's config.json "
-                "(model_type qwen4_exp, or its text settings in a text_config)");
+  if (const QwenType* row = (&t == &c) ? qwen4exp_text_row(mt) : nullptr)
+    v.push_back("model_type " + mt + " without a text_config: Kapitsa loads Qwen3.8-Flash-Next's config.json "
+                "(model_type " + std::string(row->model_type) + ", or its text settings in a text_config)");
   else if (qwen_layout(c) != QwenLayout::qwen4exp)
     v.push_back("model_type " + (mt.empty() ? tt : mt) +
-                ": Kapitsa runs Qwen 4's preview architecture, qwen4_exp (Qwen3.8-Flash-Next), and a new one once its "
+                ": Kapitsa runs Qwen 4's Flash-Next layout (qwen4_exp, qwen4_moe), and a new one once its "
                 "differences are read");
   // what model/qwen4_exp.cpp's load() and its kernels (qwen4.metal) take
   const long long hidden = num(t, "hidden_size", 0);
@@ -230,7 +236,7 @@ std::string qwen4_refusal(const json& c, const std::string& what) {
   std::string type = type_of(c);
   if (type.empty()) type = type_of(t);
   std::string m = what + " is a " + type +
-                  (type == "qwen4_exp" || type == "qwen4_exp_text"
+                  (qwen_layout(c) == QwenLayout::qwen4exp || qwen4exp_text_row(type) != nullptr
                        ? " model with settings Kapitsa's Qwen3.8-Flash-Next path does not run: "
                        : " model (Qwen 4), which Kapitsa does not run yet: ");
   for (size_t i = 0; i < v.size(); ++i) m += (i ? "; " : "") + v[i];

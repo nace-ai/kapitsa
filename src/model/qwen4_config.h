@@ -20,9 +20,9 @@ QwenLayout qwen_layout(const nlohmann::json& config);
 // Qwen3.5 one (a qwen4* name in the table with that layout runs as the Qwen3.5 family)
 bool qwen4_family(const nlohmann::json& config);
 
-// What in a Qwen 4-family config the qwen4_exp path does not run, one line each; empty: it runs. A model_type other
-// than qwen4_exp / qwen4_exp_text is such a line, so a new Qwen 4 architecture runs only once its differences have
-// been read.
+// What in a Qwen 4-family config the qwen4_exp path does not run, one line each; empty: it runs. A model_type not
+// mapped to QwenLayout::qwen4exp in qwen4_config.cpp (e.g. outside qwen4_exp / qwen4_moe) is such a line, so a new
+// Qwen 4 architecture runs only once its differences have been read.
 std::vector<std::string> qwen4_unsupported(const nlohmann::json& config);
 
 // What in a Qwen 4-family config the qwen4_exp path does not apply, one line each: RoPE scaling (YaRN; Sushi's
