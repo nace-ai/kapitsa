@@ -264,7 +264,7 @@
   "model": "auto",
   "requires_paths": ["{models}/lightning-mlx-4bit-mtp/model.safetensors.index.json"],
   "bench_args": ["--ref-prompt-tokens", "4000:4184,16000:16517"],
-  "note": "MTPLX 2.12.2 runs Nemotron-H only from an MLX conversion that keeps the MTP head (EigenLabs' 4-bit, the folder oMLX's MTP config reads), at depth 1 (its nemotron-h-mtp backend supports no other)."
+  "note": "MTPLX 2.12.2 runs Nemotron-H only from an MLX conversion that keeps the MTP head (the community MLX 4-bit pack with MTP, the folder oMLX's MTP config reads), at depth 1 (its nemotron-h-mtp backend supports no other)."
  },
  {
   "label": "lightning-mlxserve-mtp",
@@ -285,6 +285,6 @@
   "version_cmd": ["{env:MLX_SERVE_BIN=mlx-serve}", "--version"],
   "log_grep": ["\\[spec-stats\\] mode=", "\\[mtp\\]|\\[dflash\\]|MTP head|round-cost", "warn|WARN|error|Error"],
   "bench_args": ["--ref-prompt-tokens", "4000:4184,16000:16517"],
-  "note": "mlx-serve 26.10.2 has no loader for NVIDIA's ModelOpt NVFP4 checkpoint; it runs the MLX 4-bit conversion with the MTP head (EigenLabs), its MTP at the defaults."
+  "note": "mlx-serve 26.10.2 has no loader for NVIDIA's ModelOpt NVFP4 checkpoint; it runs the community MLX 4-bit pack with MTP, its MTP at the defaults."
  }
 ]
