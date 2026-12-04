@@ -483,6 +483,9 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   } else {
     src = chat_template_source(opts_.model_dir);
     if (src.empty()) fatal("no chat template in %s", opts_.model_dir.c_str());
+    if (const std::string bad = chat_template_sort_left(src); !bad.empty())
+      fatal("%s: the chat template uses minja's missing `sort` filter in a form Kapitsa cannot rewrite (only `{%% set NS.V = NS.V | sort(attribute='K') %%}` is): %s",
+            opts_.model_dir.c_str(), bad.c_str());
     if (flint_) src = flint_template(src);
     tmpl_ = std::make_unique<minja::chat_template>(src, flint_ ? "<|begin_of_text|>" : "",
                                                    flint_ ? "<|end_of_text|>" : "<|im_end|>");
@@ -2303,6 +2306,66 @@ void default_preserve_thinking(ChatRequest& r, bool enabled) {
 
 void Engine::default_template_kwargs(ChatRequest& r) const { default_preserve_thinking(r, preserve_thinking_default_); }
 
+// minja has no `sort` filter. Templates use it on a namespace's list: Qwen4's orders a run of tool results by the position
+// of their call with `{%- set order.pending = order.pending | sort(attribute='position') -%}`, and every request failed
+// on it ("Value is not callable"). That form, `{% set NS.VAR = NS.VAR | sort(attribute='PATH') %}` (any names, either
+// quote, any spacing, a dotted PATH, the tag's whitespace dashes kept), becomes a stable insertion sort in the same
+// tags: each item goes before the first kept item with a larger key, so ties keep their input order, as Jinja's does.
+std::string chat_template_sort_rewritten(const std::string& src_in) {
+  static const std::regex srt(
+      R"RX(\{%(-?)\s*set\s+(\w+)\.(\w+)\s*=\s*\2\.\3\s*\|\s*sort\(\s*attribute\s*=\s*(?:'([\w.]+)'|"([\w.]+)")\s*\)\s*(-?)%\})RX");
+  std::string out;
+  auto it = std::sregex_iterator(src_in.begin(), src_in.end(), srt), end = std::sregex_iterator();
+  size_t last = 0;
+  for (; it != end; ++it) {
+    const std::smatch& m = *it;
+    const std::string ns = m[2], var = m[3], path = m[4].matched ? m[4].str() : m[5].str();
+    std::string acc;  // ['a']['b'] for the path a.b
+    for (size_t at = 0; at <= path.size();) {
+      const size_t dot = path.find('.', at);
+      const std::string part = path.substr(at, dot == std::string::npos ? std::string::npos : dot - at);
+      acc += "['" + part + "']";
+      if (dot == std::string::npos) break;
+      at = dot + 1;
+    }
+    const std::string a = ns + "." + var;
+    // the namespaces are named after the list so two sorts in one template do not share state
+    const std::string srt_ns = "srt_" + ns + "_" + var, ins_ns = "ins_" + ns + "_" + var;
+    const std::string loop =
+        "{%" + m[1].str() + " set " + srt_ns + " = namespace(out=[]) -%}"
+        "{%- for item in " + a + " -%}"
+        "{%- set " + ins_ns + " = namespace(done=false, res=[]) -%}"
+        "{%- for kept in " + srt_ns + ".out -%}"
+        "{%- if not " + ins_ns + ".done and item" + acc + " < kept" + acc + " -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- set " + ins_ns + ".done = true -%}"
+        "{%- endif -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [kept] -%}"
+        "{%- endfor -%}"
+        "{%- if not " + ins_ns + ".done -%}{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- endif -%}"
+        "{%- set " + srt_ns + ".out = " + ins_ns + ".res -%}"
+        "{%- endfor -%}"
+        "{%- set " + a + " = " + srt_ns + ".out " + m[6].str() + "%}";
+    out.append(src_in, last, size_t(m.position(0)) - last);
+    out += loop;
+    last = size_t(m.position(0) + m.length(0));
+  }
+  if (last == 0) return src_in;
+  out.append(src_in, last, std::string::npos);
+  return out;
+}
+
+// The first line of a template that still pipes through `sort` (minja cannot run it, and a request would fail on it
+// every time); "" when there is none. The engine refuses such a template at load.
+std::string chat_template_sort_left(const std::string& src) {
+  static const std::regex use(R"(\|\s*sort\b)");
+  std::smatch m;
+  if (!std::regex_search(src, m, use)) return "";
+  const size_t at = size_t(m.position(0)), b = src.rfind('\n', at), e = src.find('\n', at);
+  std::string line = src.substr(b == std::string::npos ? 0 : b + 1, e == std::string::npos ? std::string::npos : e - (b == std::string::npos ? 0 : b + 1));
+  const size_t f = line.find_first_not_of(" \t");
+  return f == std::string::npos ? line : line.substr(f);
+}
+
 std::string chat_template_source(const std::string& model_dir) {
   std::string src = read_file(model_dir + "/chat_template.jinja");
   if (src.empty()) {
@@ -2319,27 +2382,7 @@ std::string chat_template_source(const std::string& model_dir) {
   // template renders its tools so; flint_template drops it too)
   static const std::string ea = "tojson(ensure_ascii=False)";
   for (size_t at = 0; (at = src.find(ea, at)) != std::string::npos; at += 6) src.replace(at, ea.size(), "tojson");
-  // minja has no sort filter with an attribute. Qwen4's template orders a run of tool results by the position of their
-  // call with `set order.pending = order.pending | sort(attribute='position')`; every request failed on it ("Value is
-  // not callable"). The same stable order as a loop: each item goes before the first kept item with a larger position.
-  if (src.find("sort(attribute=") != std::string::npos) {
-    static const std::regex srt(R"(\{%-?\s*set\s+order\.pending\s*=\s*order\.pending\s*\|\s*sort\(attribute='position'\)\s*-?%\})");
-    static const std::string loop =
-        "{%- set srt = namespace(out=[]) -%}"
-        "{%- for item in order.pending -%}"
-        "{%- set ins = namespace(done=false, res=[]) -%}"
-        "{%- for kept in srt.out -%}"
-        "{%- if not ins.done and item.position < kept.position -%}"
-        "{%- set ins.res = ins.res + [item] -%}{%- set ins.done = true -%}"
-        "{%- endif -%}"
-        "{%- set ins.res = ins.res + [kept] -%}"
-        "{%- endfor -%}"
-        "{%- if not ins.done -%}{%- set ins.res = ins.res + [item] -%}{%- endif -%}"
-        "{%- set srt.out = ins.res -%}"
-        "{%- endfor -%}"
-        "{%- set order.pending = srt.out -%}";
-    src = std::regex_replace(src, srt, loop);
-  }
+  src = chat_template_sort_rewritten(src);
   return src;
 }
 

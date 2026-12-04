@@ -3369,6 +3369,41 @@ void chat_template_qwen4_sort_unit() {
   rmdir(dir.c_str());
 }
 
+// chat_template_sort_rewritten beyond Qwen4's exact line: other names and quotes, a dotted path, whitespace dashes kept,
+// ties in input order, two sorts in one template; chat_template_sort_left names what it cannot rewrite.
+void chat_template_sort_variants_unit() {
+  using J = nlohmann::json;
+  const auto render = [](const std::string& tpl) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(J::object().dump())));
+      return minja::Parser::parse(chat_template_sort_rewritten(tpl), {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("(error: ") + e.what() + ")";
+    }
+  };
+  const std::string decl = "{%- set st = namespace(l=[{'k': 2, 'v': 'a'}, {'k': 1, 'v': 'b'}, {'k': 2, 'v': 'c'}, {'k': 1, 'v': 'd'}]) -%}";
+  const std::string show = "{% for x in st.l %}{{ x.v }}{% endfor %}";
+  std::string out = render(decl + "{%- set st.l = st.l | sort(attribute='k') -%}" + show);
+  check(out == "bdac", "sort rewrite: stable, ties in input order", out);
+  out = render(decl + "{% set st.l = st.l|sort(attribute=\"k\") %}" + show);
+  check(out == "bdac", "sort rewrite: double quotes, no spaces, no dashes", out);
+  out = render("A\n{% set st = namespace(l=[{'k': 1}]) %}\nB{% set st.l = st.l | sort( attribute = 'k' ) %}\nC");
+  check(out == "A\n\nB\nC", "sort rewrite: the tag's whitespace is kept when it has no dashes", out);
+  out = render("{%- set q = namespace(l=[{'a': {'b': 3}, 'v': 'x'}, {'a': {'b': 1}, 'v': 'y'}, {'a': {'b': 2}, 'v': 'z'}]) -%}"
+               "{%- set q.l = q.l | sort(attribute='a.b') -%}{% for x in q.l %}{{ x.v }}{% endfor %}");
+  check(out == "yzx", "sort rewrite: a dotted attribute path", out);
+  out = render("{%- set p = namespace(l=[{'k': 3, 'v': 'x'}, {'k': 1, 'v': 'y'}], m=[{'k': 2, 'v': 'u'}, {'k': 0, 'v': 'w'}]) -%}"
+               "{%- set p.l = p.l | sort(attribute='k') -%}{%- set p.m = p.m | sort(attribute='k') -%}"
+               "{% for x in p.l %}{{ x.v }}{% endfor %}{% for x in p.m %}{{ x.v }}{% endfor %}");
+  check(out == "yxwu", "sort rewrite: two sorts in one template", out);
+  check(chat_template_sort_rewritten("no sort here") == "no sort here", "sort rewrite: a template without it is unchanged");
+  check(chat_template_sort_left(chat_template_sort_rewritten(decl + "{%- set st.l = st.l | sort(attribute='k') -%}")).empty(),
+        "sort left: nothing after a rewritable use");
+  const std::string left = chat_template_sort_left("{{ a }}\n  {%- for x in items | sort(attribute='n') -%}\n{{ b }}");
+  check(left == "{%- for x in items | sort(attribute='n') -%}", "sort left: the first line that still uses sort", left);
+  check(chat_template_sort_left("{{ sorted_items }} {{ x | sorted }}").empty(), "sort left: a longer word is not sort");
+}
+
 // GLM and Hy4 output parsing on a byte-level vocabulary: issue 1400's malformed calls, typed values, and Hy4's
 // :opensource tags as added (non-special) tokens. No model folder needed.
 void glm_hy4_parser_unit() {
@@ -4237,6 +4272,7 @@ int main(int argc, char** argv) {
   disk_saved_unit();
   chat_template_format_unit();
   chat_template_qwen4_sort_unit();
+  chat_template_sort_variants_unit();
   disk_retry_wiring_unit();
   history_gate_unit();
   kflash_lookup_unit();
