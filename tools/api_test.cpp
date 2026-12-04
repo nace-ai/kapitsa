@@ -3282,6 +3282,93 @@ void chat_template_format_unit() {
   rmdir(dir.c_str());
 }
 
+// Qwen4's chat template orders a run of tool results by their call's position with `| sort(attribute='position')`, which
+// minja lacks: chat_template_source turns it into a loop. The template's own ordering block (Qwen4-35B-A3B's
+// chat_template.jinja, lines 126-173, unchanged) lists the roles and call ids of `order.messages`, which it ends with.
+void chat_template_qwen4_sort_unit() {
+  char tmpl[] = "/tmp/api_test_sort.XXXXXX";
+  if (!mkdtemp(tmpl)) {
+    check(false, "template sort: mkdtemp");
+    return;
+  }
+  const std::string dir = tmpl;
+  const std::string tail = "{%- for m in order.messages -%}{{ m.get('role') }}:{{ m.get('tool_call_id') or '-' }};{%- endfor -%}";
+  const std::string src0 = std::string(R"JINJA({#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {#- Do not reorder media independently of the processor's already-collected inputs. -#}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%})JINJA") + "\n" + tail;
+  FILE* f = fopen((dir + "/chat_template.jinja").c_str(), "w");
+  if (f) fputs(src0.c_str(), f), fclose(f);
+  const std::string src = chat_template_source(dir);
+  check(src.find("sort(attribute=") == std::string::npos, "template sort: the sort call is rewritten");
+  const auto render = [&](const nlohmann::json& messages) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(nlohmann::json{{"messages", messages}}.dump())));
+      return minja::Parser::parse(src, {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("(error: ") + e.what() + ")";
+    }
+  };
+  using J = nlohmann::json;
+  const J calls = J::array({{{"id", "a"}}, {{"id", "b"}}, {{"id", "c"}}});
+  const J asst = {{"role", "assistant"}, {"content", ""}, {"tool_calls", calls}};
+  const auto tool = [](const char* id) { return J{{"role", "tool"}, {"tool_call_id", id}, {"content", "r"}}; };
+  const J user = {{"role", "user"}, {"content", "hi"}};
+  std::string out = render(J::array({user, asst, tool("c"), tool("a"), tool("b"), user}));
+  check(out == "user:-;assistant:-;tool:a;tool:b;tool:c;user:-;", "template sort: results come out in their calls' order", out);
+  out = render(J::array({user, asst, tool("a"), tool("b"), tool("c")}));
+  check(out == "user:-;assistant:-;tool:a;tool:b;tool:c;", "template sort: already ordered, a run at the end", out);
+  // a result whose id matches no call leaves the run as it came
+  out = render(J::array({user, asst, tool("c"), tool("zz"), tool("a")}));
+  check(out == "user:-;assistant:-;tool:c;tool:zz;tool:a;", "template sort: an unresolved id keeps the order", out);
+  unlink((dir + "/chat_template.jinja").c_str());
+  rmdir(dir.c_str());
+}
+
 // GLM and Hy4 output parsing on a byte-level vocabulary: issue 1400's malformed calls, typed values, and Hy4's
 // :opensource tags as added (non-special) tokens. No model folder needed.
 void glm_hy4_parser_unit() {
@@ -4149,6 +4236,7 @@ int main(int argc, char** argv) {
   disk_wait_unit();
   disk_saved_unit();
   chat_template_format_unit();
+  chat_template_qwen4_sort_unit();
   disk_retry_wiring_unit();
   history_gate_unit();
   kflash_lookup_unit();

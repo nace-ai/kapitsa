@@ -2319,6 +2319,27 @@ std::string chat_template_source(const std::string& model_dir) {
   // template renders its tools so; flint_template drops it too)
   static const std::string ea = "tojson(ensure_ascii=False)";
   for (size_t at = 0; (at = src.find(ea, at)) != std::string::npos; at += 6) src.replace(at, ea.size(), "tojson");
+  // minja has no sort filter with an attribute. Qwen4's template orders a run of tool results by the position of their
+  // call with `set order.pending = order.pending | sort(attribute='position')`; every request failed on it ("Value is
+  // not callable"). The same stable order as a loop: each item goes before the first kept item with a larger position.
+  if (src.find("sort(attribute=") != std::string::npos) {
+    static const std::regex srt(R"(\{%-?\s*set\s+order\.pending\s*=\s*order\.pending\s*\|\s*sort\(attribute='position'\)\s*-?%\})");
+    static const std::string loop =
+        "{%- set srt = namespace(out=[]) -%}"
+        "{%- for item in order.pending -%}"
+        "{%- set ins = namespace(done=false, res=[]) -%}"
+        "{%- for kept in srt.out -%}"
+        "{%- if not ins.done and item.position < kept.position -%}"
+        "{%- set ins.res = ins.res + [item] -%}{%- set ins.done = true -%}"
+        "{%- endif -%}"
+        "{%- set ins.res = ins.res + [kept] -%}"
+        "{%- endfor -%}"
+        "{%- if not ins.done -%}{%- set ins.res = ins.res + [item] -%}{%- endif -%}"
+        "{%- set srt.out = ins.res -%}"
+        "{%- endfor -%}"
+        "{%- set order.pending = srt.out -%}";
+    src = std::regex_replace(src, srt, loop);
+  }
   return src;
 }
 
@@ -3017,7 +3038,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     const size_t k = strlen(t);
     return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
   };
-  const bool think = ends_with("<think>\n") || ends_with("<think:opensource>");  // (Hy4-flash: no newline)
+  // (Hy4-flash and Qwen4: no newline; Qwen4's effort "off" renders "<think></think>", which ends otherwise)
+  const bool think = ends_with("<think>\n") || ends_with("<think:opensource>") || ends_with("<think>");
   res.thinking_level = request_thinking_level(r, think);
   // Structured output: the grammar's matcher on this model's vocabulary (the vocabulary's trie is built by the first
   // such request, here, before the GPU turn). The grammar holds the reply from its first token, or after </think>.
