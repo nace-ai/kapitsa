@@ -487,11 +487,16 @@ void Qwen4Exp::load_mtp4(const std::string& dir) {
   // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs), or language_model.mtp.* (the EXL3 packs)
   const std::string mp = ws_.has("language_model.mtp.fc_embedding.weight") ? "language_model.mtp." : "mtp.";
   if (mp == "mtp." && !std::ifstream(dir + "/mtp.safetensors")) {
-    logi("no MTP head in %s (mtp.safetensors); speculative decoding off", dir.c_str());
+    logi("%s", mtp_off_warning("no mtp.safetensors in " + dir).c_str());
     return;
   }
   if (!ws_.has(mp + "fc_embedding.weight")) {
-    logi("mtp.safetensors without mtp.fc_embedding; speculative decoding off");
+    logi("%s", mtp_off_warning("mtp.safetensors has no mtp.fc_embedding").c_str());
+    return;
+  }
+  // a head in a format qlin would refuse (it ends the load, after the weights were read) is left out, with its reason
+  if (const std::string why = unreadable_mtp_format(dir); !why.empty()) {
+    logi("%s", mtp_off_warning(why).c_str());
     return;
   }
   const double t0 = now_ms();

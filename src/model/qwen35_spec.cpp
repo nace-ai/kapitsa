@@ -265,14 +265,13 @@ void Qwen35::load_mtp(const std::string& dir) {
   }
   const std::string mp = !w.has("mtp.fc.weight") && w.has("language_model.mtp.fc.weight") ? "language_model." : "";
   if (!w.has(mp + "mtp.fc.weight")) {
-    logi("no MTP head in %s; speculative decoding off", dir.c_str());
+    logi("%s", mtp_off_warning("no MTP head in " + dir).c_str());
     return;
   }
   const std::string p = mp + "mtp.layers.0.";
   const bool switch_mlp = w.has(p + "mlp.switch_mlp.gate_proj.weight");  // stacked experts, as the trunk's (MLX)
   if (cfg_.moe && !switch_mlp && !w.has(p + "mlp.experts.0.gate_proj.weight")) {
-    logi("MTP head in %s: experts not in a layout Kapitsa reads (fused Hugging Face experts?); "
-         "speculative decoding with the MTP head off", dir.c_str());
+    logi("%s", mtp_off_warning("its experts are not in a layout Kapitsa reads (fused Hugging Face experts?)").c_str());
     return;
   }
   double t0 = now_ms();
@@ -420,7 +419,7 @@ void Qwen35::load_mtp(const std::string& dir) {
                 : !L.mg.same_format(L.mu)))
     off = "its MLP's formats (" + (cfg_.moe ? L.eg : L.mg).name() + ") have no kernels here";
   if (!off.empty()) {
-    logi("MTP head in %s: %s; speculative decoding with the MTP head off", dir.c_str(), off.c_str());
+    logi("%s", mtp_off_warning(off).c_str());
     return;
   }
 

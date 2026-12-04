@@ -22,6 +22,7 @@
 #include "engine/disk_wait.h"
 #include "engine/disk_saved.h"
 #include "engine/engine.h"
+#include "model/qwen35.h"
 #include "engine/history_gate.h"
 #include "engine/think_control.h"
 #include "engine/reasoning_memory.h"
@@ -2628,6 +2629,31 @@ void unsupported_model_unit() {
                     "m.n": {"group_size": 128, "bits": 5}})")
             .empty(),
         "unsupported_model: 4-bit g32, 6-bit g64, 5/8-bit g128, IQ and Q2_0 entries and an unquantized module are not refused");
+  // A head left out says so at load, naming why, never silently: the MTP modules' formats are read from config.json before any
+  // weight is (a 4-bit group-128 head of a Qwen 4 pack would otherwise end the load in qlin, after the read)
+  {
+    const auto mtp = [&](const std::string& name, const std::string& q) {
+      return unreadable_mtp_format(folder(name, "{\"model_type\": \"qwen4_moe\", \"quantization\": " + q + "}"));
+    };
+    const std::string m = "mtp.layers.0.mlp.switch_mlp.";
+    const std::string one = mtp("mtpg128", "{\"group_size\": 64, \"bits\": 4, \"" + m + "down_proj\": {\"group_size\": 128, \"bits\": 4}}");
+    check(one == m + "down_proj is 4-bit group 128, a format Kapitsa has no kernels for",
+          "mtp warning: a 4-bit group-128 head module is named with its format, before any weight is read", one);
+    check(mtp_off_warning(one) == "warning: MTP head not loaded (" + m + "down_proj is 4-bit group 128, a format Kapitsa has no kernels for); MTP drafting is off",
+          "mtp warning: the load line names the reason and says MTP drafting is off");
+    const std::string three = mtp("mtpg128x3", "{\"group_size\": 64, \"bits\": 4, \"" + m + "gate_proj\": {\"group_size\": 128, \"bits\": 4}, \"" + m +
+                                                 "up_proj\": {\"group_size\": 128, \"bits\": 4}, \"language_model.mtp.layers.0.self_attn.q_proj\": {\"group_size\": 128, \"bits\": 4}}");
+    check(three.find(" is 4-bit group 128, a format Kapitsa has no kernels for (2 more MTP modules too)") != std::string::npos,
+          "mtp warning: the others are counted (mtp.* and language_model.mtp.*)", three);
+    check(mtp("mtpok", "{\"group_size\": 64, \"bits\": 4, \"" + m + "down_proj\": {\"group_size\": 64, \"bits\": 8}, \"" + m +
+                       "up_proj\": {\"group_size\": 32, \"bits\": 4}}").empty(),
+          "mtp warning: a head in 8-bit g64 and 4-bit g32 is readable: no warning");
+    check(mtp("mtptrunk", "{\"group_size\": 64, \"bits\": 4, \"language_model.model.layers.0.mlp.switch_mlp.down_proj\": {\"group_size\": 128, \"bits\": 4}}").empty(),
+          "mtp warning: a trunk module in g128 is the trunk check's, not the head's");
+    check(mtp("mtpmode", "{\"group_size\": 64, \"bits\": 4, \"mtp.fc\": {\"mode\": \"nvfp4\", \"bits\": 4, \"group_size\": 16}}").find("\"nvfp4\" mode") != std::string::npos,
+          "mtp warning: a head module in a mode with no loader is named too");
+    check(unreadable_mtp_format(folder("mtpnone", "{\"model_type\": \"qwen4_moe\"}")).empty(), "mtp warning: a config with no quantization has nothing to warn about");
+  }
   // a mode with no loader is refused too, whatever its bits and group size: mxfp4 4-bit group 32 is a "supported" shape
   // for affine, and would have been read in full before qlin refused it
   const std::string fp4 = quantized("mxfp4", R"({"group_size": 32, "bits": 4, "mode": "mxfp4"})");

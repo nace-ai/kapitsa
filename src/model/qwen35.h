@@ -69,6 +69,13 @@ std::string format_name(int bits, int gs);  // "bf16", "4-bit group 64", ...
 // "" when every module config.json quantizes is in a supported format (or it has no quantization), else why not: said
 // before any weight is read. The Qwen3.5 family's (Qwen35, which Qwen4Exp and Clover inherit, has its own checks).
 std::string unsupported_quantization(const std::string& model_dir);
+// "" when config.json quantizes no MTP head module (mtp.* / language_model.mtp.*) in a format Kapitsa has no kernels for, else
+// the first such module and its format ("mtp.layers.0.mlp.switch_mlp.down_proj is 4-bit group 128, ..."; N more): a head the
+// loader leaves out, said before its weights are read.
+std::string unreadable_mtp_format(const std::string& model_dir);
+// The load-time line for a head left out (a log line that starts "warning: ", so `kapitsa serve` shows it on screen):
+// "warning: MTP head not loaded (<reason>); MTP drafting is off".
+std::string mtp_off_warning(const std::string& reason);
 // The per-row MoE kernel (gate/up or down) for routed experts e and shared expert s, "" if none exists.
 // wide: the experts' staged h exceeds 4608 floats (Qwen35::moe_wide), so the down kernel's _w form ("" if none).
 std::string moe_rows_kernel(bool gate_up, const QLinear& e, const QLinear& s, bool wide = false);
