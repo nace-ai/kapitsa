@@ -103,7 +103,6 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk);
 // another architecture is refused with this message before any plan or load reads the Qwen3.5 family's fields from it.
 // model_plan throws it (std::runtime_error) and the engine's load stops with it.
 std::string unsupported_model(const std::string& model_dir);
-bool prompt_opens_thinking(const std::string& text);  // a rendered prompt that ends inside the reasoning
 std::string validate_token_suppression(const std::string& model_dir, const std::string& suppress_tokens);
 
 // Slots when none are asked for (EngineOptions::slots 0): kAutoSlots, so that an agent's conversation and its parallel
@@ -265,6 +264,10 @@ int default_context(const std::string& model_dir, const EngineOptions& opt, size
 struct ChatRequest;
 // The model's chat template: <dir>/chat_template.jinja, else tokenizer_config.json's chat_template ("" if none)
 std::string chat_template_source(const std::string& model_dir);
+// Qwen4's `set NS.V = NS.V | sort(attribute='position')` tag, as a stable insertion loop minja can run
+std::string chat_template_sort_rewritten(const std::string& src);
+bool prompt_opens_thinking(const std::string& text);  // a rendered prompt that ends inside the reasoning
+std::string chat_template_sort_left(const std::string& src);  // the first line with a `| sort` in a real tag, or ""
 // A request's prompt by a chat template (Engine::render; CPU only, no model needed: tools/api_test checks it).
 // `images`: image parts render as images (their data left out; the engine puts the images' rows in place), else image
 // and video parts become a short note. `native`: the template renders every role and tool call itself (Flint's), so

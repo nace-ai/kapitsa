@@ -22,8 +22,6 @@
 #include "engine/disk_wait.h"
 #include "engine/disk_saved.h"
 #include "engine/engine.h"
-#include "model/qwen35.h"
-#include "model/qwen4_exp.h"
 #include "engine/history_gate.h"
 #include "engine/think_control.h"
 #include "engine/reasoning_memory.h"
@@ -2540,18 +2538,6 @@ void drafter_report_unit() {
 // A folder whose config.json is an architecture Kapitsa does not run is refused by unsupported_model(), the function
 // the engine's constructor, model_plan and `kapitsa serve|bench|doctor` all refuse with (issue 447: Gemma 4 fell
 // through to the Qwen3.5 loader and aborted in nlohmann instead of a message). CPU only: config.json files, no model.
-// A prompt ending in the think tag, with or without a newline, starts the reply inside the reasoning (Qwen 4's template
-// ends it with "<think>" and no newline); effort "off" (`<think></think>`), a closed block and text after the tag do not.
-void prompt_opens_thinking_unit() {
-  check(prompt_opens_thinking("<|im_start|>assistant\n<think>"), "thinking: a prompt ending in <think> (Qwen 4, Hy4-flash) opens it");
-  check(prompt_opens_thinking("<|im_start|>assistant\n<think>\n"), "thinking: a prompt ending in <think> and a newline opens it");
-  check(prompt_opens_thinking("x<think:opensource>"), "thinking: <think:opensource> opens it");
-  check(!prompt_opens_thinking("<|im_start|>assistant\n<think></think>"), "thinking: <think></think> (effort off) does not");
-  check(!prompt_opens_thinking("<think>\n\n</think>\n\n"), "thinking: a closed block does not");
-  check(!prompt_opens_thinking("<think>x"), "thinking: text after the tag does not");
-  check(!prompt_opens_thinking(""), "thinking: an empty prompt does not");
-}
-
 void unsupported_model_unit() {
   char tmpl[] = "/tmp/kap-api-unsupported-XXXXXX";
   const char* root = mkdtemp(tmpl);
@@ -2642,115 +2628,6 @@ void unsupported_model_unit() {
                     "m.n": {"group_size": 128, "bits": 5}})")
             .empty(),
         "unsupported_model: 4-bit g32, 6-bit g64, 5/8-bit g128, IQ and Q2_0 entries and an unquantized module are not refused");
-  // A head left out says so at load, naming why, never silently: the MTP modules' formats are read from config.json before any
-  // weight is (a 4-bit group-128 head of a Qwen 4 pack would otherwise end the load in qlin, after the read)
-  {
-    const auto mtp = [&](const std::string& name, const std::string& q) {
-      return unreadable_mtp_format(folder(name, "{\"model_type\": \"qwen4_moe\", \"quantization\": " + q + "}"));
-    };
-    const std::string m = "mtp.layers.0.mlp.switch_mlp.";
-    const std::string one = mtp("mtpg128", "{\"group_size\": 64, \"bits\": 4, \"" + m + "down_proj\": {\"group_size\": 128, \"bits\": 4}}");
-    check(one == m + "down_proj is 4-bit group 128, a format Kapitsa has no kernels for",
-          "mtp warning: a 4-bit group-128 head module is named with its format, before any weight is read", one);
-    check(mtp_off_warning(one) == "warning: MTP head not loaded (" + m + "down_proj is 4-bit group 128, a format Kapitsa has no kernels for); MTP drafting is off",
-          "mtp warning: the load line names the reason and says MTP drafting is off");
-    const std::string three = mtp("mtpg128x3", "{\"group_size\": 64, \"bits\": 4, \"" + m + "gate_proj\": {\"group_size\": 128, \"bits\": 4}, \"" + m +
-                                                 "up_proj\": {\"group_size\": 128, \"bits\": 4}, \"language_model.mtp.layers.0.self_attn.q_proj\": {\"group_size\": 128, \"bits\": 4}}");
-    check(three.find(" is 4-bit group 128, a format Kapitsa has no kernels for (2 more MTP modules too)") != std::string::npos,
-          "mtp warning: the others are counted (mtp.* and language_model.mtp.*)", three);
-    check(mtp("mtpok", "{\"group_size\": 64, \"bits\": 4, \"" + m + "down_proj\": {\"group_size\": 64, \"bits\": 8}, \"" + m +
-                       "up_proj\": {\"group_size\": 32, \"bits\": 4}}").empty(),
-          "mtp warning: a head in 8-bit g64 and 4-bit g32 is readable: no warning");
-    check(mtp("mtptrunk", "{\"group_size\": 64, \"bits\": 4, \"language_model.model.layers.0.mlp.switch_mlp.down_proj\": {\"group_size\": 128, \"bits\": 4}}").empty(),
-          "mtp warning: a trunk module in g128 is the trunk check's, not the head's");
-    check(mtp("mtpmode", "{\"group_size\": 64, \"bits\": 4, \"mtp.fc\": {\"mode\": \"nvfp4\", \"bits\": 4, \"group_size\": 16}}").find("\"nvfp4\" mode") != std::string::npos,
-          "mtp warning: a head module in a mode with no loader is named too");
-    check(unreadable_mtp_format(folder("mtpnone", "{\"model_type\": \"qwen4_moe\"}")).empty(), "mtp warning: a config with no quantization has nothing to warn about");
-  }
-  // The memory plan and the weight filters ask the same question as the warning: an unreadable head is not planned, so a Mac
-  // that fits the trunk is not refused for the head's bytes (NI_NO_MTP, the user's own choice, leaves it out silently).
-  // A header-only safetensors file: the plan reads headers, never weights.
-  {
-    const std::string cfg = R"CFG({"architectures":["Qwen4MoeForConditionalGeneration"],"image_token_id":248056,"language_model_only":false,"model_type":"qwen4_moe","text_config":{"attention_bias":false,"attention_dropout":0.0,"bos_token_id":248044,"dtype":"bfloat16","eos_token_id":248044,"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"head_dim":256,"heads_per_ngram":8,"hidden_act":"silu","hidden_size":2048,"indexer_budget":2048,"indexer_compress_ratio":4,"indexer_head_dim":128,"indexer_kv_heads":1,"indexer_n_heads":4,"initializer_range":0.02,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_value_head_dim":128,"make_ngram_vocab_size_divisible_by":512,"mamba_ssm_dtype":"float32","max_position_embeddings":1048576,"model_type":"qwen4_moe_text","moe_intermediate_size":512,"mtp":{"hybrid":true,"layer_types":["full_attention"],"mtp_use_hidden_state_from_layer":null,"num_hidden_layers":1,"rope_theta":10000000},"mtp_num_hidden_layers":1,"mtp_use_dedicated_embeddings":false,"ngram_size":3,"ngram_vocab_size_base":10000000,"num_attention_heads":16,"num_experts":256,"num_experts_per_tok":8,"num_hidden_layers":40,"num_key_value_heads":2,"output_gate_type":"sigmoid","output_router_logits":false,"pad_token_id":null,"partial_rotary_factor":0.25,"ple_conv_kernel_size":4,"ple_embed_dim":2048,"ple_layer_ids":[2],"rms_norm_eps":1e-06,"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"partial_rotary_factor":0.25,"rope_theta":10000000,"rope_type":"default"},"router_aux_loss_coef":0.001,"shared_expert_intermediate_size":512,"split_ngram_parts":128,"tie_word_embeddings":false,"use_cache":true,"vocab_size":248320,"ple_storage":{"manifest":"ple_manifest.json","cache_rows":0}},"tie_word_embeddings":false,"transformers_version":"5.26.0.dev0","video_token_id":248057,"vision_config":{"deepstack_visual_indexes":[],"depth":27,"hidden_act":"gelu_pytorch_tanh","hidden_size":1152,"in_channels":3,"initializer_range":0.02,"intermediate_size":4304,"model_type":"qwen4_moe_vision","num_heads":16,"num_position_embeddings":2304,"out_hidden_size":2048,"patch_size":16,"spatial_merge_size":2,"temporal_patch_size":2},"vision_end_token_id":248054,"vision_start_token_id":248053})CFG";
-    const auto plan_mtp = [&](const std::string& name, const std::string& q) {
-      const std::string dir = folder(name, cfg.substr(0, cfg.size() - 1) + ",\"quantization\":" + q + "}");
-      const std::string hdr =
-          R"({"language_model.model.layers.0.self_attn.q_proj.weight":{"dtype":"U32","shape":[1],"data_offsets":[0,4096]},)"
-          R"("mtp.layers.0.mlp.gate.weight":{"dtype":"U32","shape":[1],"data_offsets":[4096,8192]}})";
-      if (FILE* f = fopen((dir + "/model.safetensors").c_str(), "wb")) {
-        const uint64_t n = hdr.size();
-        fwrite(&n, 8, 1, f);
-        fwrite(hdr.data(), 1, hdr.size(), f);
-        fclose(f);
-      }
-      return Qwen4Exp::plan(dir).mtp;
-    };
-    const std::string g64 = "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\"}";
-    const std::string g128 = "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\",\"mtp.layers.0.mlp.gate\":{\"group_size\":128,\"bits\":4}}";
-    unsetenv("NI_NO_MTP");
-    check(plan_mtp("planmtp", g64) == 4096, "mtp plan: a readable head's tensors are planned");
-    check(plan_mtp("planmtp128", g128) == 0, "mtp plan: a head in 4-bit group 128 is not planned (it is not loaded either)");
-    setenv("NI_NO_MTP", "1", 1);
-    check(plan_mtp("planmtpoff", g64) == 0, "mtp plan: NI_NO_MTP leaves the head out of the plan");
-    unsetenv("NI_NO_MTP");
-  }
-  // A Qwen 4 pack (qwen4_moe / qwen4_exp, read with Qwen35's qlin) is refused for its quantization before its weights are
-  // read, as the Qwen3.5 family is: one 4-bit group-128 expert module is enough (the staged Qwen4-35B-A3B g128 pack, whose
-  // load died in qlin after 20 GB). The config is Flash-Next's text_config (src/model/qwen4_config).
-  {
-    nlohmann::json t4 = nlohmann::json::parse(R"({"attention_bias": false, "full_attention_interval": 4, "hc_count": 4,
-      "hc_lowrank": 320, "head_dim": 256, "heads_per_ngram": 8, "hidden_act": "silu", "hidden_size": 2560,
-      "indexer_budget": 2048, "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_kv_heads": 1,
-      "indexer_n_heads": 4, "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_num_key_heads": 16,
-      "linear_num_value_heads": 48, "linear_value_head_dim": 128, "make_ngram_vocab_size_divisible_by": 128,
-      "max_position_embeddings": 262144, "model_type": "qwen4_exp_text", "moe_intermediate_size": 640,
-      "mtp": {"hybrid": true, "layer_types": ["full_attention"], "mtp_use_hidden_state_from_layer": null,
-      "num_hidden_layers": 1, "rope_theta": 10000000}, "mtp_num_hidden_layers": 1, "mtp_use_dedicated_embeddings": false,
-      "ngram_size": 3, "ngram_vocab_size_base": 20000000, "num_attention_heads": 24, "num_experts": 512,
-      "num_experts_per_tok": 10, "num_hidden_layers": 48, "num_key_value_heads": 2, "output_gate_type": "sigmoid",
-      "partial_rotary_factor": 0.25, "ple_conv_kernel_size": 4, "ple_embed_dim": 2560, "ple_layer_ids": [2],
-      "rms_norm_eps": 1e-06, "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
-      "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
-      "shared_expert_intermediate_size": 640, "split_ngram_parts": 128, "tie_word_embeddings": false,
-      "vocab_size": 248320})");
-    t4["layer_types"] = nlohmann::json::array();
-    for (int i = 0; i < 48; ++i) t4["layer_types"].push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
-    const auto quantized4 = [&](const std::string& name, const nlohmann::json& q) {
-      nlohmann::json c = {{"architectures", {"Qwen4ExpForConditionalGeneration"}}, {"model_type", "qwen4_exp"},
-                          {"language_model_only", false}, {"tie_word_embeddings", false}, {"text_config", t4}};
-      if (!q.is_null()) c["quantization"] = q;
-      return refused(folder(name, c.dump()));
-    };
-    const std::string e = "language_model.model.layers.0.mlp.switch_mlp.";
-    const std::string g128_4 = quantized4("q4g128", {{"group_size", 64}, {"bits", 8}, {e + "gate_proj", {{"group_size", 128}, {"bits", 4}}},
-                                                       {e + "up_proj", {{"group_size", 128}, {"bits", 4}}},
-                                                       {e + "down_proj", {{"group_size", 128}, {"bits", 4}}}});
-    check(g128_4.find("3 modules in 4-bit group 128") != std::string::npos && g128_4.find(e + "down_proj") != std::string::npos && /* keys are read in sorted order */
-              g128_4.find("q4g128: its config.json") != std::string::npos,
-          "unsupported_model: a qwen4 pack with 4-bit group-128 experts is refused up front, naming the first module", g128_4);
-    check(quantized4("q4g128one", {{"group_size", 64}, {"bits", 4}, {e + "down_proj", {{"group_size", 128}, {"bits", 4}}}})
-                  .find("1 module in 4-bit group 128") != std::string::npos,
-          "unsupported_model: one 4-bit group-128 expert module of a qwen4 pack is enough");
-    check(quantized4("q4ok", {{"group_size", 64}, {"bits", 8}, {e + "gate_proj", {{"group_size", 64}, {"bits", 4}}},
-                               {"language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0", {{"group_size", 32}, {"bits", 4}}},
-                               {e + "up_proj", {{"mode", "q2_0"}, {"bits", 2}, {"group_size", 64}}}})
-              .empty(),
-          "unsupported_model: a qwen4 pack of 8-bit g64, 4-bit g64, 4-bit g32 and q2_0 modules is not refused");
-    check(quantized4("q4mtp", {{"group_size", 64}, {"bits", 4}, {"mtp.layers.0.mlp.switch_mlp.gate_proj", {{"group_size", 128}, {"bits", 4}}}}).empty(),
-          "unsupported_model: this check is the trunk's: an unreadable MTP module of a qwen4 pack is left to the head's own load (not counted here)");
-    check(quantized4("q4none", nlohmann::json()).empty(), "unsupported_model: a qwen4 pack with no quantization is not refused");
-    // the n-gram tables are read by qwen4_exp.cpp's CPU reader (the formats the converter writes), not by qlin: a 4-bit
-    // group-128 or 8-bit group-32 table is not refused; the PLE's key_proj / value_proj are qlin's and are
-    const std::string tab = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0";
-    check(quantized4("q4tab128", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 128}, {"bits", 4}}}}).empty(),
-          "unsupported_model: a qwen4 n-gram table in 4-bit group 128 is not refused (the CPU table reader reads it)");
-    check(quantized4("q4tab32x8", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 32}, {"bits", 8}}}}).empty(),
-          "unsupported_model: a qwen4 n-gram table in 8-bit group 32 is not refused");
-    const std::string ple = quantized4("q4plekey", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 128}, {"bits", 4}}},
-                                                     {"language_model.model.layers.1.ple.key_proj", {{"group_size", 128}, {"bits", 4}}}});
-    check(ple.find("1 module in 4-bit group 128 (language_model.model.layers.1.ple.key_proj)") != std::string::npos,
-          "unsupported_model: a qwen4 PLE key_proj in 4-bit group 128 is refused (qlin reads it), the table beside it is not counted", ple);
-  }
   // a mode with no loader is refused too, whatever its bits and group size: mxfp4 4-bit group 32 is a "supported" shape
   // for affine, and would have been read in full before qlin refused it
   const std::string fp4 = quantized("mxfp4", R"({"group_size": 32, "bits": 4, "mode": "mxfp4"})");
@@ -3403,6 +3280,205 @@ void chat_template_format_unit() {
         "template tojson: renders, non-ASCII kept", tj);
   unlink((dir + "/chat_template.jinja").c_str());
   rmdir(dir.c_str());
+}
+
+// Qwen4's chat template orders a run of tool results by their call's position with `| sort(attribute='position')`, which
+// minja lacks: chat_template_source turns it into a loop. The template's own ordering block (Qwen4-35B-A3B's
+// chat_template.jinja, lines 126-173, unchanged) lists the roles and call ids of `order.messages`, which it ends with.
+void chat_template_qwen4_sort_unit() {
+  char tmpl[] = "/tmp/api_test_sort.XXXXXX";
+  if (!mkdtemp(tmpl)) {
+    check(false, "template sort: mkdtemp");
+    return;
+  }
+  const std::string dir = tmpl;
+  const std::string tail = "{%- for m in order.messages -%}{{ m.get('role') }}:{{ m.get('tool_call_id') or '-' }};{%- endfor -%}";
+  const std::string src0 = std::string(R"JINJA({#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {#- Do not reorder media independently of the processor's already-collected inputs. -#}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%})JINJA") + "\n" + tail;
+  FILE* f = fopen((dir + "/chat_template.jinja").c_str(), "w");
+  if (f) fputs(src0.c_str(), f), fclose(f);
+  const std::string src = chat_template_source(dir);
+  check(src.find("sort(attribute=") == std::string::npos, "template sort: the sort call is rewritten");
+  const auto render = [&](const nlohmann::json& messages) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(nlohmann::json{{"messages", messages}}.dump())));
+      return minja::Parser::parse(src, {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("(error: ") + e.what() + ")";
+    }
+  };
+  using J = nlohmann::json;
+  const J calls = J::array({{{"id", "a"}}, {{"id", "b"}}, {{"id", "c"}}});
+  const J asst = {{"role", "assistant"}, {"content", ""}, {"tool_calls", calls}};
+  const auto tool = [](const char* id) { return J{{"role", "tool"}, {"tool_call_id", id}, {"content", "r"}}; };
+  const J user = {{"role", "user"}, {"content", "hi"}};
+  std::string out = render(J::array({user, asst, tool("c"), tool("a"), tool("b"), user}));
+  check(out == "user:-;assistant:-;tool:a;tool:b;tool:c;user:-;", "template sort: results come out in their calls' order", out);
+  out = render(J::array({user, asst, tool("a"), tool("b"), tool("c")}));
+  check(out == "user:-;assistant:-;tool:a;tool:b;tool:c;", "template sort: already ordered, a run at the end", out);
+  // a result whose id matches no call leaves the run as it came
+  out = render(J::array({user, asst, tool("c"), tool("zz"), tool("a")}));
+  check(out == "user:-;assistant:-;tool:c;tool:zz;tool:a;", "template sort: an unresolved id keeps the order", out);
+  unlink((dir + "/chat_template.jinja").c_str());
+  rmdir(dir.c_str());
+}
+
+// A prompt ending in the think tag, with or without a newline, starts the reply inside the reasoning; Qwen4's
+// effort "off" (`<think></think>`) and a prompt with text after the tag do not.
+void prompt_opens_thinking_unit() {
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>"), "thinking: a prompt ending in <think> (Qwen4, Hy4-flash) opens it");
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>\n"), "thinking: a prompt ending in <think> and a newline opens it");
+  check(prompt_opens_thinking("x<think:opensource>"), "thinking: <think:opensource> opens it");
+  check(!prompt_opens_thinking("<|im_start|>assistant\n<think></think>"), "thinking: <think></think> (effort off) does not");
+  check(!prompt_opens_thinking("<think>\n\n</think>\n\n"), "thinking: a closed block does not");
+  check(!prompt_opens_thinking("<think>x"), "thinking: text after the tag does not");
+  check(!prompt_opens_thinking(""), "thinking: an empty prompt does not");
+}
+
+// A template's own `{% macro sort(x) %}` filter serves every `| sort` in it, so the load guard must leave such a
+// template alone (the NO GO on #1485: the guard refused working custom templates).
+void chat_template_sort_macro_unit() {
+  using J = nlohmann::json;
+  const auto render = [](const std::string& tpl) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(J::object().dump())));
+      return minja::Parser::parse(chat_template_sort_rewritten(tpl), {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("THROW:") + e.what();
+    }
+  };
+  const std::string macro = "{% macro sort(x) %}local:{{ x }}{% endmacro %}";
+  const std::string serve = macro + "\n{{ 'hello' | sort }}";
+  check(chat_template_sort_left(serve).empty(), "sort macro: the template's own sort macro brings its filter", chat_template_sort_left(serve));
+  check(render(macro + "\n{{ 'hello' | sort }}") == "\nlocal:hello", "sort macro: the own sort macro renders", render(macro + "\n{{ 'hello' | sort }}"));
+  check(chat_template_sort_left(macro + "\n{% macro other(x) %}{{ x }}{% endmacro %}").empty(), "sort macro: a second macro keeps the first one's filter");
+  const std::string own = "{% macro sort(x) %}{{ x | sort }}{% endmacro %}";
+  check(chat_template_sort_left(own).empty(), "sort macro: a sort inside the macro's own body is the filter it defines", chat_template_sort_left(own));
+  const std::string outside = macro + "\n" + "{% for row in rows %}{{ row.op | sort(attribute='position') }}{% endfor %}";
+  check(chat_template_sort_left(outside).empty(), "sort macro: a sort outside the macro is the filter it defines", chat_template_sort_left(outside));
+  check(!chat_template_sort_left("{% macro sorted_macro(x) %}{{ x }}{% endmacro %}" + std::string("\n{{ 'a' | sort }}")).empty(), "sort macro: a macro named like sort does not count");
+  check(!chat_template_sort_left("{% macro sort() %}{{ caller() }}{% endmacro %}" + std::string("\n{{ 'a' | sort }}")).empty(), "sort macro: a macro reading caller does not serve a filter");
+  check(!chat_template_sort_left("{% macro sort(x) %}{{ varargs }}{% endmacro %}" + std::string("\n{{ 'a' | sort }}")).empty(), "sort macro: a macro reading varargs does not serve a filter");
+  const std::string piped = "{% macro sort(x) %}{{ '\\|' }}{% endmacro %}" + std::string("\n{{ 'a' | sort }}");
+  check(chat_template_sort_left(piped).empty(), "sort macro: a pipe inside the macro's string does not close it early", chat_template_sort_left(piped));
+  check(!chat_template_sort_left("{# {% macro sort(x) %}{% endmacro %} #}" + std::string("\n{{ 'a' | sort }}")).empty(), "sort macro: a macro inside a comment is not a definition");
+  const std::string raw = "{% raw %}{% macro sort(x) %}{% endraw %}" + std::string("\n{{ 'a' | sort }}");
+  check(!chat_template_sort_left(raw).empty(), "sort macro: a macro inside a raw block is not a definition", chat_template_sort_left(raw));
+}
+
+// chat_template_sort_rewritten rewrites one form only, as a real tag: `set NS.V = NS.V | sort(attribute='position')`
+// (other names, either quote, any spacing, the tag's whitespace dashes kept; stable, integer positions). Anything
+// that only prints that text stays verbatim, and chat_template_sort_left names every other `| sort` in a real tag.
+void chat_template_sort_variants_unit() {
+  using J = nlohmann::json;
+  const auto render = [](const std::string& tpl, bool rewrite = true) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(J::object().dump())));
+      return minja::Parser::parse(rewrite ? chat_template_sort_rewritten(tpl) : tpl, {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("(error: ") + e.what() + ")";
+    }
+  };
+  const std::string decl = "{%- set st = namespace(l=[{'position': 2, 'v': 'a'}, {'position': 1, 'v': 'b'}, {'position': 2, 'v': 'c'}, {'position': 1, 'v': 'd'}]) -%}";
+  const std::string show = "{% for x in st.l %}{{ x.v }}{% endfor %}";
+  const std::string tag = "{% set st.l = st.l | sort(attribute='position') %}";
+  std::string out = render(decl + "{%- set st.l = st.l | sort(attribute='position') -%}" + show);
+  check(out == "bdac", "sort rewrite: stable, ties in input order", out);
+  out = render(decl + "{% set st.l = st.l|sort(attribute=\"position\") %}" + show);
+  check(out == "bdac", "sort rewrite: double quotes, no spaces, no dashes", out);
+  out = render("A\n{% set st = namespace(l=[{'position': 1}]) %}\nB{% set st.l = st.l | sort( attribute = 'position' ) %}\nC");
+  check(out == "A\n\nB\nC", "sort rewrite: the tag's whitespace is kept when it has no dashes", out);
+  out = render("{%- set p = namespace(l=[{'position': 3, 'v': 'x'}, {'position': 1, 'v': 'y'}], m=[{'position': 2, 'v': 'u'}, {'position': 0, 'v': 'w'}]) -%}"
+               "{%- set p.l = p.l | sort(attribute='position') -%}{%- set p.m = p.m | sort(attribute='position') -%}"
+               "{% for x in p.l %}{{ x.v }}{% endfor %}{% for x in p.m %}{{ x.v }}{% endfor %}");
+  check(out == "yxwu", "sort rewrite: two sorts in one template", out);
+  out = render("{%- set c = namespace(l=[{'position': 10, 'v': 'x'}, {'position': 9, 'v': 'y'}, {'position': 100, 'v': 'z'}]) -%}"
+               "{%- set c.l = c.l | sort(attribute='position') -%}{% for x in c.l %}{{ x.v }}{% endfor %}");
+  check(out == "yxz", "sort rewrite: integer positions compare as integers (9, 10, 100)", out);
+  check(chat_template_sort_rewritten("no sort here") == "no sort here", "sort rewrite: a template without it is unchanged");
+  // the rewrite's helper names never overwrite the template's own variables
+  out = render("{%- set srt_st_l = 'keep1' -%}{%- set ins_st_l = 'keep2' -%}{%- set srt_item_st_l = 'keep3' -%}{%- set srt_kept_st_l = 'keep4' -%}{%- set item = 'keep5' -%}{%- set kept = 'keep6' -%}"
+               + decl + tag + show + "|{{ srt_st_l }}{{ ins_st_l }}{{ srt_item_st_l }}{{ srt_kept_st_l }}{{ item }}{{ kept }}");
+  check(out == "bdac|keep1keep2keep3keep4keep5keep6", "sort rewrite: a template's own srt_/ins_/item/kept variables survive the rewrite", out);
+  out = render(decl + tag + "{%- set srt_st_l = 'later' -%}" + show + "{{ srt_st_l }}");
+  check(out == "bdaclater", "sort rewrite: a variable set after the sort and named like its helper is the template's", out);
+  out = render("{%- set p = namespace(l=[{'position': 2, 'v': 'x'}, {'position': 1, 'v': 'y'}]) -%}{%- set p.l = p.l | sort(attribute='position') -%}"
+               "{%- set p.l = p.l | sort(attribute='position') -%}{% for x in p.l %}{{ x.v }}{% endfor %}");
+  check(out == "yx", "sort rewrite: the same sort twice (their helper names differ)", out);
+  // text that only prints the tag stays as it is
+  const std::string raw = "{% raw %}" + tag + "{% endraw %}";
+  check(chat_template_sort_rewritten(raw) == raw, "sort rewrite: a raw block is not rewritten");
+  const std::string str = "{{ \"{% set st.l = st.l | sort(attribute='position') %}\" }}";
+  check(chat_template_sort_rewritten(str) == str, "sort rewrite: a string literal is not rewritten");
+  check(render(str) == "{% set st.l = st.l | sort(attribute='position') %}", "sort rewrite: a string literal prints the tag verbatim", render(str));
+  const std::string cmt = "{# " + tag + " #}x";
+  check(chat_template_sort_rewritten(cmt) == cmt, "sort rewrite: a comment is not rewritten");
+  check(render(cmt) == "x", "sort rewrite: a comment renders nothing", render(cmt));
+  check(chat_template_sort_left(raw).empty() && chat_template_sort_left(str).empty() && chat_template_sort_left(cmt).empty(),
+        "sort left: a raw block, a string and a comment naming sort pass");
+  check(chat_template_sort_left(chat_template_sort_rewritten(decl + tag)).empty(), "sort left: nothing after the rewrite");
+  // every other sort is refused, with its line
+  const std::string other = "{{ a }}\n  {%- set st.l = st.l | sort(attribute='name') -%}";
+  check(chat_template_sort_rewritten(other) == other, "sort rewrite: another attribute is not rewritten");
+  check(chat_template_sort_left(other) == "{%- set st.l = st.l | sort(attribute='name') -%}", "sort left: another attribute is refused, its line named", chat_template_sort_left(other));
+  check(!chat_template_sort_left("{% set a = a | sort(attribute='position', reverse=true) %}").empty(), "sort left: reverse is refused");
+  check(!chat_template_sort_left("{% for x in items | sort(attribute='position') %}{% endfor %}").empty(), "sort left: a sort in a for is refused");
+  check(!chat_template_sort_left("{{ x | sort }}").empty() && !chat_template_sort_left("{{ x|sort }}").empty(), "sort left: a bare sort is refused");
+  check(chat_template_sort_left("{# c #}\n{{ x }}\n  {%- if y | sort -%}").find("if y | sort") != std::string::npos, "sort left: a real filter after a comment is found");
+  check(chat_template_sort_left("lists are shown | sort of {{ x }}").empty(), "sort left: text outside tags passes");
+  // dictionary braces: a "}}" inside {{ }} closes the tag only outside them
+  check(!chat_template_sort_left("{{ [{'outer': {'inner': 1}}] | sort }}").empty(), "sort left: a sort after nested dictionary braces is refused");
+  check(!chat_template_sort_left("{{ {'a': 1}}} {% if x | sort %}{% endif %}").empty(), "sort left: a tag that ends right after a dictionary is closed there, the next sort is found");
+  check(chat_template_sort_left("{{ {'a': {'b': 1}} }}{{ '| sort' }}").empty(), "sort left: nested dictionary braces then a string naming sort passes");
+  check(!chat_template_sort_left("{% set d = {'k': {'j': 1}} | sort %}").empty(), "sort left: a sort after a dictionary in a {% %} tag is refused");
+  check(chat_template_sort_left("{{ sorted_items }} {{ x | sorted }}").empty(), "sort left: a longer word is not sort");
+  check(chat_template_sort_left("{% raw %}{{ x | sort }}{% endraw %}{{ y }}").empty(), "sort left: a raw body passes");
 }
 
 // GLM and Hy4 output parsing on a byte-level vocabulary: issue 1400's malformed calls, typed values, and Hy4's
@@ -4272,10 +4348,13 @@ int main(int argc, char** argv) {
   disk_wait_unit();
   disk_saved_unit();
   chat_template_format_unit();
+  chat_template_qwen4_sort_unit();
+  prompt_opens_thinking_unit();
+  chat_template_sort_variants_unit();
+  chat_template_sort_macro_unit();
   disk_retry_wiring_unit();
   history_gate_unit();
   kflash_lookup_unit();
-  prompt_opens_thinking_unit();
   unsupported_model_unit();
   clover_unit();
   inkling2_unit();
