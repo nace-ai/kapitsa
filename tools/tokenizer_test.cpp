@@ -215,7 +215,7 @@ void check_bpe_merges() {
   }
 }
 
-// The pre-tokenizer of lmstudio-community's and mlx-community's Qwen3.8-27B packs lost \p{M} from both letter classes
+// The pre-tokenizer of two public 4-bit Qwen3.8-27B packs lost \p{M} from both letter classes
 // (their tokenizer.json: `[^\r\n\p{L}\p{N}]?\p{L}+`, ` ?[^\s\p{L}\p{N}]+[\r\n]*`). Hugging Face tokenizers split Thai and
 // Devanagari at every combining mark with it, and the original Qwen3.8-27B file does not (#443). Kapitsa gives a
 // Sequence it does not know Qwen's own split, marks included, so loading the lmstudio file must give the original's ids.

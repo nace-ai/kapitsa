@@ -49,7 +49,7 @@
 #include <thread>
 
 #ifndef KAPITSA_VERSION
-#define KAPITSA_VERSION "0.2.40"
+#define KAPITSA_VERSION "0.2.43"
 #endif
 
 namespace ni::hub {
@@ -1184,7 +1184,7 @@ void check_supported(HttpClient& c, HubAuth& auth, const Listing& L) {
 
 bool keep_file(const std::string& p) {  // files of a generic repo worth fetching: the top level, no other formats
   if (p.find('/') != std::string::npos || p == ".gitattributes") return false;
-  if (p == "ngram_table.bin") return true;  // Sushi's Qwen3.8-Flash-Next packs: the n-gram table (safetensors inside)
+  if (p == "ngram_table.bin") return true;  // the EXL3 Qwen3.8-Flash-Next packs: the n-gram table (safetensors inside)
   for (const char* x : {".gguf", ".bin", ".pt", ".pth", ".onnx", ".h5", ".msgpack", ".ckpt", ".png", ".jpg", ".jpeg",
                         ".gif", ".webp", ".mp4"}) {
     const size_t n = strlen(x);

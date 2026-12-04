@@ -40,7 +40,7 @@ struct QLinear {
   uint32_t N = 0, K = 0;
   int bits = 4, gs = 64;
   bool q20 = false;   // Q2_0 (bits 2, gs 64): routed experts of Qwen3.8-Flash-Next only
-  bool exl3 = false;  // EXL3 trellis (routed experts of Qwen3.8-Flash-Next, Sushi's packs): xn halfwords a 16 x 16 tile
+  bool exl3 = false;  // EXL3 trellis (routed experts of Qwen3.8-Flash-Next, the EXL3 packs): xn halfwords a 16 x 16 tile
   uint32_t xn = 0;
   bool mtp = false;   // part of the MTP head (8-bit prefill GEMM on qmr8 since it was introduced)
   bool gate = false;  // the trunk's MoE router / shared-expert gate: their 8-bit prefill GEMMs keep the old kernels
@@ -69,6 +69,13 @@ std::string format_name(int bits, int gs);  // "bf16", "4-bit group 64", ...
 // "" when every module config.json quantizes is in a supported format (or it has no quantization), else why not: said
 // before any weight is read. The Qwen3.5 family's (Qwen35, which Qwen4Exp and Clover inherit, has its own checks).
 std::string unsupported_quantization(const std::string& model_dir);
+// "" when config.json quantizes no MTP head module (mtp.* / language_model.mtp.*) in a format Kapitsa has no kernels for, else
+// the first such module and its format ("mtp.layers.0.mlp.switch_mlp.down_proj is 4-bit group 128, ..."; N more): a head the
+// loader leaves out, said before its weights are read.
+std::string unreadable_mtp_format(const std::string& model_dir);
+// The load-time line for a head left out (a log line that starts "warning: ", so `kapitsa serve` shows it on screen):
+// "warning: MTP head not loaded (<reason>); MTP drafting is off".
+std::string mtp_off_warning(const std::string& reason);
 // The per-row MoE kernel (gate/up or down) for routed experts e and shared expert s, "" if none exists.
 // wide: the experts' staged h exceeds 4608 floats (Qwen35::moe_wide), so the down kernel's _w form ("" if none).
 std::string moe_rows_kernel(bool gate_up, const QLinear& e, const QLinear& s, bool wide = false);
@@ -260,7 +267,7 @@ class Qwen35 : public Model {
   // vector wider than 65,536 (not a norm) or another dtype, where the caller keeps its own answer.
   static bool zero_centred_norm(const void* data, DType dtype, size_t n);
   // A tensor of the MTP head: mtp.* (Hugging Face checkpoints, mtp.safetensors) or language_model.mtp.* (MLX packs of
-  // the vision-language checkpoints that keep the head, as Jundot's oQ "-mtp" packs)
+  // the vision-language checkpoints that keep the head, as community oQ "-mtp" packs)
   static bool is_mtp(const std::string& n) { return n.rfind("mtp.", 0) == 0 || n.rfind("language_model.mtp.", 0) == 0; }
   // True only for the MTP head tensors load_mtp() actually reads, so extra checkpoint tensors under mtp.* are skipped.
   static bool is_mtp_head_tensor(const std::string& n);

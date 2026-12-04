@@ -54,9 +54,12 @@ std::unique_ptr<NhDrafter> NhDrafter::open(NemotronH& target, const std::string&
 
 void NhDrafter::encode_draft_chained(Encoder&, Seq&, LiliSeq&, int) { fatal("%s: no chained drafting", name()); }
 
-void NhDrafter::reset(LiliSeq& d) { d.ctx = d.hi = 0; }
+void NhDrafter::reset(LiliSeq& d) { d.ctx = d.hi = d.valid_lo = 0; }
 
-void NhDrafter::rewind(LiliSeq& d, int pos) { d.ctx = pos; }
+void NhDrafter::rewind(LiliSeq& d, int pos) {
+  if (pos > d.ctx) d.valid_lo = pos;  // positions [ctx, pos) were never committed: nothing before pos is usable
+  d.ctx = pos;
+}
 
 void NhDrafter::stage_init(LiliSeq& d) {
   if (d.stage) return;

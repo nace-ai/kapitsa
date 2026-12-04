@@ -1,5 +1,5 @@
 // What a Qwen 4-family config.json asks that the Qwen3.8-Flash-Next path does not run (src/model/qwen4_config.h), on
-// Flash-Next's published config: it runs as it is and with Sushi's YaRN (named, not applied), and each setting the
+// Flash-Next's published config: it runs as it is and with the 2-bit EXL3 pack's YaRN (named, not applied), and each setting the
 // path does not run is refused alone. CPU only, no model.
 #include "model/qwen4_config.h"
 
@@ -60,15 +60,15 @@ int main() {
   CHECK(ni::qwen4_refusal(fn, "x").empty(), "Flash-Next runs: %s", ni::qwen4_refusal(fn, "x").c_str());
   CHECK(ni::qwen4_unapplied(fn).empty(), "Flash-Next: nothing unapplied (%zu)", ni::qwen4_unapplied(fn).size());
 
-  // Sushi's 2bpw pack (beamster/Qwen3.8-Flash-Next-Sushi-2bpw@cb6c85e, the catalog's 64gb variant): YaRN for 1M,
+  // the 2bpw EXL3 pack (beamster/Qwen3.8-Flash-Next-Sushi-2bpw@cb6c85e, the catalog's 64gb variant): YaRN for 1M,
   // which runs unscaled as before; refusing it would fail a pack that loads today
-  json sushi = fn;
-  sushi["text_config"]["rope_parameters"].update(
+  json yarn = fn;
+  yarn["text_config"]["rope_parameters"].update(
       {{"rope_type", "yarn"}, {"factor", 4.0}, {"original_max_position_embeddings", 262144}});
-  sushi["text_config"]["max_position_embeddings"] = 1048576;
-  const std::vector<std::string> su = ni::qwen4_unapplied(sushi);
-  CHECK(ni::qwen4_refusal(sushi, "x").empty(), "Sushi's YaRN runs: %s", ni::qwen4_refusal(sushi, "x").c_str());
-  CHECK(su.size() == 1 && su[0] == "rope_type yarn (RoPE runs unscaled)", "Sushi: one unapplied line (%zu)", su.size());
+  yarn["text_config"]["max_position_embeddings"] = 1048576;
+  const std::vector<std::string> su = ni::qwen4_unapplied(yarn);
+  CHECK(ni::qwen4_refusal(yarn, "x").empty(), "the EXL3 pack's YaRN runs: %s", ni::qwen4_refusal(yarn, "x").c_str());
+  CHECK(su.size() == 1 && su[0] == "rope_type yarn (RoPE runs unscaled)", "YaRN: one unapplied line (%zu)", su.size());
 
   // a deeper MTP head: runs (drafting with its first layer), named
   json mtp2 = fn;
@@ -108,11 +108,61 @@ int main() {
     CHECK(ni::qwen_layout(json{{"text_config", {{"model_type", tt}}}}) == QwenLayout::qwen35, "%s text_config", tt);
     CHECK(ni::qwen_layout(json{{"model_type", tt}}) == QwenLayout::qwen35, "a flat %s", tt);
   }
-  for (const char* mt : {"qwen4_unlisted", "qwen4_unlisted_moe", "qwen3", "gemma4", ""})
+  for (const char* mt : {"qwen4_unlisted", "qwen4_unlisted_moe", "qwen4_moe_text", "qwen3", "gemma4", ""})
     CHECK(ni::qwen_layout(json{{"model_type", mt}}) == QwenLayout::none, "'%s' is no layout", mt);
   CHECK(ni::qwen_layout(json::array()) == QwenLayout::none, "a non-object is no layout");
   const json q4 = {{"model_type", "qwen4_unlisted"}};
   CHECK(ni::qwen4_family(q4) && !ni::qwen4_unsupported(q4).empty(), "an unlisted qwen4 stays Qwen 4-family and refused");
+
+  // Qwen/Qwen4-35B-A3B (@c06f0c19, 2026-12-03): model_type qwen4_moe, the same tensors and settings as Flash-Next's at
+  // other sizes (config.json diffed key by key), so it takes Flash-Next's layout and runs with nothing unapplied
+  json a3b = fn;
+  a3b["architectures"] = json::array({"Qwen4MoeForConditionalGeneration"});
+  a3b["model_type"] = "qwen4_moe";
+  json& a3bt = a3b["text_config"];
+  a3bt["model_type"] = "qwen4_moe_text";
+  const std::vector<std::pair<const char*, long long>> small = {
+      {"hc_lowrank", 256}, {"hidden_size", 2048}, {"linear_num_value_heads", 32}, {"make_ngram_vocab_size_divisible_by", 512},
+      {"max_position_embeddings", 1048576}, {"moe_intermediate_size", 512}, {"ngram_vocab_size_base", 10000000},
+      {"num_attention_heads", 16}, {"num_experts", 256}, {"num_experts_per_tok", 8}, {"num_hidden_layers", 40},
+      {"ple_embed_dim", 2048}, {"shared_expert_intermediate_size", 512}};
+  for (const auto& kv : small) a3bt[kv.first] = kv.second;
+  a3bt["layer_types"] = json::array();
+  for (int i = 0; i < 40; ++i) a3bt["layer_types"].push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
+  CHECK(ni::qwen_layout(a3b) == QwenLayout::qwen4exp && ni::qwen4_family(a3b), "qwen4_moe is Flash-Next's layout");
+  CHECK(ni::qwen_layout(json{{"text_config", {{"model_type", "qwen4_moe_text"}}}}) == QwenLayout::qwen4exp,
+        "a qwen4_moe_text text_config is Flash-Next's layout");
+  CHECK(ni::qwen4_unsupported(a3b).empty() && ni::qwen4_unapplied(a3b).empty(), "Qwen4-35B-A3B runs: %s",
+        ni::qwen4_refusal(a3b, "x").c_str());
+
+  // qwen4_moe with an unsupported setting: names the setting and says qwen4_moe itself is supported (not "does not run yet")
+  json a3b_bad = a3b;
+  a3b_bad["text_config"]["num_experts"] = 1024;
+  const std::string a3b_r = ni::qwen4_refusal(a3b_bad, "x");
+  CHECK(ni::qwen4_unsupported(a3b_bad).size() == 1 &&
+            a3b_r.rfind("x is a qwen4_moe model with settings Kapitsa's Qwen3.8-Flash-Next path does not run: "
+                        "num_experts 1024:",
+                        0) == 0 &&
+            a3b_r.find("does not run yet") == std::string::npos,
+        "qwen4_moe with unsupported setting names the setting, not the model type: %s", a3b_r.c_str());
+
+  // qwen4_moe_text in text_config (no top-level model_type) with an unsupported setting uses the same supported-type wording
+  json a3b_nested_bad = {{"text_config", a3b_bad["text_config"]}};
+  const std::string a3b_nr = ni::qwen4_refusal(a3b_nested_bad, "x");
+  CHECK(ni::qwen4_unsupported(a3b_nested_bad).size() == 1 &&
+            a3b_nr.rfind("x is a qwen4_moe_text model with settings Kapitsa's Qwen3.8-Flash-Next path does not run: "
+                         "num_experts 1024:",
+                         0) == 0,
+        "qwen4_moe_text text_config with unsupported setting names the setting: %s", a3b_nr.c_str());
+
+  // flat qwen4_moe_text without a text_config: refused for missing text_config as a known Flash-Next row, not unlisted
+  json a3b_flat = a3b["text_config"];
+  const std::vector<std::string> a3b_fv = ni::qwen4_unsupported(a3b_flat);
+  const std::string a3b_fr = ni::qwen4_refusal(a3b_flat, "x");
+  CHECK(a3b_fv.size() == 1 && a3b_fv[0].rfind("model_type qwen4_moe_text without a text_config", 0) == 0 &&
+            a3b_fr.rfind("x is a qwen4_moe_text model with settings Kapitsa's Qwen3.8-Flash-Next path does not run:",
+                         0) == 0,
+        "flat qwen4_moe_text refused for missing text_config: %s", a3b_fr.c_str());
 
   // not Qwen 4
   CHECK(!ni::qwen4_family(json{{"model_type", "qwen3_5_moe"}, {"text_config", {{"model_type", "qwen3_5_moe_text"}}}}),

@@ -1,4 +1,5 @@
 #include "ane/input_profile.h"
+#include "loader/weight_files.h"
 #include "model/sampler.h"
 #include "util/load_threads.h"
 #include "model/qwen35.h"
@@ -91,8 +92,10 @@ std::string unsupported_quantization(const std::string& model_dir) {
   };
   note("the default", mode, bits, gs);
   for (auto& [key, v] : q.items()) {
+    // (a Qwen 4 pack's n-gram table entries are read by qwen4_exp.cpp's CPU table reader in the formats its converter
+    // writes, not by qlin; its PLE key_proj / value_proj, the trunk and the experts are qlin's, so they are checked)
     if (!v.is_object() || Qwen35::is_mtp(key) || key.find("vision_tower") != std::string::npos ||
-        key.find("visual.") != std::string::npos)
+        key.find("visual.") != std::string::npos || key.find(".ngram_embedding.") != std::string::npos)
       continue;
     note(key, mode_of(v, mode), whole(v, "bits", bits), whole(v, "group_size", gs));
   }
@@ -107,6 +110,41 @@ std::string unsupported_quantization(const std::string& model_dir) {
          formats + " (" + first + (modules > 1 ? ", ..." : "") +
          "), a format Kapitsa has no kernels for. It runs MLX affine weights in bf16, 3/4/5/6/8-bit group 64 and 4-bit "
          "group 32 (and 5/8-bit group 128 with bf16 scales). Use a pack in one of those.";
+}
+
+std::string unreadable_mtp_format(const std::string& model_dir) {
+  const auto rp = json_file(model_dir + "/config.json");
+  if (!rp->is_object() || !rp->contains("quantization") || !(*rp)["quantization"].is_object()) return "";
+  const json& q = (*rp)["quantization"];
+  auto whole = [](const json& o, const char* key, int dflt) {
+    return o.contains(key) && o[key].is_number_integer() ? o[key].get<int>() : dflt;
+  };
+  auto mode_of = [](const json& o, const std::string& dflt) {
+    return o.contains("mode") && o["mode"].is_string() ? o["mode"].get<std::string>() : dflt;
+  };
+  const std::string mode = mode_of(q, "affine");
+  const int bits = whole(q, "bits", 4), gs = whole(q, "group_size", 64);
+  std::string first;
+  int n = 0;
+  for (auto& [key, v] : q.items()) {
+    if (!v.is_object() || !Qwen35::is_mtp(key)) continue;
+    const std::string m = mode_of(v, mode);
+    const int b = whole(v, "bits", bits), g = whole(v, "group_size", gs);
+    std::string what;
+    if (m == "affine") {
+      if (!format_supported(b, affine_kernel_group_size(b, g))) what = format_name(b, g);
+    } else if (m != "q2_0" && !gguf::iq_mode_type(m)) {
+      what = "\"" + m + "\" mode";
+    }
+    if (what.empty()) continue;
+    if (!n++) first = key + " is " + what;
+  }
+  if (!n) return "";
+  return first + ", a format Kapitsa has no kernels for" + (n > 1 ? " (" + std::to_string(n - 1) + " more MTP modules too)" : "");
+}
+
+std::string mtp_off_warning(const std::string& reason) {
+  return "warning: MTP head not loaded (" + reason + "); MTP drafting is off";
 }
 std::string QLinear::fmt() const {
   if (iq) return gguf::iq_suffix(iq);
@@ -783,7 +821,7 @@ QLinear Qwen35::qlin(const std::string& name, bool required, bool q20_ok, const 
       const std::string cb = expert_quant_.value("codebook", std::string());
       if (fmt != "exl3" || cb != "mcg")
         fatal("%s: EXL3 experts with config.json's expert_quant format \"%s\", codebook \"%s\": Kapitsa decodes the "
-              "MCG codebook (format exl3; Sushi's Qwen3.8-Flash-Next-Sushi-2bpw and -4bpw), not the STQ codebooks "
+              "MCG codebook (format exl3; beamster/Qwen3.8-Flash-Next-Sushi-2bpw and -4bpw), not the STQ codebooks "
               "(std1, spec1, pair1)", full.c_str(), fmt.c_str(), cb.c_str());
       const Tensor *suh = ws.find(full + ".suh"), *svh = ws.find(full + ".svh");
       const uint32_t n = exl3::rate_of(t->shape);
@@ -869,7 +907,7 @@ QLinear Qwen35::qlin(const std::string& name, bool required, bool q20_ok, const 
     fatal("%s: MLX \"%s\" quantization is not supported; Kapitsa runs MLX affine quantizations (2-8 bits) and bf16",
           full.c_str(), mode.c_str());
   if (!L.s || !L.b) fatal("%s: scales without biases (not an MLX affine quantization)", full.c_str());
-  // The kernels read scales and biases as bf16: an f16 / f32 pack (MTPLX's, from an f16 export) gets bf16 copies (before
+  // The kernels read scales and biases as bf16: an f16 / f32 pack (a community MTP pack, from an f16 export) gets bf16 copies (before
   // the group-128 split below, which reads bf16)
   for (const Tensor** t : {&L.s, &L.b})
     if ((*t)->dtype == DType::F16 || (*t)->dtype == DType::F32) {
@@ -1331,7 +1369,7 @@ Qwen35::MemPlan Qwen35::plan(const std::string& dir, int chunk, bool rows16) {
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string n = e->d_name;
-      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) files.push_back(n);
+      if (is_safetensors_name(n)) files.push_back(n);
     }
     closedir(d);
   }

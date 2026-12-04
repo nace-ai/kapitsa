@@ -1,5 +1,5 @@
 // Routed experts in EXL3 (turboderp's trellis format; src/kernels/exl3moe.metal): the expert half of
-// Qwen3.8-Flash-Next's MoE in Sushi's packs (beamster/Qwen3.8-Flash-Next-Sushi-*), for decode / verify (R <= 8 rows)
+// Qwen3.8-Flash-Next's MoE in the EXL3 packs (beamster/Qwen3.8-Flash-Next-Sushi-*), for decode / verify (R <= 8 rows)
 // and prefill (moe_bucket3's sorted tiles of 32 rows). The router, the top-k, the bucketing, the shared expert and the
 // combine stay with the callers, as for Q2_0 (src/model/moe_q20.h).
 // A projection [in, out] of expert e is three tensors: trellis uint16 [E, in/16, out/16, n] (n halfwords a 16 x 16 tile:

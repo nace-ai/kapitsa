@@ -1,4 +1,5 @@
 #include "model/inkling2.h"
+#include "loader/weight_files.h"
 #include "engine/device_profile.h"
 
 #include "engine/device_profile.h"
@@ -222,7 +223,7 @@ size_t safetensors_llm_bytes(const std::string& dir) {
   size_t total = 0;
   for (const auto& ent : fs::directory_iterator(dir, ec)) {
     const std::string p = ent.path().string();
-    if (p.size() <= 12 || p.compare(p.size() - 12, 12, ".safetensors") != 0) continue;
+    if (!is_safetensors_name(ent.path().filename().string())) continue;
     std::ifstream in(p, std::ios::binary);
     if (!in) continue;
     uint64_t hlen = 0;

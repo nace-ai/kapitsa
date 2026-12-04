@@ -34,7 +34,7 @@
   "extends": "q36-35b-llamacpp",
   "display": "llama.cpp + MTP (n-max 2)",
   "cmd_append": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
-  "note": "n-max 2: Ollama's shipped depth for this model and the ggml-org/unsloth model-card recommendation."
+  "note": "n-max 2: Ollama's shipped depth for this model and the GGUF model cards' recommendation."
  },
  {
   "label": "q36-35b-llamacpp-mtp3",
@@ -72,7 +72,7 @@
   "extends": "q38-27b-llamacpp",
   "display": "llama.cpp + MTP (n-max 2)",
   "cmd_append": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
-  "note": "n-max 2: unsloth's recommended depth."
+  "note": "n-max 2: the GGUF model card's recommended depth."
  },
  {
   "label": "q38-27b-llamacpp-mtp3",
@@ -128,6 +128,6 @@
   "display": "llama.cpp + MTP (n-max 6)",
   "cmd_append": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "6",
                  "-md", "{env:QWEN35_4B_GGUF_DRAFT={ollama_gguf_draft:qwen3.5:4b-mtp-q4_K_M}}"],
-  "note": "n-max 6: unsloth's llama.cpp recommendation for this model (Qwen3.5-4B-MTP-GGUF model card)."
+  "note": "n-max 6: the GGUF model card's llama.cpp recommendation for this model (Qwen3.5-4B-MTP-GGUF model card)."
  }
 ]

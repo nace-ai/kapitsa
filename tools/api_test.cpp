@@ -22,6 +22,8 @@
 #include "engine/disk_wait.h"
 #include "engine/disk_saved.h"
 #include "engine/engine.h"
+#include "model/qwen35.h"
+#include "model/qwen4_exp.h"
 #include "engine/history_gate.h"
 #include "engine/think_control.h"
 #include "engine/reasoning_memory.h"
@@ -2553,6 +2555,18 @@ void drafter_report_unit() {
 // A folder whose config.json is an architecture Kapitsa does not run is refused by unsupported_model(), the function
 // the engine's constructor, model_plan and `kapitsa serve|bench|doctor` all refuse with (issue 447: Gemma 4 fell
 // through to the Qwen3.5 loader and aborted in nlohmann instead of a message). CPU only: config.json files, no model.
+// A prompt ending in the think tag, with or without a newline, starts the reply inside the reasoning (Qwen 4's template
+// ends it with "<think>" and no newline); effort "off" (`<think></think>`), a closed block and text after the tag do not.
+void prompt_opens_thinking_unit() {
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>"), "thinking: a prompt ending in <think> (Qwen 4, Hy4-flash) opens it");
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>\n"), "thinking: a prompt ending in <think> and a newline opens it");
+  check(prompt_opens_thinking("x<think:opensource>"), "thinking: <think:opensource> opens it");
+  check(!prompt_opens_thinking("<|im_start|>assistant\n<think></think>"), "thinking: <think></think> (effort off) does not");
+  check(!prompt_opens_thinking("<think>\n\n</think>\n\n"), "thinking: a closed block does not");
+  check(!prompt_opens_thinking("<think>x"), "thinking: text after the tag does not");
+  check(!prompt_opens_thinking(""), "thinking: an empty prompt does not");
+}
+
 void unsupported_model_unit() {
   char tmpl[] = "/tmp/kap-api-unsupported-XXXXXX";
   const char* root = mkdtemp(tmpl);
@@ -2643,6 +2657,115 @@ void unsupported_model_unit() {
                     "m.n": {"group_size": 128, "bits": 5}})")
             .empty(),
         "unsupported_model: 4-bit g32, 6-bit g64, 5/8-bit g128, IQ and Q2_0 entries and an unquantized module are not refused");
+  // A head left out says so at load, naming why, never silently: the MTP modules' formats are read from config.json before any
+  // weight is (a 4-bit group-128 head of a Qwen 4 pack would otherwise end the load in qlin, after the read)
+  {
+    const auto mtp = [&](const std::string& name, const std::string& q) {
+      return unreadable_mtp_format(folder(name, "{\"model_type\": \"qwen4_moe\", \"quantization\": " + q + "}"));
+    };
+    const std::string m = "mtp.layers.0.mlp.switch_mlp.";
+    const std::string one = mtp("mtpg128", "{\"group_size\": 64, \"bits\": 4, \"" + m + "down_proj\": {\"group_size\": 128, \"bits\": 4}}");
+    check(one == m + "down_proj is 4-bit group 128, a format Kapitsa has no kernels for",
+          "mtp warning: a 4-bit group-128 head module is named with its format, before any weight is read", one);
+    check(mtp_off_warning(one) == "warning: MTP head not loaded (" + m + "down_proj is 4-bit group 128, a format Kapitsa has no kernels for); MTP drafting is off",
+          "mtp warning: the load line names the reason and says MTP drafting is off");
+    const std::string three = mtp("mtpg128x3", "{\"group_size\": 64, \"bits\": 4, \"" + m + "gate_proj\": {\"group_size\": 128, \"bits\": 4}, \"" + m +
+                                                 "up_proj\": {\"group_size\": 128, \"bits\": 4}, \"language_model.mtp.layers.0.self_attn.q_proj\": {\"group_size\": 128, \"bits\": 4}}");
+    check(three.find(" is 4-bit group 128, a format Kapitsa has no kernels for (2 more MTP modules too)") != std::string::npos,
+          "mtp warning: the others are counted (mtp.* and language_model.mtp.*)", three);
+    check(mtp("mtpok", "{\"group_size\": 64, \"bits\": 4, \"" + m + "down_proj\": {\"group_size\": 64, \"bits\": 8}, \"" + m +
+                       "up_proj\": {\"group_size\": 32, \"bits\": 4}}").empty(),
+          "mtp warning: a head in 8-bit g64 and 4-bit g32 is readable: no warning");
+    check(mtp("mtptrunk", "{\"group_size\": 64, \"bits\": 4, \"language_model.model.layers.0.mlp.switch_mlp.down_proj\": {\"group_size\": 128, \"bits\": 4}}").empty(),
+          "mtp warning: a trunk module in g128 is the trunk check's, not the head's");
+    check(mtp("mtpmode", "{\"group_size\": 64, \"bits\": 4, \"mtp.fc\": {\"mode\": \"nvfp4\", \"bits\": 4, \"group_size\": 16}}").find("\"nvfp4\" mode") != std::string::npos,
+          "mtp warning: a head module in a mode with no loader is named too");
+    check(unreadable_mtp_format(folder("mtpnone", "{\"model_type\": \"qwen4_moe\"}")).empty(), "mtp warning: a config with no quantization has nothing to warn about");
+  }
+  // The memory plan and the weight filters ask the same question as the warning: an unreadable head is not planned, so a Mac
+  // that fits the trunk is not refused for the head's bytes (NI_NO_MTP, the user's own choice, leaves it out silently).
+  // A header-only safetensors file: the plan reads headers, never weights.
+  {
+    const std::string cfg = R"CFG({"architectures":["Qwen4MoeForConditionalGeneration"],"image_token_id":248056,"language_model_only":false,"model_type":"qwen4_moe","text_config":{"attention_bias":false,"attention_dropout":0.0,"bos_token_id":248044,"dtype":"bfloat16","eos_token_id":248044,"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"head_dim":256,"heads_per_ngram":8,"hidden_act":"silu","hidden_size":2048,"indexer_budget":2048,"indexer_compress_ratio":4,"indexer_head_dim":128,"indexer_kv_heads":1,"indexer_n_heads":4,"initializer_range":0.02,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_value_head_dim":128,"make_ngram_vocab_size_divisible_by":512,"mamba_ssm_dtype":"float32","max_position_embeddings":1048576,"model_type":"qwen4_moe_text","moe_intermediate_size":512,"mtp":{"hybrid":true,"layer_types":["full_attention"],"mtp_use_hidden_state_from_layer":null,"num_hidden_layers":1,"rope_theta":10000000},"mtp_num_hidden_layers":1,"mtp_use_dedicated_embeddings":false,"ngram_size":3,"ngram_vocab_size_base":10000000,"num_attention_heads":16,"num_experts":256,"num_experts_per_tok":8,"num_hidden_layers":40,"num_key_value_heads":2,"output_gate_type":"sigmoid","output_router_logits":false,"pad_token_id":null,"partial_rotary_factor":0.25,"ple_conv_kernel_size":4,"ple_embed_dim":2048,"ple_layer_ids":[2],"rms_norm_eps":1e-06,"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"partial_rotary_factor":0.25,"rope_theta":10000000,"rope_type":"default"},"router_aux_loss_coef":0.001,"shared_expert_intermediate_size":512,"split_ngram_parts":128,"tie_word_embeddings":false,"use_cache":true,"vocab_size":248320,"ple_storage":{"manifest":"ple_manifest.json","cache_rows":0}},"tie_word_embeddings":false,"transformers_version":"5.26.0.dev0","video_token_id":248057,"vision_config":{"deepstack_visual_indexes":[],"depth":27,"hidden_act":"gelu_pytorch_tanh","hidden_size":1152,"in_channels":3,"initializer_range":0.02,"intermediate_size":4304,"model_type":"qwen4_moe_vision","num_heads":16,"num_position_embeddings":2304,"out_hidden_size":2048,"patch_size":16,"spatial_merge_size":2,"temporal_patch_size":2},"vision_end_token_id":248054,"vision_start_token_id":248053})CFG";
+    const auto plan_mtp = [&](const std::string& name, const std::string& q) {
+      const std::string dir = folder(name, cfg.substr(0, cfg.size() - 1) + ",\"quantization\":" + q + "}");
+      const std::string hdr =
+          R"({"language_model.model.layers.0.self_attn.q_proj.weight":{"dtype":"U32","shape":[1],"data_offsets":[0,4096]},)"
+          R"("mtp.layers.0.mlp.gate.weight":{"dtype":"U32","shape":[1],"data_offsets":[4096,8192]}})";
+      if (FILE* f = fopen((dir + "/model.safetensors").c_str(), "wb")) {
+        const uint64_t n = hdr.size();
+        fwrite(&n, 8, 1, f);
+        fwrite(hdr.data(), 1, hdr.size(), f);
+        fclose(f);
+      }
+      return Qwen4Exp::plan(dir).mtp;
+    };
+    const std::string g64 = "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\"}";
+    const std::string g128 = "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\",\"mtp.layers.0.mlp.gate\":{\"group_size\":128,\"bits\":4}}";
+    unsetenv("NI_NO_MTP");
+    check(plan_mtp("planmtp", g64) == 4096, "mtp plan: a readable head's tensors are planned");
+    check(plan_mtp("planmtp128", g128) == 0, "mtp plan: a head in 4-bit group 128 is not planned (it is not loaded either)");
+    setenv("NI_NO_MTP", "1", 1);
+    check(plan_mtp("planmtpoff", g64) == 0, "mtp plan: NI_NO_MTP leaves the head out of the plan");
+    unsetenv("NI_NO_MTP");
+  }
+  // A Qwen 4 pack (qwen4_moe / qwen4_exp, read with Qwen35's qlin) is refused for its quantization before its weights are
+  // read, as the Qwen3.5 family is: one 4-bit group-128 expert module is enough (the staged Qwen4-35B-A3B g128 pack, whose
+  // load died in qlin after 20 GB). The config is Flash-Next's text_config (src/model/qwen4_config).
+  {
+    nlohmann::json t4 = nlohmann::json::parse(R"({"attention_bias": false, "full_attention_interval": 4, "hc_count": 4,
+      "hc_lowrank": 320, "head_dim": 256, "heads_per_ngram": 8, "hidden_act": "silu", "hidden_size": 2560,
+      "indexer_budget": 2048, "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_kv_heads": 1,
+      "indexer_n_heads": 4, "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_num_key_heads": 16,
+      "linear_num_value_heads": 48, "linear_value_head_dim": 128, "make_ngram_vocab_size_divisible_by": 128,
+      "max_position_embeddings": 262144, "model_type": "qwen4_exp_text", "moe_intermediate_size": 640,
+      "mtp": {"hybrid": true, "layer_types": ["full_attention"], "mtp_use_hidden_state_from_layer": null,
+      "num_hidden_layers": 1, "rope_theta": 10000000}, "mtp_num_hidden_layers": 1, "mtp_use_dedicated_embeddings": false,
+      "ngram_size": 3, "ngram_vocab_size_base": 20000000, "num_attention_heads": 24, "num_experts": 512,
+      "num_experts_per_tok": 10, "num_hidden_layers": 48, "num_key_value_heads": 2, "output_gate_type": "sigmoid",
+      "partial_rotary_factor": 0.25, "ple_conv_kernel_size": 4, "ple_embed_dim": 2560, "ple_layer_ids": [2],
+      "rms_norm_eps": 1e-06, "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
+      "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
+      "shared_expert_intermediate_size": 640, "split_ngram_parts": 128, "tie_word_embeddings": false,
+      "vocab_size": 248320})");
+    t4["layer_types"] = nlohmann::json::array();
+    for (int i = 0; i < 48; ++i) t4["layer_types"].push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
+    const auto quantized4 = [&](const std::string& name, const nlohmann::json& q) {
+      nlohmann::json c = {{"architectures", {"Qwen4ExpForConditionalGeneration"}}, {"model_type", "qwen4_exp"},
+                          {"language_model_only", false}, {"tie_word_embeddings", false}, {"text_config", t4}};
+      if (!q.is_null()) c["quantization"] = q;
+      return refused(folder(name, c.dump()));
+    };
+    const std::string e = "language_model.model.layers.0.mlp.switch_mlp.";
+    const std::string g128_4 = quantized4("q4g128", {{"group_size", 64}, {"bits", 8}, {e + "gate_proj", {{"group_size", 128}, {"bits", 4}}},
+                                                       {e + "up_proj", {{"group_size", 128}, {"bits", 4}}},
+                                                       {e + "down_proj", {{"group_size", 128}, {"bits", 4}}}});
+    check(g128_4.find("3 modules in 4-bit group 128") != std::string::npos && g128_4.find(e + "down_proj") != std::string::npos && /* keys are read in sorted order */
+              g128_4.find("q4g128: its config.json") != std::string::npos,
+          "unsupported_model: a qwen4 pack with 4-bit group-128 experts is refused up front, naming the first module", g128_4);
+    check(quantized4("q4g128one", {{"group_size", 64}, {"bits", 4}, {e + "down_proj", {{"group_size", 128}, {"bits", 4}}}})
+                  .find("1 module in 4-bit group 128") != std::string::npos,
+          "unsupported_model: one 4-bit group-128 expert module of a qwen4 pack is enough");
+    check(quantized4("q4ok", {{"group_size", 64}, {"bits", 8}, {e + "gate_proj", {{"group_size", 64}, {"bits", 4}}},
+                               {"language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0", {{"group_size", 32}, {"bits", 4}}},
+                               {e + "up_proj", {{"mode", "q2_0"}, {"bits", 2}, {"group_size", 64}}}})
+              .empty(),
+          "unsupported_model: a qwen4 pack of 8-bit g64, 4-bit g64, 4-bit g32 and q2_0 modules is not refused");
+    check(quantized4("q4mtp", {{"group_size", 64}, {"bits", 4}, {"mtp.layers.0.mlp.switch_mlp.gate_proj", {{"group_size", 128}, {"bits", 4}}}}).empty(),
+          "unsupported_model: this check is the trunk's: an unreadable MTP module of a qwen4 pack is left to the head's own load (not counted here)");
+    check(quantized4("q4none", nlohmann::json()).empty(), "unsupported_model: a qwen4 pack with no quantization is not refused");
+    // the n-gram tables are read by qwen4_exp.cpp's CPU reader (the formats the converter writes), not by qlin: a 4-bit
+    // group-128 or 8-bit group-32 table is not refused; the PLE's key_proj / value_proj are qlin's and are
+    const std::string tab = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0";
+    check(quantized4("q4tab128", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 128}, {"bits", 4}}}}).empty(),
+          "unsupported_model: a qwen4 n-gram table in 4-bit group 128 is not refused (the CPU table reader reads it)");
+    check(quantized4("q4tab32x8", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 32}, {"bits", 8}}}}).empty(),
+          "unsupported_model: a qwen4 n-gram table in 8-bit group 32 is not refused");
+    const std::string ple = quantized4("q4plekey", {{"group_size", 64}, {"bits", 4}, {tab, {{"group_size", 128}, {"bits", 4}}},
+                                                     {"language_model.model.layers.1.ple.key_proj", {{"group_size", 128}, {"bits", 4}}}});
+    check(ple.find("1 module in 4-bit group 128 (language_model.model.layers.1.ple.key_proj)") != std::string::npos,
+          "unsupported_model: a qwen4 PLE key_proj in 4-bit group 128 is refused (qlin reads it), the table beside it is not counted", ple);
+  }
   // a mode with no loader is refused too, whatever its bits and group size: mxfp4 4-bit group 32 is a "supported" shape
   // for affine, and would have been read in full before qlin refused it
   const std::string fp4 = quantized("mxfp4", R"({"group_size": 32, "bits": 4, "mode": "mxfp4"})");
@@ -4167,6 +4290,7 @@ int main(int argc, char** argv) {
   disk_retry_wiring_unit();
   history_gate_unit();
   kflash_lookup_unit();
+  prompt_opens_thinking_unit();
   unsupported_model_unit();
   clover_unit();
   inkling2_unit();

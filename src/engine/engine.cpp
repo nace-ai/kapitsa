@@ -652,11 +652,10 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     if ((v = getenv("NI_FLINT_SELF_MIN")) && *v) flint_self_min_ = std::max(0, atoi(v));
   }
 
-  // NI_PREFIX_CKPT=0: no prefix checkpoint. Not with LiLiCorr / KFlash drafters (their context has no rewind to an
-  // empty ring).
+  // NI_PREFIX_CKPT=0: no prefix checkpoint.
   {
     const char* v = getenv("NI_PREFIX_CKPT");
-    prefix_ckpt_ = !(v && v[0] == '0' && v[1] == 0) && !lili_;
+    prefix_ckpt_ = !(v && v[0] == '0' && v[1] == 0);
     { const char* c = getenv("NI_PREFIX_COPY"); prefix_copy_ = !(c && c[0] == '0' && c[1] == 0); }
   }
   std::shared_ptr<const TokenSuppression> suppression;
@@ -910,7 +909,13 @@ std::string unsupported_model(const std::string& model_dir) {
   const nlohmann::json& j = *jp;
   if (!j.is_object()) return model_dir + ": its config.json is not valid JSON.";
   // Qwen 4 (qwen4*): what the Qwen3.8-Flash-Next path does not run, or "" (model/qwen4_config.h)
-  if (qwen4_family(j)) return qwen4_refusal(j, model_dir);
+  // (its weights are read with Qwen35's qlin, so a pack in a quantization format with no kernels is refused here too, before
+  // 20 GB are read: a 4-bit group-128 expert module of a qwen4_moe pack died in qlin after all of them)
+  if (qwen4_family(j)) {
+    if (std::string why = qwen4_refusal(j, model_dir); !why.empty()) return why;
+    const std::string bad = unsupported_quantization(model_dir);
+    return bad.empty() ? bad : model_dir + ": " + bad;
+  }
   // (Flint with NI_KV_I8: refused here, not by the constructor's fatal, which exits a running server on a model switch;
   // #1257)
   if (Flint::is_model(model_dir)) {
@@ -947,6 +952,17 @@ std::string unsupported_model(const std::string& model_dir) {
   if (what.empty()) return model_dir + " is not a model Kapitsa runs: its config.json names no model_type." + runs;
   return model_dir + " is a " + what + " model (its config.json's model_type), an architecture Kapitsa does not run." +
          runs;
+}
+
+// Whether a rendered prompt ends inside the reasoning, so the reply starts as reasoning: Qwen3.x end it with "<think>\n";
+// Hy4-flash and Qwen 4 with "<think>" and no newline. Qwen 4's effort "off" renders "<think></think>", which ends otherwise.
+// (Gnana Sreekar Reddybathuni's #1489 has the same line.)
+bool prompt_opens_thinking(const std::string& text) {
+  const auto ends_with = [&](const char* t) {
+    const size_t k = strlen(t);
+    return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
+  };
+  return ends_with("<think>\n") || ends_with("<think:opensource>") || ends_with("<think>");
 }
 
 MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
@@ -2995,7 +3011,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // task, an agent's next conversation) then reuses the block however early it diverges.
   int pbound = -1;
   if (prefix_ckpt_ && images.empty()) {
-    const size_t off = text.find(ink2_ ? "<|message_user|>" : flint_ ? "<|user|>" : "<|im_start|>user");
+    size_t off = text.find(ink2_ ? "<|message_user|>" : flint_ ? "<|user|>" : "<|im_start|>user");
+    if (off == std::string::npos && nh_) off = text.find("<SPECIAL_11>User");
     if (off != std::string::npos && off > 0) {
       const std::vector<int> pt = tok_.encode(text.substr(0, off));
       if (pt.size() >= 64 && int(pt.size()) < n && (boundary < 0 || int(pt.size()) < boundary) &&
@@ -3013,11 +3030,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     return res;
   }
   // the reply starts inside the reasoning (the prompt ends with the think tag)
-  auto ends_with = [&](const char* t) {
-    const size_t k = strlen(t);
-    return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
-  };
-  const bool think = ends_with("<think>\n") || ends_with("<think:opensource>");  // (Hy4-flash: no newline)
+  const bool think = prompt_opens_thinking(text);
   res.thinking_level = request_thinking_level(r, think);
   // Structured output: the grammar's matcher on this model's vocabulary (the vocabulary's trie is built by the first
   // such request, here, before the GPU turn). The grammar holds the reply from its first token, or after </think>.
@@ -3246,6 +3259,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   auto e = g.begin();
   if (common > 0 && common == slot.tokens.size() && int(common) < n) {
     start = int(common);  // live state continues (an empty slot has none: it may copy a prefix checkpoint below)
+    if (prefix_ckpt_ && start == pbound)
+      for (auto& c : slot.ckpts)
+        if (c.prefix && c.pos != pbound) model_->save(*e, s, c, pbound);
   } else {
     const TurnCheckpoint* best = nullptr;
     for (auto& c : slot.ckpts)
@@ -3274,6 +3290,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         if (c.prefix) model_->save(*e, s, c, donor_ck->pos);
       start = donor_ck->pos;
       if (dfl_) DFlash2::reset(*slot.dseq);
+      if (lili_) NhDrafter::reset(*slot.lseq);
       logd("checkpoints: copied the prefix checkpoint at %d from slot %d to slot %d", start,
            int(donor - slots_.data()), int(&slot - slots_.data()));
     } else if (best) {
@@ -3283,7 +3300,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       // prefix checkpoint has none: the ring starts empty (rewind below marks [0, start) unusable)
       if (dfl_ && best->prefix) DFlash2::reset(*slot.dseq);
       else if (dfl_) dfl_->encode_ring_copy(*e, *slot.dckpts[size_t(best - slot.ckpts.data())], *slot.dseq);
-      if (lili_) lili_->encode_copy(*e, *slot.lckpts[size_t(best - slot.ckpts.data())], *slot.lseq);
+      if (lili_ && best->prefix) NhDrafter::reset(*slot.lseq);
+      else if (lili_) lili_->encode_copy(*e, *slot.lckpts[size_t(best - slot.ckpts.data())], *slot.lseq);
     } else {
       model_->reset(s);
     }
@@ -3591,7 +3609,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
           DFlash2::rewind(*slot.dseq, keep->pos);
         }
         if (lili_) {
-          lili_->encode_copy(*rewind, *slot.lckpts[size_t(keep - slot.ckpts.data())], *slot.lseq);
+          if (keep->prefix) NhDrafter::reset(*slot.lseq);
+          else lili_->encode_copy(*rewind, *slot.lckpts[size_t(keep - slot.ckpts.data())], *slot.lseq);
           NhDrafter::rewind(*slot.lseq, keep->pos);
         }
         rewind->commit_and_wait();

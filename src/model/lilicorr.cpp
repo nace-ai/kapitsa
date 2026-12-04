@@ -461,6 +461,7 @@ void LiliCorr::encode_copy(Encoder& e, const LiliSeq& src, LiliSeq& dst) {
   }
   dst.ctx = src.ctx;
   dst.hi = src.hi;
+  dst.valid_lo = src.valid_lo;
 }
 
 // ---- context ----
@@ -651,9 +652,8 @@ void LiliCorr::encode_pass(Encoder& e, Seq& s, LiliSeq& d, int P) {
       e.dispatch(B, uint32_t(cfg_.hkv), 1, 128);
     }
     {
-      const LiliAttnP ap{uint32_t(P), uint32_t(std::max({0, P - cfg_.window, d.hi - cfg_.window})), uint32_t(cfg_.window),
-                         uint32_t(cfg_.hq),
-                         uint32_t(cfg_.hkv), B, 1.0f / std::sqrt(128.0f)};
+      const LiliAttnP ap{uint32_t(P), uint32_t(std::max({0, P - cfg_.window, d.hi - cfg_.window, d.valid_lo})),
+                         uint32_t(cfg_.window), uint32_t(cfg_.hq), uint32_t(cfg_.hkv), B, 1.0f / std::sqrt(128.0f)};
       e.use(pipe("nh_lili_attn"));
       e.buf(0, q_);
       e.buf(1, k_);

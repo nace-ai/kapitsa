@@ -4,6 +4,17 @@
   <img alt="Kapitsa writes 351 tok/s on Qwen3.6 35B-A3B on an M5 Max, against 138-281 for MLX, Ollama, llama.cpp, oMLX, mlx-serve and Splash." src="docs/assets/header-light.svg">
 </picture>
 
+<!-- k396:banner:begin -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/qwen4-banner-dark.svg">
+  <img alt="Qwen 4 runs on Kapitsa: Qwen4-35B-A3B, a mixture-of-experts model with 35B parameters, 3B of them active per token, image input, Apache 2.0." src="docs/assets/qwen4-banner-light.svg">
+</picture>
+
+**Qwen 4 runs on Kapitsa.** Qwen released [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on 3 December 2026: 35B parameters, 3B of them active per token, image input and an Apache 2.0 license. [MLX 4-bit](https://huggingface.co/nace-ai/Qwen4-35B-A3B-MLX-4bit).
+
+<!-- k396:speed-slot: the measured speed row goes here (decode and prefill tok/s, the Mac, the commit, a link to its bench/results folder). Empty until a row is measured; no speed, "first", "fastest" or comparison before then. -->
+<!-- k396:banner:end -->
+
 Kapitsa is an inference engine for Apple silicon that runs Qwen, Nemotron and Recursive's Flint models locally, built for coding agents. It starts opencode, Claude Code, Codex, Pi, omp, Hermes, aider or Goose on a local model, and serves OpenAI and Anthropic APIs.
 
 [Quickstart](#quickstart) · [What's new](#-whats-new) · [Features](#features) · [Benchmarks](#benchmarks) · [CLI](#cli) · [Models](#models) · [How KFlash works](docs/kflash.md) · [Docs](docs/usage.md) · [Xcode 26 guide](docs/xcode-guide.md) · [日本語](README.ja.md)
@@ -27,6 +38,9 @@ kapitsa opencode --model 35b    # also: claude, codex, pi
 
 ## 🔥 What's new
 
+<!-- k396:whatsnew:begin -->
+- [2026/12] 🚀 **Qwen 4 runs on Kapitsa**: Qwen4-35B-A3B, 35B parameters with 3B active per token and image input, under Apache 2.0 ([MLX 4-bit](https://huggingface.co/nace-ai/Qwen4-35B-A3B-MLX-4bit)).
+<!-- k396:whatsnew:end -->
 - [2026/11] 🐉 **Tencent's Hy4-flash runs on a 128 GB M5 Max at 36 tok/s, and still 35 tok/s at 32K context**: mlx-lm runs out of memory on the same 4-bit weights on that Mac, and on the 3.1-bit pack it decodes at 21 tok/s short and 4.4 at 32K; prefill 970 tok/s with `--profile fast` (`kapitsa serve --model hy4`, or `kapitsa opencode --model hy4`; [numbers](bench/results/2026-11-20-m5-max-hy4/README.md#against-mlx-lm), [how](docs/usage.md#other-models)).
 - [2026/11] 🎯 **Nace quants now cover Qwen, Hy4, Inkling and DeepSeek, led by Hy4-flash's lowest measured KL at 122.58 GB or smaller** ([downloads and results](#nace-quants)).
 - [2026/11] ⚡ **Qwen3.8-Flash-Next 180B writes 6% faster on an M5 Max**, with the same tokens: greedy decode 107.3 → 113.9 tok/s after three verify-kernel changes ([numbers](bench/results/2026-11-04-m5-max-flash-next/README.md)).
@@ -70,17 +84,17 @@ Sizes include required Engram tables. The Hy4-flash MLX 4bit row counts complete
 
 | Model | Nace, GB | Compared with, GB | KL, lower is closer |
 | --- | ---: | --- | --- |
-| [4B](https://huggingface.co/nace-ai/Qwen3.5-4B-MLX) | 2.37 | lmstudio-community, 2.37 | 0.070 → **0.048** |
-| [9B Q4](https://huggingface.co/nace-ai/Qwen3.5-9B-MLX) | 5.29 | mlx-community, 5.04 | 0.0814 → **0.0301** |
-| [27B](https://huggingface.co/nace-ai/Qwen3.8-27B-MLX) | 15.13 | mlx-community, 15.13 | 0.054 → **0.035** |
-| [35B-A3B](https://huggingface.co/nace-ai/Qwen3.6-35B-A3B-MLX) | 19.51 | mlx-community, 19.51 | 0.096 → **0.059** |
-| [Flash-Next 180B-A7B Q4](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-MLX) | 105.20 | mlx-community, 110.62 | 0.249 → **0.067** |
+| [4B](https://huggingface.co/nace-ai/Qwen3.5-4B-MLX) | 2.37 | [public 4-bit](https://huggingface.co/lmstudio-community/Qwen3.5-4B-MLX-4bit), 2.37 | 0.070 → **0.048** |
+| [9B Q4](https://huggingface.co/nace-ai/Qwen3.5-9B-MLX) | 5.29 | [public 4-bit](https://huggingface.co/mlx-community/Qwen3.5-9B-4bit), 5.04 | 0.0814 → **0.0301** |
+| [27B](https://huggingface.co/nace-ai/Qwen3.8-27B-MLX) | 15.13 | [public 4-bit](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit), 15.13 | 0.054 → **0.035** |
+| [35B-A3B](https://huggingface.co/nace-ai/Qwen3.6-35B-A3B-MLX) | 19.51 | [public 4-bit](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit), 19.51 | 0.096 → **0.059** |
+| [Flash-Next 180B-A7B Q4](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-MLX) | 105.20 | [public 4-bit](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit), 110.62 | 0.249 → **0.067** |
 
 9B Q4 is closer to BF16 with 5% more language-model weight, 5.29 vs 5.04 GB.
 
 For Flash-Next Q4, use the runtime in its model card. Kapitsa's `flash-next` alias downloads the [plain 4bit pack](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-MLX-4bit).
 
-The [9B Q5](https://huggingface.co/nace-ai/Qwen3.5-9B-MLX-Q5) reaches **0.0097 KL at 6.213 GB**, closer to BF16 than the larger OptiQ and Brooooooklyn packs. The [Flash-Next IQ4_XS GGUF](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-GGUF) has lower KL than all 13 measured GGUF rivals in its size band at 512 tokens, and all eight measured at 128K.
+The [9B Q5](https://huggingface.co/nace-ai/Qwen3.5-9B-MLX-Q5) reaches **0.0097 KL at 6.213 GB**, closer to BF16 than the larger [OptiQ 4-bit](https://huggingface.co/mlx-community/Qwen3.5-9B-OptiQ-4bit) and [UD-Q4_K_XL](https://huggingface.co/Brooooooklyn/Qwen3.5-9B-UD-Q4_K_XL-mlx) community packs. The [Flash-Next IQ4_XS GGUF](https://huggingface.co/nace-ai/Qwen3.8-Flash-Next-GGUF) has lower KL than all 13 measured GGUF rivals in its size band at 512 tokens, and all eight measured at 128K.
 
 <details>
 <summary>Qwen downloads</summary>
@@ -348,7 +362,7 @@ The catalog models measured on each Mac, against the engines that run them: one 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Qwen3.5-4B** · `4b`<br><sub>dense · 4-bit, 4.6 GB</sub> | 🟩 401 / **97**<br><sub>KFlash</sub> | 286 / 62<br><sub>MTP · 26.10.2</sub> | 281 / 55<br><sub>MTP · 0.7.1rc1</sub> | 298 / 55<br><sub>MTP · 0.40.6</sub> | 305 / 42<br><sub>MTP · 2.12.2</sub> | 308 / 46<br><sub>mlx-lm 0.32.2</sub> | 315 / 38<br><sub>MTP · b11669</sub> | 308 / 47<br><sub>MLX runtime 1.13.1</sub> |
 | **Qwen3.5-9B** · `9b`<br><sub>dense · legacy 4-bit pack, 9.0 GB</sub> | 🟩 217 / **57**<br><sub>KFlash</sub> | 159 / 37<br><sub>MTP · 26.10.2</sub> | — | — | — | 170 / 30<br><sub>mlx-lm 0.32.2</sub> | — | — |
-| **Qwen3.6-35B-A3B** · `35b:16gb`<br><sub>MoE, 3B active · 2-bit experts (unsloth's GGUF), 10.8 GB</sub> | 🟩 462 / **52**<br><sub>KFlash</sub> | × | × | — | × | × | 38<br><sub>b11669</sub> | — |
+| **Qwen3.6-35B-A3B** · `35b:16gb`<br><sub>MoE, 3B active · 2-bit experts (GGUF), 10.8 GB</sub> | 🟩 462 / **52**<br><sub>KFlash</sub> | × | × | — | × | × | 38<br><sub>b11669</sub> | — |
 | **Nemotron Dory1.0 4B** · `dory`<br><sub>looped dense · NVFP4, 3.2 GB</sub> | 🟩 **39**<br><sub>KFlash</sub> | × | × | × | × | 30<br><sub>mlx-lm 0.32.3.dev3</sub> | 4<br><sub>b11551</sub> | × |
 | **Nemotron 3 Nano 4B** · `nano-4b`<br><sub>hybrid Mamba-2 · FP8, 5.3 GB</sub> | 🟩 **37**<br><sub>KFlash</sub> | — | — | — | — | 21<br><sub>BF16, version not recorded</sub> | 28<br><sub>Q4_K_M, b11669</sub> | — |
 | **Nemotron Nano 9B v2** · `nano-9b`<br><sub>hybrid Mamba-2 · NVFP4, 7.9 GB</sub> | 🟩 **25**<br><sub>KFlash</sub> | — | — | — | — | 18<br><sub>mlx-lm 0.32.2</sub> | 14<br><sub>Q4_K_M, version not recorded</sub> | — |
@@ -357,7 +371,7 @@ The catalog models measured on each Mac, against the engines that run them: one 
 
 | Model | <mark>**Kapitsa**</mark> | <sub>llama.cpp</sub> |
 | --- | ---: | ---: |
-| **Recursive Flint 40B-A2.5B** · `flint:16gb`<br><sub>MoE, 2.5B active · 2-bit experts (unsloth's GGUF), 11.9 GB</sub> | 🟩 414 / **61**<br><sub>KFlash</sub> | 43<br><sub>d772569</sub> |
+| **Recursive Flint 40B-A2.5B** · `flint:16gb`<br><sub>MoE, 2.5B active · 2-bit experts (GGUF), 11.9 GB</sub> | 🟩 414 / **61**<br><sub>KFlash</sub> | 43<br><sub>d772569</sub> |
 
 </details>
 

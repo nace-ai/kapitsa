@@ -11,18 +11,18 @@ the shared shards take no extra disk space.
 qwen3.6-35b-a3b -> <models>/mlx-serve/Qwen3.6-35B-A3B-MLX-Serve-4bit, which is ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit:
   its trunk is mlx-community/Qwen3.6-35B-A3B-4bit, byte-identical (sha256) to <models>/qwen3.6-35b-a3b-4bit's
   shards, which are cloned; config.json (the same model config without MTPLX's keys) and the MTP sidecar
-  mtp/weights.safetensors (475 MB, mlx-community's 4-bit MoE head) are downloaded.
-qwen3.8-27b -> <models>/mlx-serve/qwen3.8-27b-4bit-mlx-serve: the lmstudio-community trunk of
+  mtp/weights.safetensors (475 MB, a public 4-bit MoE head) are downloaded.
+qwen3.8-27b -> <models>/mlx-serve/qwen3.8-27b-4bit-mlx-serve: the public 4-bit trunk of
   <models>/qwen3.8-27b-4bit-mtp (cloned), the drafter/ that ddalcu/Qwen3.8-27B-MLX-Serve-4bit ships (the same
   file as <models>/drafters/Qwen3.8-27B-DFlash2, cloned), and that pack's MTP head (its 29 language_model.mtp.*
   tensors, 314 MB, byte for byte) as the sidecar mtp/weights.safetensors. The head is read with HTTP range
   requests from the pack's last shard, or from a local copy of that shard (--shard, checked against its sha256).
-  ddalcu's own trunk is a different conversion (bf16 embedding, some tensors quantized differently, 18.2 GB);
-  every engine in the benchmark reads the lmstudio-community trunk instead.
+  That pack's own trunk is a different conversion (bf16 embedding, some tensors quantized differently, 18.2 GB);
+  every engine in the benchmark reads the public 4-bit trunk instead.
 qwen3.5-4b -> <models>/mlx-serve/qwen3.5-4b-4bit-mlx-serve: the vendor publishes no pack for this model. The
-  lmstudio-community trunk of <models>/qwen3.5-4b-4bit-mtp (cloned) and, as the sidecar mtp/weights.safetensors, the
+  public 4-bit trunk of <models>/qwen3.5-4b-4bit-mtp (cloned) and, as the sidecar mtp/weights.safetensors, the
   4-bit MTP head mlx-community/Qwen3.5-4B-MTP-4bit with its tensors renamed from the bare fc.weight layout to
-  mtp.fc.weight (the bytes unchanged), as the vendor's 35B pack does with mlx-community's 35B head. --head-src reads
+  mtp.fc.weight (the bytes unchanged), as the vendor's 35B pack does with the public 35B head. --head-src reads
   the head from a local file instead of downloading it (its tensor names, dtypes and shapes are checked against the
   pinned repo's header).
 qwen3.5-9b -> <models>/mlx-serve/qwen3.5-9b-4bit-mlx-serve: as the 4B, from <models>/qwen3.5-9b-4bit

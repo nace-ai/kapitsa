@@ -7,7 +7,7 @@
 //     have) at rates n 16, 24, 32, 40, 48, 64 (K1-K4) and windows 16 and 15: exl3::enc_rows at 1, 3 and 8 rows and
 //     exl3::enc_prefill on moe_bucket3's tiles at 37 and 300 tokens, against exl3::project and the SwiGLU in fp32 (the
 //     down projection's input unrounded, as the kernels take it);
-//  3. with a pack folder: the same on layer 0's experts of a Sushi pack (Flash-Next shapes, its own window).
+//  3. with a pack folder: the same on layer 0's experts of an EXL3 pack (Flash-Next shapes, its own window).
 // Error: max |got - ref| / max |ref| over each output; the bar is 3e-3 (the f16 roundings of transformed values reach
 // about 1.1e-3). A negative control corrupts one tile of every expert's gate (the last row and column of tiles) and
 // must fail the bar.
@@ -314,7 +314,7 @@ void check_model(const Model& m, std::mt19937& rng, const std::string& tag, cons
   g_fail += !caught;
 }
 
-// layer 0's experts of a Sushi pack (its config.json's window), the first 16 experts
+// layer 0's experts of an EXL3 pack (its config.json's window), the first 16 experts
 void pack(const std::string& dir, std::mt19937& rng) {
   const json cfg = json::parse(std::ifstream(dir + "/config.json"));
   const json t = cfg.contains("text_config") ? cfg["text_config"] : cfg;

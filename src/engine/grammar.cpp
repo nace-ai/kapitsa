@@ -818,6 +818,13 @@ std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojso
       offered.push_back({name, f.contains("parameters") ? &f["parameters"] : nullptr, strict});
     }
   auto callable = [](const std::string& n) { return !n.empty() && n.find_first_of("<>\n") == std::string::npos; };
+  for (const std::string& want : spec.allowed) {
+    const auto it = std::find_if(offered.begin(), offered.end(), [&](const Offered& x) { return x.name == want; });
+    if (it == offered.end())
+      throw GrammarError("tool_choice allows \"" + want + "\", which is not one of the request's tools");
+    if (!callable(it->name))
+      throw GrammarError("tool \"" + it->name + "\" has a name a call cannot write (<, > or a line break)");
+  }
   auto g = std::make_shared<Grammar>();
   g->parallel = spec.parallel;
   std::vector<std::pair<const Offered*, bool>> calls;  // the tools a call may name, and whether its arguments follow the schema

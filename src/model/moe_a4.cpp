@@ -1,4 +1,5 @@
 #include "model/moe_a4.h"
+#include "loader/weight_files.h"
 
 #include "engine/device_profile.h"
 #include "engine/profile.h"
@@ -383,7 +384,7 @@ Store::Store(const std::string& dir, const std::vector<int>& layers, const Shape
     if (!d) fatal("a4 store: cannot read %s", dir.c_str());
     while (dirent* de = readdir(d)) {
       const std::string n = de->d_name;
-      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) {
+      if (is_safetensors_name(n)) {
         headers[n] = read_header(dir + "/" + n);
         for (const auto& kv : headers[n]) where[kv.first] = n;
       }

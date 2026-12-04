@@ -94,6 +94,6 @@
   "model_path": "{models}/qwen3.5-4b-4bit-mtplx",
   "model": "nace/qwen3.5:4b-mlx-4bit-mtp",
   "requires_ollama_tag": "nace/qwen3.5:4b-mlx-4bit-mtp",
-  "note": "Ollama's MLX runner on the same MLX 4-bit trunk as the other MLX engines, imported without copying (tools/ollama_mlx_import.py, default --mtp-quant 4:64), with the MTP head of MTPLX's 4B release (Ollama's own MLX tags of this model, qwen3.5:4b-mlx, have no MTP head). Built-in MTP with the adaptive depth controller; parameters as the official qwen3.5 tag."
+  "note": "Ollama's MLX runner on the same MLX 4-bit trunk as the other MLX engines, imported without copying (tools/ollama_mlx_import.py, default --mtp-quant 4:64), with the MTP head of the community 4B MTP release (Ollama's own MLX tags of this model, qwen3.5:4b-mlx, have no MTP head). Built-in MTP with the adaptive depth controller; parameters as the official qwen3.5 tag."
  }
 ]

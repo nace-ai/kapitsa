@@ -17,6 +17,7 @@ python3 tools/readme_images/readme_images.py             # all five files, into 
 python3 tools/readme_images/readme_images.py --poster    # only the poster (webp)
 python3 tools/readme_images/readme_images.py --headers   # only the header (svg, no Chrome needed)
 python3 tools/readme_images/reddit_grid.py ~/Downloads   # the 16:9 grid (1920x1080 and 2x)
+python3 tools/readme_images/qwen4_banner.py              # the Qwen 4 launch banner (two svg files, no Chrome needed)
 ```
 
 It prints the README alt texts for the poster and header; paste them into README.md if they changed.

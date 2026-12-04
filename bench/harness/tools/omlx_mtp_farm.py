@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-copy oMLX view ("symlink farm") of an MLX pack whose MTP head is an MTPLX-style side-car.
+"""Zero-copy oMLX view ("symlink farm") of an MLX pack whose MTP head is a side-car mtp.safetensors.
 
 Why: oMLX's Lightning MTP only sees an MTP head that the checkpoint index declares and that sits in a
 ``model*.safetensors`` shard. The packs here ship the head as a side-car ``mtp.safetensors`` that the index does not

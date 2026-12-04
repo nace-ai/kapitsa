@@ -69,7 +69,7 @@ size_t projection(const ni::gguf::File& file, const ni::ink2::ExpertSource& sour
 
 bool check_mixed_gguf() {
   try {
-    // Unsloth retains the NVFP4 expert outer scales after requantizing GU to IQ blocks.
+    // The community IQ3 file retains the NVFP4 expert outer scales after requantizing GU to IQ blocks.
     {
       Fixture fixture(ni::gguf::kIQ3_XXS, ni::gguf::kNVFP4, Scale::Good, false, Data::FullRange, true);
       ni::gguf::File file(fixture.path);

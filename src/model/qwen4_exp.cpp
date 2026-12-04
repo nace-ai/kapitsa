@@ -1,4 +1,5 @@
 #include "model/qwen4_exp.h"
+#include "loader/weight_files.h"
 #include "model/hy4_flash.h"
 #include "engine/device_profile.h"
 #include "engine/profile.h"
@@ -89,7 +90,7 @@ void parse4(const json& root, Qwen4ExpConfig& c) {
   c.eos = eos.is_array() ? eos[0].get<int>() : eos.get<int>();
 }
 
-// the MTP head's tensors: mtp.* (Nace AI's packs) or language_model.mtp.* (Sushi's)
+// the MTP head's tensors: mtp.* (Nace AI's packs) or language_model.mtp.* (the EXL3 packs)
 bool is_mtp(const std::string& n) { return n.rfind("mtp.", 0) == 0 || n.rfind("language_model.mtp.", 0) == 0; }
 
 // a trunk layer's routed experts (the MTP head's, mtp.layers.*, stay with the head)
@@ -285,7 +286,12 @@ void Qwen4Exp::load(const std::string& dir) {
   // the trunk and the MTP head (mtp.safetensors, read by load_mtp4): every tensor but the vision tower and the n-gram
   // table (mapped below); with NI_NO_MTP the head is left out too, as plan() leaves it out. A split's share: its own
   // layers (split_holds), the head's tensors on the head only.
-  const bool no_mtp = getenv("NI_NO_MTP") != nullptr || stage;
+  // a head in a format qlin refuses is left out, said once here: its weights are not read, planned or budgeted (model_plan
+  // asks the same question); NI_NO_MTP and a split's other Macs leave it out silently
+  const bool no_mtp_asked = getenv("NI_NO_MTP") != nullptr || stage;
+  const std::string mtp_unreadable = no_mtp_asked ? std::string() : unreadable_mtp_format(dir);
+  if (!mtp_unreadable.empty()) logi("%s", mtp_off_warning(mtp_unreadable).c_str());
+  const bool no_mtp = no_mtp_asked || !mtp_unreadable.empty();
   // Q2_0 routed experts go to the expert store (init_store): left unread here (deferred: listed, their bytes in the
   // files), unless NI_EXPERT_STORE=off keeps them as stacked planes
   q20_pack_ = q20_experts_in(root);
@@ -312,10 +318,10 @@ void Qwen4Exp::load(const std::string& dir) {
     else fatal("%s: unrecognized weight naming (expected the MLX qwen4_exp layout)", dir.c_str());
   }
   {
-    // The RMSNorm weights are Qwen's zero-centred ones (applied as 1 + w), or a converter added the 1 (Sushi's packs:
+    // The RMSNorm weights are Qwen's zero-centred ones (applied as 1 + w), or a converter added the 1 (the EXL3 packs:
     // the same weights + 1). The first attention layer's indexer q / k layernorms tell which, read from the files so
     // every Mac of a split decides alike whatever layers it holds: their means are -0.08 to -0.02 in Nace AI's 4-bit
-    // pack and 0.92 to 0.98 in Sushi's, in every attention layer (the hyper-connection norms reach 0.77 in the 4-bit
+    // pack and 0.92 to 0.98 in the EXL3 pack, in every attention layer (the hyper-connection norms reach 0.77 in the 4-bit
     // pack: too close to tell).
     int a0 = 0;
     while (a0 < cfg_.layers - 1 && cfg_.is_linear[size_t(a0)]) ++a0;
@@ -418,7 +424,7 @@ void Qwen4Exp::load(const std::string& dir) {
   check_formats();
 
   // the n-gram table: ple.safetensors' row shards, a GGUF's own table (ple.gguf: tools/qwen4_exp_q20.py --table
-  // gguf) or Sushi's ngram_table.bin, mapped (never in GPU memory); the head's
+  // gguf) or an EXL3 pack's ngram_table.bin, mapped (never in GPU memory); the head's
   if (head && c4_.ple_layer >= 0) {
     hash_ = NgramHash::make(cfg_.vocab, c4_.seed, 0, c4_.ngram_base, c4_.per_ngram, c4_.ngram, c4_.eos);
     const std::string tp = prefix_ + "model.layers." + std::to_string(c4_.ple_layer) + ".ple.ple_embedding.";
@@ -434,7 +440,7 @@ void Qwen4Exp::load(const std::string& dir) {
     if (std::ifstream(gfile)) {
       table_.open_gguf(gfile, "per_layer_token_embd.weight", cfg_.hidden / hash_.heads);
     } else if (!std::ifstream(file) && std::ifstream(merged)) {
-      // Sushi's packs: the table as one [rows, dim] tensor in a safetensors file of its own: affine (weight / scales /
+      // the EXL3 packs: the table as one [rows, dim] tensor in a safetensors file of its own: affine (weight / scales /
       // biases; mlx-serve's quantization of the released table) or bf16 (weight alone)
       parts.push_back({merged, "weight", "scales", "biases"});
       table_.open(parts, NgramTable::has_tensor(merged, "scales") ? NgramTable::Fmt::Affine : NgramTable::Fmt::BF16,
@@ -483,14 +489,14 @@ void Qwen4Exp::load(const std::string& dir) {
 }
 
 void Qwen4Exp::load_mtp4(const std::string& dir) {
-  // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs), or language_model.mtp.* (Sushi's)
+  // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs), or language_model.mtp.* (the EXL3 packs)
   const std::string mp = ws_.has("language_model.mtp.fc_embedding.weight") ? "language_model.mtp." : "mtp.";
   if (mp == "mtp." && !std::ifstream(dir + "/mtp.safetensors")) {
-    logi("no MTP head in %s (mtp.safetensors); speculative decoding off", dir.c_str());
+    logi("%s", mtp_off_warning("no mtp.safetensors in " + dir).c_str());
     return;
   }
   if (!ws_.has(mp + "fc_embedding.weight")) {
-    logi("mtp.safetensors without mtp.fc_embedding; speculative decoding off");
+    logi("%s", mtp_off_warning("mtp.safetensors has no mtp.fc_embedding").c_str());
     return;
   }
   const double t0 = now_ms();
@@ -518,7 +524,7 @@ void Qwen4Exp::load_mtp4(const std::string& dir) {
   mtp4_.ikn = norm32(&ws_.get(p + "self_attn.indexer.k_layernorm.weight"), norm1_);
   L.router = qlin(p + "mlp.gate");
   L.shared_gate = qlin(p + "mlp.shared_expert_gate");
-  // EXL3 experts (Sushi's head) are read as the trunk's
+  // EXL3 experts (the EXL3 packs' head) are read as the trunk's
   const bool tr = ws_.has(p + "mlp.switch_mlp.gate_proj.trellis");
   L.eg = qlin(p + "mlp.switch_mlp.gate_proj", true, tr);
   L.eu = qlin(p + "mlp.switch_mlp.up_proj", true, tr);
@@ -754,7 +760,69 @@ void Qwen4Exp::save(Encoder& e, const Seq& s, Checkpoint& c, int pos) {
 void Qwen4Exp::restore(Encoder& e, Seq& s, const Checkpoint& c) {
   Qwen35::restore(e, s, c);
   enc_copy(e, c.pconv, s.pconv);
+  if (pend_.s == &s) pend_ = Pending{};
   if (remote_) remote_->restore(s.rid, c.rid);
+}
+
+bool Qwen4Exp::copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) {
+  if (remote_ || lo_ != 0 || hi_ != cfg_.layers || n <= 0 || n > src.cap || n > dst.cap ||
+      (size_t(c4_.ix_dim) * 2) % 16 != 0)
+    return false;
+  if (pend_.s == &dst) pend_ = Pending{};
+  if (!Qwen35::copy_prefix(e, src, dst, n)) return false;
+  // Whole completed indexer blocks [0, n / ix_ratio); any partial block [n / ix_ratio * ix_ratio, n) is finished from
+  // the raw ixk[0..n) rows when the resumed suffix prefill completes that block.
+  const int nb = c4_.ix_ratio > 0 ? n / c4_.ix_ratio : 0;
+  const size_t kbytes = size_t(n) * size_t(c4_.ix_dim) * 2;
+  const size_t bbytes = size_t(nb) * size_t(c4_.ix_dim) * 4;
+  auto copy_bytes = [&](const Buffer& a, const Buffer& b, size_t bytes) {
+    if (!bytes) return;
+    const uint32_t words = uint32_t(bytes / 16);
+    e.use(pipe("copy_u32"));
+    e.buf(0, a);
+    e.buf(1, b);
+    e.val(2, words);
+    e.dispatch((words + 255) / 256, 1, 1, 256);
+  };
+  for (int i = lo_; i < hi_; ++i)
+    if (!cfg_.is_linear[size_t(i)]) {
+      copy_bytes(src.ixk[size_t(i)], dst.ixk[size_t(i)], kbytes);
+      copy_bytes(src.ixb[size_t(i)], dst.ixb[size_t(i)], bbytes);
+    }
+  if (mtp_loaded_) {
+    copy_bytes(src.mtp_ixk, dst.mtp_ixk, kbytes);
+    copy_bytes(src.mtp_ixb, dst.mtp_ixb, bbytes);
+  }
+  return true;
+}
+
+std::string Qwen4Exp::disk_format() const {
+  if (remote_ || lo_ != 0 || hi_ != cfg_.layers || c4_.ix_ratio <= 0 || 512 % c4_.ix_ratio != 0) return "";
+  char b[192];
+  snprintf(b, sizeof b, "qwen4_exp hc=%d ple=%d ngram=%d ring=%d qsa=%d:%d:%d; ",
+           c4_.hc, c4_.ple_layer, c4_.ngram, kRing, c4_.ix_heads, c4_.ix_dim, c4_.ix_ratio);
+  std::string format = std::string(b) + Qwen35::disk_format();
+  if (tattn(cfg_)) format += "; prefill: sparse attention on the matrix units";
+  if (qsa_fusable(1)) format += "; qsa: fused";
+  return format;
+}
+
+void Qwen4Exp::disk_rows(const Seq& s, bool mtp, std::vector<KvRows>& out) const {
+  Qwen35::disk_rows(s, mtp, out);
+  for (int i = lo_; i < hi_; ++i)
+    if (!cfg_.is_linear[size_t(i)]) {
+      out.push_back({s.ixk[size_t(i)], 1, size_t(c4_.ix_dim) * 2});
+      out.push_back({s.ixb[size_t(i)], 1, size_t(c4_.ix_dim) * 4, uint32_t(c4_.ix_ratio)});
+    }
+  if (mtp && mtp_loaded_) {
+    out.push_back({s.mtp_ixk, 1, size_t(c4_.ix_dim) * 2});
+    out.push_back({s.mtp_ixb, 1, size_t(c4_.ix_dim) * 4, uint32_t(c4_.ix_ratio)});
+  }
+}
+
+void Qwen4Exp::disk_state(const Seq& s, const Checkpoint* c, std::vector<Buffer>& out) const {
+  Qwen35::disk_state(s, c, out);
+  out.push_back(c ? c->pconv : s.pconv);
 }
 
 void Qwen4Exp::set_rope_positions(Seq& s, int n, const std::vector<vision::ImageSpan>& spans) {
@@ -1982,11 +2050,11 @@ std::vector<Qwen4Exp::LayerBytes> Qwen4Exp::layer_bytes(const std::string& dir, 
   std::vector<LayerBytes> out(size_t(c.layers));
   for (int i = 0; i < c.layers; ++i) out[size_t(i)].linear = c.is_linear[size_t(i)];
   *head = LayerBytes{};
-  const bool mtp = !getenv("NI_NO_MTP");
+  const bool mtp = !getenv("NI_NO_MTP") && unreadable_mtp_format(dir).empty();  // as the load: an unreadable head is left out
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string f = e->d_name;
-      if (f.size() <= 12 || f.compare(f.size() - 12, 12, ".safetensors") != 0 || f == "ple.safetensors") continue;
+      if (!is_safetensors_name(f) || f == "ple.safetensors") continue;
       std::ifstream in(dir + "/" + f, std::ios::binary);
       uint64_t n = 0;
       if (!in.read(reinterpret_cast<char*>(&n), 8) || n > (256u << 20)) continue;
@@ -2032,10 +2100,11 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) {
       const std::string n = e->d_name;
-      if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0 && n != "ple.safetensors") files.push_back(n);
+      if (is_safetensors_name(n) && n != "ple.safetensors") files.push_back(n);
     }
     closedir(d);
   }
+  const bool mtp_readable = unreadable_mtp_format(dir).empty();  // an unreadable head is left out of the load, so of the plan
   const double share = c.experts ? double(c.top_k) / c.experts : 1.0;
   // Q2_0 routed experts are streamed (Qwen4Exp::init_store; NI_EXPERT_STORE=off keeps them resident): counted apart,
   // the weights holding the smallest store (3 layers' experts) in their place
@@ -2065,7 +2134,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
       if (!split_holds(name, lo, hi)) continue;
       const size_t al = (b + 255) / 256 * 256;
       if (is_mtp(name)) {
-        if (!getenv("NI_NO_MTP")) m.mtp += al;
+        if (!getenv("NI_NO_MTP") && mtp_readable) m.mtp += al;
         continue;
       }
       if (stream && is_trunk_expert(name)) m.streamed += b;

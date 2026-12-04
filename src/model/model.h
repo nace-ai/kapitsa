@@ -92,6 +92,7 @@ struct KvRows {
   Buffer buf;
   int heads = 0;
   size_t row_bytes = 0;
+  uint32_t pos_div = 1;  // >1 for position-compressed caches (1 row per pos_div positions, cap = cap / pos_div + 1)
 };
 
 struct SamplingParams {
@@ -220,6 +221,8 @@ class Model {
   virtual void disk_state(const Seq& s, const Checkpoint* c, std::vector<Buffer>& out) const {
     (void)s, (void)c, (void)out;
   }
+  // Called after disk_restore populates s: drop host-side bookkeeping from s's prior conversation
+  virtual void disk_restored(Seq& s) { (void)s; }
 
   // ---- images ----
   // The positions of a prompt of n rows whose images sit at `spans`, kept in s for every pass that follows (prefill,
