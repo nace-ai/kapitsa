@@ -10,13 +10,13 @@
   <img alt="Qwen 4 runs on Kapitsa: Qwen4-35B-A3B, a mixture-of-experts model with 35B parameters, 3B of them active per token, image input, Apache 2.0." src="docs/assets/qwen4-banner-light.svg">
 </picture>
 
-**Qwen 4 runs on Kapitsa.** Qwen released [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on 3 December 2026: 35B parameters, 3B of them active per token, image input and an Apache 2.0 license. Start it on your Mac:
+**Qwen 4 (35B-A3B): 128 tok/s writing, about 2,000 tok/s reading** on an M5 Pro with 48 GB RAM. [MLX 4-bit and speed details](https://huggingface.co/nace-ai/Qwen4-35B-A3B-MLX-4bit#speed).
 
 ```bash
 kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit
 ```
 
-**128 tok/s writing, about 2,000 tok/s reading** on an M5 Pro with 48 GB RAM. [MLX 4-bit and measured speed](https://huggingface.co/nace-ai/Qwen4-35B-A3B-MLX-4bit#speed). Measured on Kapitsa 0.2.41 with the Qwen 4 chat fix.
+<sub>Kapitsa 0.2.41 with the Qwen 4 chat fix.</sub>
 <!-- k396:banner:end -->
 
 Kapitsa is an inference engine for Apple silicon that runs Qwen, Nemotron and Recursive's Flint models locally, built for coding agents. It starts opencode, Claude Code, Codex, Pi, Hermes, aider or Goose on a local model, and serves OpenAI and Anthropic APIs.
