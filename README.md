@@ -348,7 +348,7 @@ The catalog models measured on each Mac, against the engines that run them: one 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Qwen3.5-4B** · `4b`<br><sub>dense · 4-bit, 4.6 GB</sub> | 🟩 401 / **97**<br><sub>KFlash</sub> | 286 / 62<br><sub>MTP · 26.10.2</sub> | 281 / 55<br><sub>MTP · 0.7.1rc1</sub> | 298 / 55<br><sub>MTP · 0.40.6</sub> | 305 / 42<br><sub>MTP · 2.12.2</sub> | 308 / 46<br><sub>mlx-lm 0.32.2</sub> | 315 / 38<br><sub>MTP · b11669</sub> | 308 / 47<br><sub>MLX runtime 1.13.1</sub> |
 | **Qwen3.5-9B** · `9b`<br><sub>dense · legacy 4-bit pack, 9.0 GB</sub> | 🟩 217 / **57**<br><sub>KFlash</sub> | 159 / 37<br><sub>MTP · 26.10.2</sub> | — | — | — | 170 / 30<br><sub>mlx-lm 0.32.2</sub> | — | — |
-| **Qwen3.6-35B-A3B** · `35b:16gb`<br><sub>MoE, 3B active · 2-bit experts (unsloth's GGUF), 10.8 GB</sub> | 🟩 462 / **52**<br><sub>KFlash</sub> | × | × | — | × | × | 38<br><sub>b11669</sub> | — |
+| **Qwen3.6-35B-A3B** · `35b:16gb`<br><sub>MoE, 3B active · 2-bit experts (GGUF), 10.8 GB</sub> | 🟩 462 / **52**<br><sub>KFlash</sub> | × | × | — | × | × | 38<br><sub>b11669</sub> | — |
 | **Nemotron Dory1.0 4B** · `dory`<br><sub>looped dense · NVFP4, 3.2 GB</sub> | 🟩 **39**<br><sub>KFlash</sub> | × | × | × | × | 30<br><sub>mlx-lm 0.32.3.dev3</sub> | 4<br><sub>b11551</sub> | × |
 | **Nemotron 3 Nano 4B** · `nano-4b`<br><sub>hybrid Mamba-2 · FP8, 5.3 GB</sub> | 🟩 **37**<br><sub>KFlash</sub> | — | — | — | — | 21<br><sub>BF16, version not recorded</sub> | 28<br><sub>Q4_K_M, b11669</sub> | — |
 | **Nemotron Nano 9B v2** · `nano-9b`<br><sub>hybrid Mamba-2 · NVFP4, 7.9 GB</sub> | 🟩 **25**<br><sub>KFlash</sub> | — | — | — | — | 18<br><sub>mlx-lm 0.32.2</sub> | 14<br><sub>Q4_K_M, version not recorded</sub> | — |
@@ -357,7 +357,7 @@ The catalog models measured on each Mac, against the engines that run them: one 
 
 | Model | <mark>**Kapitsa**</mark> | <sub>llama.cpp</sub> |
 | --- | ---: | ---: |
-| **Recursive Flint 40B-A2.5B** · `flint:16gb`<br><sub>MoE, 2.5B active · 2-bit experts (unsloth's GGUF), 11.9 GB</sub> | 🟩 414 / **61**<br><sub>KFlash</sub> | 43<br><sub>d772569</sub> |
+| **Recursive Flint 40B-A2.5B** · `flint:16gb`<br><sub>MoE, 2.5B active · 2-bit experts (GGUF), 11.9 GB</sub> | 🟩 414 / **61**<br><sub>KFlash</sub> | 43<br><sub>d772569</sub> |
 
 </details>
 

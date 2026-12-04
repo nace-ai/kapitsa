@@ -358,13 +358,13 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
             .revision = "04bbe07c3ed2d93cbf832f523fea344bca1d0fcf",
             .companions = {mtp35(), dflash35()},
             .download_gb = 71.88},
-           // a 16 GB Mac's: unsloth's UD-IQ2_XXS GGUF imported (11.0 GB of weights in a 12.2 GB budget; M1 Pro 16 GB:
+           // a 16 GB Mac's: a community UD-IQ2_XXS GGUF imported (11.0 GB of weights in a 12.2 GB budget; M1 Pro 16 GB:
            // 52.6 tok/s), its routed experts read in the file's own blocks. No MTP head in the file, and a drafter
            // would not fit beside it: plain decoding. Text only (the file has no vision tower).
            {.name = "16gb",
             .quant = "IQ2_XXS / IQ2_S / IQ3_S routed experts (as stored), 6-bit attention and DeltaNet, 8-bit shared "
                      "experts, 4-bit embedding / head",
-            .label = "2-bit experts (unsloth UD-IQ2_XXS GGUF)",
+            .label = "2-bit experts (UD-IQ2_XXS GGUF)",
             .repo = "unsloth/Qwen3.6-35B-A3B-GGUF",
             .revision = "a483e9e6cbd595906af30beda3187c2663a1118c",
             .gguf = {.path = "Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf",
@@ -542,12 +542,12 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
             .revision = "3b93f9053b530488405ae9fca51d4900d6ce21f0",
             .companions = {},
             .download_gb = 22.58},
-           // a 16 GB Mac's: unsloth's UD-IQ2_XXS GGUF imported (11.73 GB of weights: one slot, 448-row prefill chunks and
+           // a 16 GB Mac's: a community UD-IQ2_XXS GGUF imported (11.73 GB of weights: one slot, 448-row prefill chunks and
            // an 8K default context in a 16 GB Mac's 12.2 GB budget), its routed experts read in the file's own blocks
            {.name = "16gb",
             .quant = "IQ1_S / IQ2_XXS / IQ2_S / IQ3_XXS routed experts (as stored), 4-bit group 64 attention and shared "
                      "expert, 3-bit embedding, 6-bit head, bf16 router",
-            .label = "2-bit experts (unsloth UD-IQ2_XXS GGUF)",
+            .label = "2-bit experts (UD-IQ2_XXS GGUF)",
             .repo = "unsloth/flint-GGUF",
             .revision = "20468edfc38ab43d6914cc88b08cbecb05d0fc62",
             .gguf = {.path = "flint-UD-IQ2_XXS.gguf",
