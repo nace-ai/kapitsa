@@ -3017,7 +3017,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     const size_t k = strlen(t);
     return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
   };
-  const bool think = ends_with("<think>\n") || ends_with("<think:opensource>");  // (Hy4-flash: no newline)
+  const bool think = ends_with("<think>\n") || ends_with("<think>") || ends_with("<think:opensource>");  // (Qwen4, Hy4-flash: no newline)
   res.thinking_level = request_thinking_level(r, think);
   // Structured output: the grammar's matcher on this model's vocabulary (the vocabulary's trie is built by the first
   // such request, here, before the GPU turn). The grammar holds the reply from its first token, or after </think>.

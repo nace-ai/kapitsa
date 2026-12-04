@@ -2866,6 +2866,45 @@ inline std::shared_ptr<Context> Context::builtins() {
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
       return items;
   }));
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive", "attribute" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & items = args.at("value");
+      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool reverse = args.get<bool>("reverse", false);
+      const bool case_sensitive = args.get<bool>("case_sensitive", false);
+      std::string attr;
+      if (args.contains("attribute") && !args.at("attribute").is_null()) attr = args.at("attribute").get<std::string>();
+      auto extract = [&](const Value & item) -> Value {
+        if (attr.empty()) return item;
+        Value cur = item;
+        size_t pos = 0;
+        while (pos < attr.size()) {
+          size_t dot = attr.find('.', pos);
+          std::string part = dot == std::string::npos ? attr.substr(pos) : attr.substr(pos, dot - pos);
+          if (cur.is_object() && cur.contains(part)) cur = cur.at(part);
+          else if (cur.is_array()) cur = cur.at(std::stoll(part));
+          else return Value();
+          if (dot == std::string::npos) break;
+          pos = dot + 1;
+        }
+        return cur;
+      };
+      std::vector<Value> sorted;
+      sorted.reserve(items.size());
+      for (size_t i = 0, n = items.size(); i < n; ++i) sorted.push_back(items.at(i));
+      std::stable_sort(sorted.begin(), sorted.end(), [&](const Value & a, const Value & b) {
+        Value ka = extract(a), kb = extract(b);
+        if (!case_sensitive && ka.is_string() && kb.is_string()) {
+          auto sa = ka.get<std::string>(), sb = kb.get<std::string>();
+          std::transform(sa.begin(), sa.end(), sa.begin(), ::tolower);
+          std::transform(sb.begin(), sb.end(), sb.begin(), ::tolower);
+          return reverse ? (sb < sa) : (sa < sb);
+        }
+        return reverse ? (kb < ka) : (ka < kb);
+      });
+      auto res = Value::array();
+      for (auto & v : sorted) res.push_back(v);
+      return res;
+  }));
   globals.set("in", simple_function("in", { "item", "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return in(args.at("item"), args.at("items"));
   }));
