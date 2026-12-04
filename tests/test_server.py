@@ -1060,11 +1060,11 @@ def cli_checks(kapitsa):
     q4 = os.path.join(home, "qwen4-moe")
     os.makedirs(q4)
     with open(os.path.join(q4, "config.json"), "w") as f:
-        json.dump({"model_type": "qwen4_moe", "text_config": dict(
-            fn_text, model_type="qwen4_moe_text", hidden_size=5120, ple_embedding_mode="per_token", gr_dtype="fp8")}, f)
+        json.dump({"model_type": "qwen4_unlisted", "text_config": dict(
+            fn_text, model_type="qwen4_unlisted_text", hidden_size=5120, ple_embedding_mode="per_token", gr_dtype="fp8")}, f)
     rc, _, err = run("serve", "--model", q4, "--port", str(gemma_port))
     check("cli: serve refuses a new Qwen 4 model_type, saying what differs from qwen4_exp",
-          rc == 2 and "is a qwen4_moe model (Qwen 4)" in err and "hidden_size 5120" in err and
+          rc == 2 and "is a qwen4_unlisted model (Qwen 4)" in err and "hidden_size 5120" in err and
           "ple_embedding_mode per_token" in err and "does not have: gr_dtype" in err and "terminating" not in err, err)
     # YaRN is not applied (Sushi's Flash-Next pack asks for it and runs unscaled, as before), so it does not refuse a
     # qwen4_exp config; it is named beside what does
