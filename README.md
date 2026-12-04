@@ -12,9 +12,8 @@
 
 **Qwen 4 runs on Kapitsa.** Qwen released [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on 3 December 2026: 35B parameters, 3B of them active per token, image input and an Apache 2.0 license. Start it on your Mac:
 
-<!-- k396 PLACEHOLDER: replace PLACEHOLDER_QWEN4_REPO_ID (here and in What's new) with the public repo id before merge. -->
 ```bash
-kapitsa serve --model PLACEHOLDER_QWEN4_REPO_ID
+kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit
 ```
 
 <!-- k396:speed-slot: the measured speed row goes here (decode and prefill tok/s, the Mac, the commit, a link to its bench/results folder). Empty until a row is measured; no speed, "first", "fastest" or comparison before then. -->
@@ -44,7 +43,7 @@ kapitsa opencode --model 35b    # also: claude, codex, pi
 ## 🔥 What's new
 
 <!-- k396:whatsnew:begin -->
-- [2026/12] 🚀 **Qwen 4 runs on Kapitsa**: Qwen4-35B-A3B, 35B parameters with 3B active per token and image input, under Apache 2.0 (`kapitsa serve --model PLACEHOLDER_QWEN4_REPO_ID`).
+- [2026/12] 🚀 **Qwen 4 runs on Kapitsa**: Qwen4-35B-A3B, 35B parameters with 3B active per token and image input, under Apache 2.0 (`kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit`).
 <!-- k396:whatsnew:end -->
 - [2026/11] 🐉 **Tencent's Hy4-flash runs on a 128 GB M5 Max at 36 tok/s, and still 35 tok/s at 32K context**: mlx-lm runs out of memory on the same 4-bit weights on that Mac, and on the 3.1-bit pack it decodes at 21 tok/s short and 4.4 at 32K; prefill 970 tok/s with `--profile fast` (`kapitsa serve --model hy4`, or `kapitsa opencode --model hy4`; [numbers](bench/results/2026-11-20-m5-max-hy4/README.md#against-mlx-lm), [how](docs/usage.md#other-models)).
 - [2026/11] 🎯 **Nace quants now cover Qwen, Hy4, Inkling and DeepSeek, led by Hy4-flash's lowest measured KL at 122.58 GB or smaller** ([downloads and results](#nace-quants)).
