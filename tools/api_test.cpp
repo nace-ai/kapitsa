@@ -2538,6 +2538,18 @@ void drafter_report_unit() {
 // A folder whose config.json is an architecture Kapitsa does not run is refused by unsupported_model(), the function
 // the engine's constructor, model_plan and `kapitsa serve|bench|doctor` all refuse with (issue 447: Gemma 4 fell
 // through to the Qwen3.5 loader and aborted in nlohmann instead of a message). CPU only: config.json files, no model.
+// A prompt ending in the think tag, with or without a newline, starts the reply inside the reasoning (Qwen 4's template
+// ends it with "<think>" and no newline); effort "off" (`<think></think>`), a closed block and text after the tag do not.
+void prompt_opens_thinking_unit() {
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>"), "thinking: a prompt ending in <think> (Qwen 4, Hy4-flash) opens it");
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>\n"), "thinking: a prompt ending in <think> and a newline opens it");
+  check(prompt_opens_thinking("x<think:opensource>"), "thinking: <think:opensource> opens it");
+  check(!prompt_opens_thinking("<|im_start|>assistant\n<think></think>"), "thinking: <think></think> (effort off) does not");
+  check(!prompt_opens_thinking("<think>\n\n</think>\n\n"), "thinking: a closed block does not");
+  check(!prompt_opens_thinking("<think>x"), "thinking: text after the tag does not");
+  check(!prompt_opens_thinking(""), "thinking: an empty prompt does not");
+}
+
 void unsupported_model_unit() {
   char tmpl[] = "/tmp/kap-api-unsupported-XXXXXX";
   const char* root = mkdtemp(tmpl);
@@ -4152,6 +4164,7 @@ int main(int argc, char** argv) {
   disk_retry_wiring_unit();
   history_gate_unit();
   kflash_lookup_unit();
+  prompt_opens_thinking_unit();
   unsupported_model_unit();
   clover_unit();
   inkling2_unit();

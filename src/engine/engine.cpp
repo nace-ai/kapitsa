@@ -948,6 +948,17 @@ std::string unsupported_model(const std::string& model_dir) {
          runs;
 }
 
+// Whether a rendered prompt ends inside the reasoning, so the reply starts as reasoning: Qwen3.x end it with "<think>\n";
+// Hy4-flash and Qwen 4 with "<think>" and no newline. Qwen 4's effort "off" renders "<think></think>", which ends otherwise.
+// (Gnana Sreekar Reddybathuni's #1489 has the same line.)
+bool prompt_opens_thinking(const std::string& text) {
+  const auto ends_with = [&](const char* t) {
+    const size_t k = strlen(t);
+    return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
+  };
+  return ends_with("<think>\n") || ends_with("<think:opensource>") || ends_with("<think>");
+}
+
 MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
   // kept per process: a model's headers do not change while it is planned, and the largest take most of a second to
   // read (Super-VL's), which the picker, `kapitsa doctor` and default_context would otherwise pay on every plan.
@@ -3013,11 +3024,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     return res;
   }
   // the reply starts inside the reasoning (the prompt ends with the think tag)
-  auto ends_with = [&](const char* t) {
-    const size_t k = strlen(t);
-    return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
-  };
-  const bool think = ends_with("<think>\n") || ends_with("<think:opensource>");  // (Hy4-flash: no newline)
+  const bool think = prompt_opens_thinking(text);
   res.thinking_level = request_thinking_level(r, think);
   // Structured output: the grammar's matcher on this model's vocabulary (the vocabulary's trie is built by the first
   // such request, here, before the GPU turn). The grammar holds the reply from its first token, or after </think>.
