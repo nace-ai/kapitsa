@@ -23,6 +23,7 @@
 #include "engine/disk_saved.h"
 #include "engine/engine.h"
 #include "model/qwen35.h"
+#include "model/qwen4_exp.h"
 #include "engine/history_gate.h"
 #include "engine/think_control.h"
 #include "engine/reasoning_memory.h"
@@ -2653,6 +2654,33 @@ void unsupported_model_unit() {
     check(mtp("mtpmode", "{\"group_size\": 64, \"bits\": 4, \"mtp.fc\": {\"mode\": \"nvfp4\", \"bits\": 4, \"group_size\": 16}}").find("\"nvfp4\" mode") != std::string::npos,
           "mtp warning: a head module in a mode with no loader is named too");
     check(unreadable_mtp_format(folder("mtpnone", "{\"model_type\": \"qwen4_moe\"}")).empty(), "mtp warning: a config with no quantization has nothing to warn about");
+  }
+  // The memory plan and the weight filters ask the same question as the warning: an unreadable head is not planned, so a Mac
+  // that fits the trunk is not refused for the head's bytes (NI_NO_MTP, the user's own choice, leaves it out silently).
+  // A header-only safetensors file: the plan reads headers, never weights.
+  {
+    const std::string cfg = R"CFG({"architectures":["Qwen4MoeForConditionalGeneration"],"image_token_id":248056,"language_model_only":false,"model_type":"qwen4_moe","text_config":{"attention_bias":false,"attention_dropout":0.0,"bos_token_id":248044,"dtype":"bfloat16","eos_token_id":248044,"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"head_dim":256,"heads_per_ngram":8,"hidden_act":"silu","hidden_size":2048,"indexer_budget":2048,"indexer_compress_ratio":4,"indexer_head_dim":128,"indexer_kv_heads":1,"indexer_n_heads":4,"initializer_range":0.02,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention"],"linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_value_head_dim":128,"make_ngram_vocab_size_divisible_by":512,"mamba_ssm_dtype":"float32","max_position_embeddings":1048576,"model_type":"qwen4_moe_text","moe_intermediate_size":512,"mtp":{"hybrid":true,"layer_types":["full_attention"],"mtp_use_hidden_state_from_layer":null,"num_hidden_layers":1,"rope_theta":10000000},"mtp_num_hidden_layers":1,"mtp_use_dedicated_embeddings":false,"ngram_size":3,"ngram_vocab_size_base":10000000,"num_attention_heads":16,"num_experts":256,"num_experts_per_tok":8,"num_hidden_layers":40,"num_key_value_heads":2,"output_gate_type":"sigmoid","output_router_logits":false,"pad_token_id":null,"partial_rotary_factor":0.25,"ple_conv_kernel_size":4,"ple_embed_dim":2048,"ple_layer_ids":[2],"rms_norm_eps":1e-06,"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"partial_rotary_factor":0.25,"rope_theta":10000000,"rope_type":"default"},"router_aux_loss_coef":0.001,"shared_expert_intermediate_size":512,"split_ngram_parts":128,"tie_word_embeddings":false,"use_cache":true,"vocab_size":248320,"ple_storage":{"manifest":"ple_manifest.json","cache_rows":0}},"tie_word_embeddings":false,"transformers_version":"5.26.0.dev0","video_token_id":248057,"vision_config":{"deepstack_visual_indexes":[],"depth":27,"hidden_act":"gelu_pytorch_tanh","hidden_size":1152,"in_channels":3,"initializer_range":0.02,"intermediate_size":4304,"model_type":"qwen4_moe_vision","num_heads":16,"num_position_embeddings":2304,"out_hidden_size":2048,"patch_size":16,"spatial_merge_size":2,"temporal_patch_size":2},"vision_end_token_id":248054,"vision_start_token_id":248053})CFG";
+    const auto plan_mtp = [&](const std::string& name, const std::string& q) {
+      const std::string dir = folder(name, cfg.substr(0, cfg.size() - 1) + ",\"quantization\":" + q + "}");
+      const std::string hdr =
+          R"({"language_model.model.layers.0.self_attn.q_proj.weight":{"dtype":"U32","shape":[1],"data_offsets":[0,4096]},)"
+          R"("mtp.layers.0.mlp.gate.weight":{"dtype":"U32","shape":[1],"data_offsets":[4096,8192]}})";
+      if (FILE* f = fopen((dir + "/model.safetensors").c_str(), "wb")) {
+        const uint64_t n = hdr.size();
+        fwrite(&n, 8, 1, f);
+        fwrite(hdr.data(), 1, hdr.size(), f);
+        fclose(f);
+      }
+      return Qwen4Exp::plan(dir).mtp;
+    };
+    const std::string g64 = "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\"}";
+    const std::string g128 = "{\"group_size\":64,\"bits\":4,\"mode\":\"affine\",\"mtp.layers.0.mlp.gate\":{\"group_size\":128,\"bits\":4}}";
+    unsetenv("NI_NO_MTP");
+    check(plan_mtp("planmtp", g64) == 4096, "mtp plan: a readable head's tensors are planned");
+    check(plan_mtp("planmtp128", g128) == 0, "mtp plan: a head in 4-bit group 128 is not planned (it is not loaded either)");
+    setenv("NI_NO_MTP", "1", 1);
+    check(plan_mtp("planmtpoff", g64) == 0, "mtp plan: NI_NO_MTP leaves the head out of the plan");
+    unsetenv("NI_NO_MTP");
   }
   // a mode with no loader is refused too, whatever its bits and group size: mxfp4 4-bit group 32 is a "supported" shape
   // for affine, and would have been read in full before qlin refused it
