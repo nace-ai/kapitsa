@@ -317,7 +317,7 @@ session replays a trace's own messages, so a later run would otherwise read what
 The official release (`llama-<build>-bin-macos-arm64.tar.gz` from github.com/ggml-org/llama.cpp/releases) or
 `brew install llama.cpp`; set `LLAMA_SERVER` unless `llama-server` is on PATH. Four configs per model: plain and MTP
 with `--spec-draft-n-max` 1, 2 and 3 (the MTP head is inside the GGUF; for the 4B it is the Ollama tag's separate
-draft GGUF, passed with `-md`, and n-max 6, unsloth's recommendation for this model, is a fifth config). Settings:
+draft GGUF, passed with `-md`, and n-max 6, the GGUF model card's recommendation for this model, is a fifth config). Settings:
 `-c 32768 -np 1 -ngl 999 -fa on -b 2048 -ub 2048 -lm none --jinja`, the official Qwen chat template from the MLX
 folder (Ollama's GGUFs carry none), `--min-p 0`. `-lm none` loads the weights instead of mapping them, so they count
 in the memory column like everyone else's. `flag_check` maps flags a newer llama-server renamed;
