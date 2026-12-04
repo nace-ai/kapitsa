@@ -48,6 +48,16 @@ std::string gb(double g) {
   return b;
 }
 
+std::string ssd_bytes(uint64_t bytes) {
+  char b[32];
+  constexpr uint64_t kGiB = uint64_t(1) << 30;
+  if (bytes >= kGiB / 10) snprintf(b, sizeof b, "%.1f GiB", double(bytes) / double(kGiB));
+  else if (bytes >= (uint64_t(1) << 20)) snprintf(b, sizeof b, "%.0f MiB", double(bytes) / double(1 << 20));
+  else if (bytes > 0) snprintf(b, sizeof b, "%.0f KiB", std::ceil(double(bytes) / 1024.0));
+  else return "0 MiB";
+  return b;
+}
+
 // The model `kapitsa serve` starts on this Mac (best_model), from what is on this Mac alone: nullptr when finding it
 // would need the network (a model's plan not fetched yet) or when none fits, so that the screen shows no ★ rather
 // than a guess.
@@ -707,6 +717,34 @@ void ready(const Ready& r) {
     if (r.context_fit > 0 && r.context_fit < r.context) c += dim(" (" + count(r.context_fit) + " fit in memory)");
     row("Context", c);
   }
+  if (r.disk_shown) {
+    const int room = std::max(16, inner - 11);
+    auto wrap_dim = [&](const std::string& k, const std::string& plain) {
+      const auto ls = wrap(plain, room);
+      if (ls.empty()) row(k, "");
+      for (size_t i = 0; i < ls.size(); ++i) row(i == 0 ? k : "", dim(ls[i]));
+    };
+    if (!r.disk_on) {
+      wrap_dim("Disk cache", r.disk_note.empty() ? "off" : r.disk_note);
+    } else if (r.disk_opening) {
+      wrap_dim("Disk cache", "opening" + (r.disk_limit > 0 ? " (up to " + ssd_bytes(r.disk_limit) + ")" : std::string()));
+    } else if (r.disk_ready) {
+      if (r.disk_entries == 0) {
+        row("Disk cache", "0 MiB on SSD " + dim("(empty · max " + ssd_bytes(r.disk_limit) + ")"));
+      } else {
+        const std::string meta = std::to_string(r.disk_entries) + (r.disk_entries == 1 ? " conversation" : " conversations");
+        const std::string head = ssd_bytes(r.disk_bytes) + " on SSD " + dim("(" + meta + ")");
+        const std::string cap = "max " + ssd_bytes(r.disk_limit);
+        const std::string one = head + dim(" · " + cap);
+        if (width(one) <= room) {
+          row("Disk cache", one);
+        } else {
+          row("Disk cache", head);
+          row("", dim(cap));
+        }
+      }
+    }
+  }
   addresses(rows, r.base, r.net, r.api_key_note);
   std::vector<std::string> o;
   o.push_back("");
@@ -1036,6 +1074,11 @@ void done(const std::shared_ptr<Meter>& m, const ChatResult& r) {
   else if (fin == "cancelled") fin = warn("cancelled");
   else if (fin == "error") fin = red("error") + (r.error.empty() ? "" : dim(" " + r.error));
   if (!r.thinking_level.empty()) fin += dim("  thinking: " + r.thinking_level);
+  if (r.cached_from_disk && r.cached_tokens > 0) {
+    std::string tag = "ssd";
+    if (r.cached_disk_bytes > 0) tag += " (" + ssd_bytes(r.cached_disk_bytes) + ")";
+    fin += dim("  " + tag);
+  }
   if (m->images > 0) fin += dim("  " + std::to_string(m->images) + (m->images == 1 ? " image" : " images"));
   const Cols c = cols_now();
   std::string l = "  ";

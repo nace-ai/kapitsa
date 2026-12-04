@@ -2198,6 +2198,23 @@ int ni::server::run_service(Options o) {
     card.context = model_mgr->current_context_length();
     card.context_fit = model_mgr->current_context_fit();
     card.slots = model_mgr->current_slots();  // as the engine started (auto_slots when --slots is not given)
+    if (const auto eng = model_mgr->current_engine()) {
+      if (eng->splash_mode()) {
+        card.disk_shown = true;
+        card.disk_on = false;
+        card.disk_note = "off (Splash mode)";
+      } else {
+        const Engine::DiskStartup ds = eng->disk_startup();
+        card.disk_shown = true;
+        card.disk_on = ds.enabled;
+        card.disk_ready = ds.ready;
+        card.disk_opening = ds.opening;
+        card.disk_note = ds.note;
+        card.disk_entries = ds.entries;
+        card.disk_bytes = ds.bytes;
+        card.disk_limit = ds.limit;
+      }
+    }
     card.net = net;
     ui::ready(card);
   } else {

@@ -1545,6 +1545,7 @@ void Engine::drop_slot(Slot& slot) {
   ++slot.gen;  // an idle history prefill for it gives up
   slot.fills.clear();
   slot.live_ok = false;
+  slot.disk_read_bytes = 0;
   slot.disk_version = ++slot.version;  // (nothing left to save)
 }
 
@@ -3310,6 +3311,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   for (auto& c : slot.ckpts)
     if (c.pos > start) c.pos = -1;
   res.cached_tokens = start;
+  res.cached_from_disk = from_disk && start > 0;
+  res.cached_disk_bytes = res.cached_from_disk ? slot.disk_read_bytes : 0;
   if (start > 0) {  // (view(): which cache the reused positions came from)
     (from_disk ? ssd_hits_ : ram_hits_).fetch_add(1, std::memory_order_relaxed);
     (from_disk ? ssd_hit_tokens_ : ram_hit_tokens_).fetch_add(uint64_t(start), std::memory_order_relaxed);

@@ -56,6 +56,10 @@ struct Ready {
   std::string model, quant, base, api_key_note, log;
   size_t budget = 0, used = 0;
   int context = 0, context_fit = 0, slots = 0;
+  bool disk_shown = false, disk_on = false, disk_ready = false, disk_opening = false;
+  std::string disk_note;
+  size_t disk_entries = 0;
+  uint64_t disk_bytes = 0, disk_limit = 0;
   Network net;
 };
 // The card once the server listens
