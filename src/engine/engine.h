@@ -264,8 +264,8 @@ int default_context(const std::string& model_dir, const EngineOptions& opt, size
 struct ChatRequest;
 // The model's chat template: <dir>/chat_template.jinja, else tokenizer_config.json's chat_template ("" if none)
 std::string chat_template_source(const std::string& model_dir);
-std::string chat_template_sort_rewritten(const std::string& src);  // `set NS.V = NS.V | sort(attribute='K')` as a stable loop
-std::string chat_template_sort_left(const std::string& src);        // the first line still using `| sort`, or ""
+std::string chat_template_sort_rewritten(const std::string& src);  // Qwen4's `set NS.V = NS.V | sort(attribute='position')` tag as a stable loop
+std::string chat_template_sort_left(const std::string& src);        // the first line with a `| sort` in a real tag, or ""
 // A request's prompt by a chat template (Engine::render; CPU only, no model needed: tools/api_test checks it).
 // `images`: image parts render as images (their data left out; the engine puts the images' rows in place), else image
 // and video parts become a short note. `native`: the template renders every role and tool call itself (Flint's), so

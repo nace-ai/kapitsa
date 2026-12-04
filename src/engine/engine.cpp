@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <vector>
 #include <chrono>
 #include <climits>
 #include <cstring>
@@ -484,7 +485,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     src = chat_template_source(opts_.model_dir);
     if (src.empty()) fatal("no chat template in %s", opts_.model_dir.c_str());
     if (const std::string bad = chat_template_sort_left(src); !bad.empty())
-      fatal("%s: the chat template uses minja's missing `sort` filter in a form Kapitsa cannot rewrite (only `{%% set NS.V = NS.V | sort(attribute='K') %%}` is): %s",
+      fatal("%s: the chat template uses minja's missing `sort` filter in a form Kapitsa cannot rewrite (only `{%% set NS.V = NS.V | sort(attribute='position') %%}` is): %s",
             opts_.model_dir.c_str(), bad.c_str());
     if (flint_) src = flint_template(src);
     tmpl_ = std::make_unique<minja::chat_template>(src, flint_ ? "<|begin_of_text|>" : "",
@@ -2306,72 +2307,23 @@ void default_preserve_thinking(ChatRequest& r, bool enabled) {
 
 void Engine::default_template_kwargs(ChatRequest& r) const { default_preserve_thinking(r, preserve_thinking_default_); }
 
-// minja has no `sort` filter. Templates use it on a namespace's list: Qwen4's orders a run of tool results by the position
-// of their call with `{%- set order.pending = order.pending | sort(attribute='position') -%}`, and every request failed
-// on it ("Value is not callable"). That form, `{% set NS.VAR = NS.VAR | sort(attribute='PATH') %}` (any names, either
-// quote, any spacing, a dotted PATH, the tag's whitespace dashes kept), becomes a stable insertion sort in the same
-// tags: each item goes before the first kept item with a larger key, so ties keep their input order, as Jinja's does.
-std::string chat_template_sort_rewritten(const std::string& src_in) {
-  static const std::regex srt(
-      R"RX(\{%(-?)\s*set\s+(\w+)\.(\w+)\s*=\s*\2\.\3\s*\|\s*sort\(\s*attribute\s*=\s*(?:'([\w.]+)'|"([\w.]+)")\s*\)\s*(-?)%\})RX");
-  std::string out;
-  auto it = std::sregex_iterator(src_in.begin(), src_in.end(), srt), end = std::sregex_iterator();
-  size_t last = 0;
-  for (; it != end; ++it) {
-    const std::smatch& m = *it;
-    const std::string ns = m[2], var = m[3], path = m[4].matched ? m[4].str() : m[5].str();
-    std::string acc;  // ['a']['b'] for the path a.b
-    for (size_t at = 0; at <= path.size();) {
-      const size_t dot = path.find('.', at);
-      const std::string part = path.substr(at, dot == std::string::npos ? std::string::npos : dot - at);
-      acc += "['" + part + "']";
-      if (dot == std::string::npos) break;
-      at = dot + 1;
-    }
-    const std::string a = ns + "." + var;
-    // Jinja's sort is case-insensitive by default: a string key compares lowercased, any other key as it is
-    const auto key = [&](const char* who) {
-      const std::string x = std::string(who) + acc;
-      return "(" + x + " | lower if " + x + " is string else " + x + ")";
-    };
-    // the namespaces are named after the list so two sorts in one template do not share state
-    const std::string srt_ns = "srt_" + ns + "_" + var, ins_ns = "ins_" + ns + "_" + var;
-    const std::string loop =
-        "{%" + m[1].str() + " set " + srt_ns + " = namespace(out=[]) -%}"
-        "{%- for item in " + a + " -%}"
-        "{%- set " + ins_ns + " = namespace(done=false, res=[]) -%}"
-        "{%- for kept in " + srt_ns + ".out -%}"
-        "{%- if not " + ins_ns + ".done and " + key("item") + " < " + key("kept") + " -%}"
-        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- set " + ins_ns + ".done = true -%}"
-        "{%- endif -%}"
-        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [kept] -%}"
-        "{%- endfor -%}"
-        "{%- if not " + ins_ns + ".done -%}{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- endif -%}"
-        "{%- set " + srt_ns + ".out = " + ins_ns + ".res -%}"
-        "{%- endfor -%}"
-        "{%- set " + a + " = " + srt_ns + ".out " + m[6].str() + "%}";
-    out.append(src_in, last, size_t(m.position(0)) - last);
-    out += loop;
-    last = size_t(m.position(0) + m.length(0));
-  }
-  if (last == 0) return src_in;
-  out.append(src_in, last, std::string::npos);
-  return out;
-}
+// minja has no `sort` filter, and Qwen4's template orders a run of tool results with one: `{%- set order.pending =
+// order.pending | sort(attribute='position') -%}`, where `position` is an integer (the call's place in the assistant
+// turn). Every chat request failed on it ("Value is not callable"). That one form, `{% set NS.V = NS.V |
+// sort(attribute='position') %}` as a real tag, becomes a stable insertion sort in the same tags: each item goes before
+// the first kept item with a larger position, so ties keep their input order, as Jinja's do. Nothing else is rewritten
+// and no other `sort` is supported: a string key would need Jinja's case folding, so chat_template_sort_left finds any
+// other `| sort` in a real tag and the engine refuses the model at load. The text is read as Jinja reads it: a
+// {# comment #}, a {% raw %} body and a string literal are text, never a tag.
+struct TemplateTag {
+  size_t begin, end;  // src[begin, end) from "{{" or "{%" through its closing "}}" or "%}"
+};
 
-// The first line of a template that still pipes through `sort` (minja cannot run it, and a request would fail on it
-// every time); "" when there is none. The engine refuses such a template at load.
-std::string chat_template_sort_left(const std::string& src) {
-  // Only a filter expression counts: inside a {{ }} or {% %} tag, outside its string literals. Comments {# #}, raw
-  // text between tags and string literals that merely contain "| sort" render fine in minja and pass.
+std::vector<TemplateTag> chat_template_tags(const std::string& src) {
+  static const std::regex endraw(R"(\{%-?\s*endraw\s*-?%\})");
+  static const std::regex raw(R"(\{%-?\s*raw\s*-?%\})");
+  std::vector<TemplateTag> tags;
   const size_t n = src.size();
-  const auto line_at = [&](size_t at) {
-    const size_t b = src.rfind('\n', at), e = src.find('\n', at);
-    const size_t from = b == std::string::npos ? 0 : b + 1;
-    std::string line = src.substr(from, e == std::string::npos ? std::string::npos : e - from);
-    const size_t f = line.find_first_not_of(" \t");
-    return f == std::string::npos ? line : line.substr(f);
-  };
   for (size_t i = 0; i < n;) {
     if (src.compare(i, 2, "{#") == 0) {
       const size_t e = src.find("#}", i + 2);
@@ -2380,23 +2332,82 @@ std::string chat_template_sort_left(const std::string& src) {
       const char close = src[i + 1] == '{' ? '}' : '%';
       size_t k = i + 2;
       while (k < n && !(src[k] == close && k + 1 < n && src[k + 1] == '}')) {
-        if (src[k] == '\'' || src[k] == '"') {  // a string literal: skip it
+        if (src[k] == '\'' || src[k] == '"') {  // a string literal: skip it whole
           const char q = src[k++];
           while (k < n && src[k] != q) k += src[k] == '\\' ? 2 : 1;
-          ++k;
-        } else if (src[k] == '|') {
-          size_t w = k + 1;
-          while (w < n && std::isspace(static_cast<unsigned char>(src[w]))) ++w;
-          if (src.compare(w, 4, "sort") == 0 && (w + 4 >= n || !(std::isalnum(static_cast<unsigned char>(src[w + 4])) || src[w + 4] == '_')))
-            return line_at(k);
-          ++k;
-        } else {
-          ++k;
         }
+        ++k;
       }
-      i = k + 2;
+      const size_t end = std::min(n, k + 2);
+      if (close == '%' && std::regex_match(src.begin() + long(i), src.begin() + long(end), raw)) {
+        std::smatch m;  // the body is text up to {% endraw %}
+        const auto from = src.begin() + long(end);
+        i = std::regex_search(from, src.end(), m, endraw) ? size_t(m.position(0) + m.length(0) + (from - src.begin())) : n;
+        continue;
+      }
+      tags.push_back({i, end});
+      i = end;
     } else {
       ++i;
+    }
+  }
+  return tags;
+}
+
+std::string chat_template_sort_rewritten(const std::string& src_in) {
+  static const std::regex srt(
+      R"RX(\{%(-?)\s*set\s+(\w+)\.(\w+)\s*=\s*\2\.\3\s*\|\s*sort\(\s*attribute\s*=\s*(?:'position'|"position")\s*\)\s*(-?)%\})RX");
+  std::string out;
+  size_t last = 0;
+  for (const TemplateTag& t : chat_template_tags(src_in)) {
+    const auto b = src_in.begin() + long(t.begin), e = src_in.begin() + long(t.end);
+    std::smatch m;
+    if (src_in[t.begin + 1] != '%' || !std::regex_match(b, e, m, srt)) continue;
+    const std::string a = m[2].str() + "." + m[3].str();
+    // the helper namespaces are named after the list, so two sorts in one template do not share state
+    const std::string srt_ns = "srt_" + m[2].str() + "_" + m[3].str(), ins_ns = "ins_" + m[2].str() + "_" + m[3].str();
+    const std::string loop =
+        "{%" + m[1].str() + " set " + srt_ns + " = namespace(out=[]) -%}"
+        "{%- for item in " + a + " -%}"
+        "{%- set " + ins_ns + " = namespace(done=false, res=[]) -%}"
+        "{%- for kept in " + srt_ns + ".out -%}"
+        "{%- if not " + ins_ns + ".done and item['position'] < kept['position'] -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- set " + ins_ns + ".done = true -%}"
+        "{%- endif -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [kept] -%}"
+        "{%- endfor -%}"
+        "{%- if not " + ins_ns + ".done -%}{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- endif -%}"
+        "{%- set " + srt_ns + ".out = " + ins_ns + ".res -%}"
+        "{%- endfor -%}"
+        "{%- set " + a + " = " + srt_ns + ".out " + m[4].str() + "%}";
+    out.append(src_in, last, t.begin - last);
+    out += loop;
+    last = t.end;
+  }
+  if (last == 0) return src_in;
+  out.append(src_in, last, std::string::npos);
+  return out;
+}
+
+// The first line of a template with a `| sort` filter in a real tag outside its string literals (minja cannot run it,
+// and a request would fail on it every time); "" when there is none. The engine refuses such a template at load.
+std::string chat_template_sort_left(const std::string& src) {
+  for (const TemplateTag& t : chat_template_tags(src)) {
+    for (size_t k = t.begin; k < t.end; ++k) {
+      if (src[k] == '\'' || src[k] == '"') {
+        const char q = src[k++];
+        while (k < t.end && src[k] != q) k += src[k] == '\\' ? 2 : 1;
+      } else if (src[k] == '|') {
+        size_t w = k + 1;
+        while (w < t.end && std::isspace(static_cast<unsigned char>(src[w]))) ++w;
+        if (src.compare(w, 4, "sort") == 0 &&
+            (w + 4 >= src.size() || !(std::isalnum(static_cast<unsigned char>(src[w + 4])) || src[w + 4] == '_'))) {
+          const size_t b = src.rfind('\n', k), e = src.find('\n', k), from = b == std::string::npos ? 0 : b + 1;
+          std::string line = src.substr(from, e == std::string::npos ? std::string::npos : e - from);
+          const size_t f = line.find_first_not_of(" \t");
+          return f == std::string::npos ? line : line.substr(f);
+        }
+      }
     }
   }
   return "";

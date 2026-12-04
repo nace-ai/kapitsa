@@ -3369,51 +3369,59 @@ void chat_template_qwen4_sort_unit() {
   rmdir(dir.c_str());
 }
 
-// chat_template_sort_rewritten beyond Qwen4's exact line: other names and quotes, a dotted path, whitespace dashes kept,
-// ties in input order, two sorts in one template; chat_template_sort_left names what it cannot rewrite.
+// chat_template_sort_rewritten rewrites one form only, as a real tag: `set NS.V = NS.V | sort(attribute='position')`
+// (other names, either quote, any spacing, the tag's whitespace dashes kept; stable, integer positions). Anything
+// that only prints that text stays verbatim, and chat_template_sort_left names every other `| sort` in a real tag.
 void chat_template_sort_variants_unit() {
   using J = nlohmann::json;
-  const auto render = [](const std::string& tpl) {
+  const auto render = [](const std::string& tpl, bool rewrite = true) {
     try {
       const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(J::object().dump())));
-      return minja::Parser::parse(chat_template_sort_rewritten(tpl), {false, false, false})->render(ctx);
+      return minja::Parser::parse(rewrite ? chat_template_sort_rewritten(tpl) : tpl, {false, false, false})->render(ctx);
     } catch (const std::exception& e) {
       return std::string("(error: ") + e.what() + ")";
     }
   };
-  const std::string decl = "{%- set st = namespace(l=[{'k': 2, 'v': 'a'}, {'k': 1, 'v': 'b'}, {'k': 2, 'v': 'c'}, {'k': 1, 'v': 'd'}]) -%}";
+  const std::string decl = "{%- set st = namespace(l=[{'position': 2, 'v': 'a'}, {'position': 1, 'v': 'b'}, {'position': 2, 'v': 'c'}, {'position': 1, 'v': 'd'}]) -%}";
   const std::string show = "{% for x in st.l %}{{ x.v }}{% endfor %}";
-  std::string out = render(decl + "{%- set st.l = st.l | sort(attribute='k') -%}" + show);
+  const std::string tag = "{% set st.l = st.l | sort(attribute='position') %}";
+  std::string out = render(decl + "{%- set st.l = st.l | sort(attribute='position') -%}" + show);
   check(out == "bdac", "sort rewrite: stable, ties in input order", out);
-  out = render(decl + "{% set st.l = st.l|sort(attribute=\"k\") %}" + show);
+  out = render(decl + "{% set st.l = st.l|sort(attribute=\"position\") %}" + show);
   check(out == "bdac", "sort rewrite: double quotes, no spaces, no dashes", out);
-  out = render("A\n{% set st = namespace(l=[{'k': 1}]) %}\nB{% set st.l = st.l | sort( attribute = 'k' ) %}\nC");
+  out = render("A\n{% set st = namespace(l=[{'position': 1}]) %}\nB{% set st.l = st.l | sort( attribute = 'position' ) %}\nC");
   check(out == "A\n\nB\nC", "sort rewrite: the tag's whitespace is kept when it has no dashes", out);
-  // Jinja's default is case-insensitive for strings, with ties kept; integers compare as integers (10 after 9)
-  out = render("{%- set c = namespace(l=[{'k': 'a', 'v': '1'}, {'k': 'B', 'v': '2'}, {'k': 'b', 'v': '3'}, {'k': 'A', 'v': '4'}]) -%}"
-               "{%- set c.l = c.l | sort(attribute='k') -%}{% for x in c.l %}{{ x.v }}{% endfor %}");
-  check(out == "1423", "sort rewrite: strings ignore case, ties keep their order (a B b A: 1 4 2 3)", out);
-  out = render("{%- set c = namespace(l=[{'k': 10, 'v': 'x'}, {'k': 9, 'v': 'y'}, {'k': 100, 'v': 'z'}]) -%}"
-               "{%- set c.l = c.l | sort(attribute='k') -%}{% for x in c.l %}{{ x.v }}{% endfor %}");
-  check(out == "yxz", "sort rewrite: integers compare as integers", out);
-  out = render("{%- set q = namespace(l=[{'a': {'b': 3}, 'v': 'x'}, {'a': {'b': 1}, 'v': 'y'}, {'a': {'b': 2}, 'v': 'z'}]) -%}"
-               "{%- set q.l = q.l | sort(attribute='a.b') -%}{% for x in q.l %}{{ x.v }}{% endfor %}");
-  check(out == "yzx", "sort rewrite: a dotted attribute path", out);
-  out = render("{%- set p = namespace(l=[{'k': 3, 'v': 'x'}, {'k': 1, 'v': 'y'}], m=[{'k': 2, 'v': 'u'}, {'k': 0, 'v': 'w'}]) -%}"
-               "{%- set p.l = p.l | sort(attribute='k') -%}{%- set p.m = p.m | sort(attribute='k') -%}"
+  out = render("{%- set p = namespace(l=[{'position': 3, 'v': 'x'}, {'position': 1, 'v': 'y'}], m=[{'position': 2, 'v': 'u'}, {'position': 0, 'v': 'w'}]) -%}"
+               "{%- set p.l = p.l | sort(attribute='position') -%}{%- set p.m = p.m | sort(attribute='position') -%}"
                "{% for x in p.l %}{{ x.v }}{% endfor %}{% for x in p.m %}{{ x.v }}{% endfor %}");
   check(out == "yxwu", "sort rewrite: two sorts in one template", out);
+  out = render("{%- set c = namespace(l=[{'position': 10, 'v': 'x'}, {'position': 9, 'v': 'y'}, {'position': 100, 'v': 'z'}]) -%}"
+               "{%- set c.l = c.l | sort(attribute='position') -%}{% for x in c.l %}{{ x.v }}{% endfor %}");
+  check(out == "yxz", "sort rewrite: integer positions compare as integers (9, 10, 100)", out);
   check(chat_template_sort_rewritten("no sort here") == "no sort here", "sort rewrite: a template without it is unchanged");
-  check(chat_template_sort_left(chat_template_sort_rewritten(decl + "{%- set st.l = st.l | sort(attribute='k') -%}")).empty(),
-        "sort left: nothing after a rewritable use");
-  const std::string left = chat_template_sort_left("{{ a }}\n  {%- for x in items | sort(attribute='n') -%}\n{{ b }}");
-  check(left == "{%- for x in items | sort(attribute='n') -%}", "sort left: the first line that still uses sort", left);
-  check(chat_template_sort_left("{{ sorted_items }} {{ x | sorted }}").empty(), "sort left: a longer word is not sort");
-  check(chat_template_sort_left("{# a note: items | sort(attribute='k') is not used #}{{ x }}").empty(), "sort left: a comment naming sort passes");
-  check(chat_template_sort_left("{{ '| sort' }}{{ \"x | sort\" }}{% set s = 'a \\' | sort' %}").empty(), "sort left: a string literal naming sort passes");
-  check(chat_template_sort_left("lists are shown | sort of {{ x }}").empty(), "sort left: text outside tags passes");
+  // text that only prints the tag stays as it is
+  const std::string raw = "{% raw %}" + tag + "{% endraw %}";
+  check(chat_template_sort_rewritten(raw) == raw, "sort rewrite: a raw block is not rewritten");
+  const std::string str = "{{ \"{% set st.l = st.l | sort(attribute='position') %}\" }}";
+  check(chat_template_sort_rewritten(str) == str, "sort rewrite: a string literal is not rewritten");
+  check(render(str) == "{% set st.l = st.l | sort(attribute='position') %}", "sort rewrite: a string literal prints the tag verbatim", render(str));
+  const std::string cmt = "{# " + tag + " #}x";
+  check(chat_template_sort_rewritten(cmt) == cmt, "sort rewrite: a comment is not rewritten");
+  check(render(cmt) == "x", "sort rewrite: a comment renders nothing", render(cmt));
+  check(chat_template_sort_left(raw).empty() && chat_template_sort_left(str).empty() && chat_template_sort_left(cmt).empty(),
+        "sort left: a raw block, a string and a comment naming sort pass");
+  check(chat_template_sort_left(chat_template_sort_rewritten(decl + tag)).empty(), "sort left: nothing after the rewrite");
+  // every other sort is refused, with its line
+  const std::string other = "{{ a }}\n  {%- set st.l = st.l | sort(attribute='name') -%}";
+  check(chat_template_sort_rewritten(other) == other, "sort rewrite: another attribute is not rewritten");
+  check(chat_template_sort_left(other) == "{%- set st.l = st.l | sort(attribute='name') -%}", "sort left: another attribute is refused, its line named", chat_template_sort_left(other));
+  check(!chat_template_sort_left("{% set a = a | sort(attribute='position', reverse=true) %}").empty(), "sort left: reverse is refused");
+  check(!chat_template_sort_left("{% for x in items | sort(attribute='position') %}{% endfor %}").empty(), "sort left: a sort in a for is refused");
+  check(!chat_template_sort_left("{{ x | sort }}").empty() && !chat_template_sort_left("{{ x|sort }}").empty(), "sort left: a bare sort is refused");
   check(chat_template_sort_left("{# c #}\n{{ x }}\n  {%- if y | sort -%}").find("if y | sort") != std::string::npos, "sort left: a real filter after a comment is found");
-  check(chat_template_sort_left("{{ x|sort }}") == "{{ x|sort }}", "sort left: no spaces around the bar");
+  check(chat_template_sort_left("lists are shown | sort of {{ x }}").empty(), "sort left: text outside tags passes");
+  check(chat_template_sort_left("{{ sorted_items }} {{ x | sorted }}").empty(), "sort left: a longer word is not sort");
+  check(chat_template_sort_left("{% raw %}{{ x | sort }}{% endraw %}{{ y }}").empty(), "sort left: a raw body passes");
 }
 
 // GLM and Hy4 output parsing on a byte-level vocabulary: issue 1400's malformed calls, typed values, and Hy4's
