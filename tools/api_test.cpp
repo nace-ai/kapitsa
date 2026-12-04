@@ -3389,6 +3389,13 @@ void chat_template_sort_variants_unit() {
   check(out == "bdac", "sort rewrite: double quotes, no spaces, no dashes", out);
   out = render("A\n{% set st = namespace(l=[{'k': 1}]) %}\nB{% set st.l = st.l | sort( attribute = 'k' ) %}\nC");
   check(out == "A\n\nB\nC", "sort rewrite: the tag's whitespace is kept when it has no dashes", out);
+  // Jinja's default is case-insensitive for strings, with ties kept; integers compare as integers (10 after 9)
+  out = render("{%- set c = namespace(l=[{'k': 'a', 'v': '1'}, {'k': 'B', 'v': '2'}, {'k': 'b', 'v': '3'}, {'k': 'A', 'v': '4'}]) -%}"
+               "{%- set c.l = c.l | sort(attribute='k') -%}{% for x in c.l %}{{ x.v }}{% endfor %}");
+  check(out == "1423", "sort rewrite: strings ignore case, ties keep their order (a B b A: 1 4 2 3)", out);
+  out = render("{%- set c = namespace(l=[{'k': 10, 'v': 'x'}, {'k': 9, 'v': 'y'}, {'k': 100, 'v': 'z'}]) -%}"
+               "{%- set c.l = c.l | sort(attribute='k') -%}{% for x in c.l %}{{ x.v }}{% endfor %}");
+  check(out == "yxz", "sort rewrite: integers compare as integers", out);
   out = render("{%- set q = namespace(l=[{'a': {'b': 3}, 'v': 'x'}, {'a': {'b': 1}, 'v': 'y'}, {'a': {'b': 2}, 'v': 'z'}]) -%}"
                "{%- set q.l = q.l | sort(attribute='a.b') -%}{% for x in q.l %}{{ x.v }}{% endfor %}");
   check(out == "yzx", "sort rewrite: a dotted attribute path", out);
@@ -3402,6 +3409,11 @@ void chat_template_sort_variants_unit() {
   const std::string left = chat_template_sort_left("{{ a }}\n  {%- for x in items | sort(attribute='n') -%}\n{{ b }}");
   check(left == "{%- for x in items | sort(attribute='n') -%}", "sort left: the first line that still uses sort", left);
   check(chat_template_sort_left("{{ sorted_items }} {{ x | sorted }}").empty(), "sort left: a longer word is not sort");
+  check(chat_template_sort_left("{# a note: items | sort(attribute='k') is not used #}{{ x }}").empty(), "sort left: a comment naming sort passes");
+  check(chat_template_sort_left("{{ '| sort' }}{{ \"x | sort\" }}{% set s = 'a \\' | sort' %}").empty(), "sort left: a string literal naming sort passes");
+  check(chat_template_sort_left("lists are shown | sort of {{ x }}").empty(), "sort left: text outside tags passes");
+  check(chat_template_sort_left("{# c #}\n{{ x }}\n  {%- if y | sort -%}").find("if y | sort") != std::string::npos, "sort left: a real filter after a comment is found");
+  check(chat_template_sort_left("{{ x|sort }}") == "{{ x|sort }}", "sort left: no spaces around the bar");
 }
 
 // GLM and Hy4 output parsing on a byte-level vocabulary: issue 1400's malformed calls, typed values, and Hy4's

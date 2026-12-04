@@ -2329,6 +2329,11 @@ std::string chat_template_sort_rewritten(const std::string& src_in) {
       at = dot + 1;
     }
     const std::string a = ns + "." + var;
+    // Jinja's sort is case-insensitive by default: a string key compares lowercased, any other key as it is
+    const auto key = [&](const char* who) {
+      const std::string x = std::string(who) + acc;
+      return "(" + x + " | lower if " + x + " is string else " + x + ")";
+    };
     // the namespaces are named after the list so two sorts in one template do not share state
     const std::string srt_ns = "srt_" + ns + "_" + var, ins_ns = "ins_" + ns + "_" + var;
     const std::string loop =
@@ -2336,7 +2341,7 @@ std::string chat_template_sort_rewritten(const std::string& src_in) {
         "{%- for item in " + a + " -%}"
         "{%- set " + ins_ns + " = namespace(done=false, res=[]) -%}"
         "{%- for kept in " + srt_ns + ".out -%}"
-        "{%- if not " + ins_ns + ".done and item" + acc + " < kept" + acc + " -%}"
+        "{%- if not " + ins_ns + ".done and " + key("item") + " < " + key("kept") + " -%}"
         "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [item] -%}{%- set " + ins_ns + ".done = true -%}"
         "{%- endif -%}"
         "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [kept] -%}"
@@ -2357,13 +2362,44 @@ std::string chat_template_sort_rewritten(const std::string& src_in) {
 // The first line of a template that still pipes through `sort` (minja cannot run it, and a request would fail on it
 // every time); "" when there is none. The engine refuses such a template at load.
 std::string chat_template_sort_left(const std::string& src) {
-  static const std::regex use(R"(\|\s*sort\b)");
-  std::smatch m;
-  if (!std::regex_search(src, m, use)) return "";
-  const size_t at = size_t(m.position(0)), b = src.rfind('\n', at), e = src.find('\n', at);
-  std::string line = src.substr(b == std::string::npos ? 0 : b + 1, e == std::string::npos ? std::string::npos : e - (b == std::string::npos ? 0 : b + 1));
-  const size_t f = line.find_first_not_of(" \t");
-  return f == std::string::npos ? line : line.substr(f);
+  // Only a filter expression counts: inside a {{ }} or {% %} tag, outside its string literals. Comments {# #}, raw
+  // text between tags and string literals that merely contain "| sort" render fine in minja and pass.
+  const size_t n = src.size();
+  const auto line_at = [&](size_t at) {
+    const size_t b = src.rfind('\n', at), e = src.find('\n', at);
+    const size_t from = b == std::string::npos ? 0 : b + 1;
+    std::string line = src.substr(from, e == std::string::npos ? std::string::npos : e - from);
+    const size_t f = line.find_first_not_of(" \t");
+    return f == std::string::npos ? line : line.substr(f);
+  };
+  for (size_t i = 0; i < n;) {
+    if (src.compare(i, 2, "{#") == 0) {
+      const size_t e = src.find("#}", i + 2);
+      i = e == std::string::npos ? n : e + 2;
+    } else if (src.compare(i, 2, "{{") == 0 || src.compare(i, 2, "{%") == 0) {
+      const char close = src[i + 1] == '{' ? '}' : '%';
+      size_t k = i + 2;
+      while (k < n && !(src[k] == close && k + 1 < n && src[k + 1] == '}')) {
+        if (src[k] == '\'' || src[k] == '"') {  // a string literal: skip it
+          const char q = src[k++];
+          while (k < n && src[k] != q) k += src[k] == '\\' ? 2 : 1;
+          ++k;
+        } else if (src[k] == '|') {
+          size_t w = k + 1;
+          while (w < n && std::isspace(static_cast<unsigned char>(src[w]))) ++w;
+          if (src.compare(w, 4, "sort") == 0 && (w + 4 >= n || !(std::isalnum(static_cast<unsigned char>(src[w + 4])) || src[w + 4] == '_')))
+            return line_at(k);
+          ++k;
+        } else {
+          ++k;
+        }
+      }
+      i = k + 2;
+    } else {
+      ++i;
+    }
+  }
+  return "";
 }
 
 std::string chat_template_source(const std::string& model_dir) {
