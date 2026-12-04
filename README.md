@@ -4,6 +4,22 @@
   <img alt="Kapitsa writes 351 tok/s on Qwen3.6 35B-A3B on an M5 Max, against 138-281 for MLX, Ollama, llama.cpp, oMLX, mlx-serve and Splash." src="docs/assets/header-light.svg">
 </picture>
 
+<!-- k396:banner:begin -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/qwen4-banner-dark.svg">
+  <img alt="Qwen 4 runs on Kapitsa: Qwen4-35B-A3B, a mixture-of-experts model with 35B parameters, 3B of them active per token, image input, Apache 2.0." src="docs/assets/qwen4-banner-light.svg">
+</picture>
+
+**Qwen 4 runs on Kapitsa.** Qwen released [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on 3 December 2026: 35B parameters, 3B of them active per token, image input and an Apache 2.0 license. Start it on your Mac:
+
+<!-- k396 PLACEHOLDER: replace PLACEHOLDER_QWEN4_REPO_ID (here and in What's new) with the public repo id before merge. -->
+```bash
+kapitsa serve --model PLACEHOLDER_QWEN4_REPO_ID
+```
+
+<!-- k396:speed-slot: the measured speed row goes here (decode and prefill tok/s, the Mac, the commit, a link to its bench/results folder). Empty until a row is measured; no speed, "first", "fastest" or comparison before then. -->
+<!-- k396:banner:end -->
+
 Kapitsa is an inference engine for Apple silicon that runs Qwen, Nemotron and Recursive's Flint models locally, built for coding agents. It starts opencode, Claude Code, Codex, Pi, Hermes, aider or Goose on a local model, and serves OpenAI and Anthropic APIs.
 
 [Quickstart](#quickstart) · [What's new](#-whats-new) · [Features](#features) · [Benchmarks](#benchmarks) · [CLI](#cli) · [Models](#models) · [How KFlash works](docs/kflash.md) · [Docs](docs/usage.md) · [Xcode 26 guide](docs/xcode-guide.md) · [日本語](README.ja.md)
@@ -27,6 +43,9 @@ kapitsa opencode --model 35b    # also: claude, codex, pi
 
 ## 🔥 What's new
 
+<!-- k396:whatsnew:begin -->
+- [2026/12] 🚀 **Qwen 4 runs on Kapitsa**: Qwen4-35B-A3B, 35B parameters with 3B active per token and image input, under Apache 2.0 (`kapitsa serve --model PLACEHOLDER_QWEN4_REPO_ID`).
+<!-- k396:whatsnew:end -->
 - [2026/11] 🐉 **Tencent's Hy4-flash runs on a 128 GB M5 Max at 36 tok/s, and still 35 tok/s at 32K context**: mlx-lm runs out of memory on the same 4-bit weights on that Mac, and on the 3.1-bit pack it decodes at 21 tok/s short and 4.4 at 32K; prefill 970 tok/s with `--profile fast` (`kapitsa serve --model hy4`, or `kapitsa opencode --model hy4`; [numbers](bench/results/2026-11-20-m5-max-hy4/README.md#against-mlx-lm), [how](docs/usage.md#other-models)).
 - [2026/11] 🎯 **Nace quants now cover Qwen, Hy4, Inkling and DeepSeek, led by Hy4-flash's lowest measured KL at 122.58 GB or smaller** ([downloads and results](#nace-quants)).
 - [2026/11] ⚡ **Qwen3.8-Flash-Next 180B writes 6% faster on an M5 Max**, with the same tokens: greedy decode 107.3 → 113.9 tok/s after three verify-kernel changes ([numbers](bench/results/2026-11-04-m5-max-flash-next/README.md)).
