@@ -1,4 +1,5 @@
 #include "common.h"
+#include "kv_int8.h"
 
 // ---- Qwen3.8-Flash-Next (qwen4_exp): hyper-connections, the n-gram embedding (PLE), the sparse-attention indexer ----
 // The residual stream is S = 4 streams of D = 2560 ([s0 | s1 | s2 | s3], fp32). Norm weights are the checkpoint's
@@ -711,14 +712,15 @@ struct AttnSparseParams {
     acc[i] = 0.0f;
   }
   float m = -INFINITY, l = 0.0f;
-  const device half* kbase = kc + kvh * p.max_seq * kSpHD;
-  const device half* vbase = vc + kvh * p.max_seq * kSpHD;
+  // KVQ_ROW is a byte stride (kv_int8.h): kc / vc are half*, so the head's base is a byte offset
+  const device half* kbase = (const device half*)((const device char*)kc + size_t(kvh) * p.max_seq * KVQ_ROW);
+  const device half* vbase = (const device half*)((const device char*)vc + size_t(kvh) * p.max_seq * KVQ_ROW);
   for (uint t0 = start; t0 < end; t0 += kSpTile) {
     const uint n = min(kSpTile, end - t0);
     for (uint i = tid; i < n * kSpHD / 4; i += ntg) {
       const uint row = list[t0 + i / (kSpHD / 4)], c = i % (kSpHD / 4);
-      ((threadgroup half4*)ktile)[i] = ((const device half4*)(kbase + row * kSpHD))[c];
-      ((threadgroup half4*)vtile)[i] = ((const device half4*)(vbase + row * kSpHD))[c];
+      ((threadgroup half4*)ktile)[i] = kvq_load4(kbase, row * KVQ_ROW, c);
+      ((threadgroup half4*)vtile)[i] = kvq_load4(vbase, row * KVQ_ROW, c);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < G) {
@@ -771,14 +773,15 @@ struct AttnSparseParams {
     acc[i] = 0.0f;
   }
   float m = -INFINITY, l = 0.0f;
-  const device half* kbase = kc + kvh * p.max_seq * kSpHD;
-  const device half* vbase = vc + kvh * p.max_seq * kSpHD;
+  // KVQ_ROW is a byte stride (kv_int8.h): kc / vc are half*, so the head's base is a byte offset
+  const device half* kbase = (const device half*)((const device char*)kc + size_t(kvh) * p.max_seq * KVQ_ROW);
+  const device half* vbase = (const device half*)((const device char*)vc + size_t(kvh) * p.max_seq * KVQ_ROW);
   for (uint t0 = 0; t0 < end; t0 += kSpTile) {
     const uint n = min(kSpTile, end - t0);
     for (uint i = tid; i < n * kSpHD / 4; i += ntg) {
       const uint row = list[t0 + i / (kSpHD / 4)], c = i % (kSpHD / 4);
-      ((threadgroup half4*)ktile)[i] = ((const device half4*)(kbase + row * kSpHD))[c];
-      ((threadgroup half4*)vtile)[i] = ((const device half4*)(vbase + row * kSpHD))[c];
+      ((threadgroup half4*)ktile)[i] = kvq_load4(kbase, row * KVQ_ROW, c);
+      ((threadgroup half4*)vtile)[i] = kvq_load4(vbase, row * KVQ_ROW, c);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < G) {
