@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <csignal>
 #ifndef KAPITSA_VERSION
@@ -144,6 +145,99 @@ int self_test() {
   check(decoding_has_drafter("KFlash") && decoding_has_drafter("DSpark") && !decoding_has_drafter("prompt-lookup") &&
             !decoding_has_drafter("MTP") && !decoding_has_drafter("plain") && !decoding_has_drafter("unknown"),
         "the methods that record a drafter");
+  // --dflash none requires plain decoding (MTP, prompt lookup and self-speculative decoding must not pass silently),
+  // while a named drafter folder requires a drafter model (issue #1498).
+  {
+    check(decoding_matches_dflash("none", "plain decoding") &&
+              decoding_matches_dflash("none", "plain decoding, KFlash (none)") &&
+              decoding_matches_dflash("none", "plain decoding, 2 loops by default (requests take 1-4), last-loop KV") &&
+              decoding_matches_dflash("none", ""),
+          "--dflash none accepts plain decoding and unknown lines");
+    for (const char* spec_line : {
+             "MTP speculative decoding depth 2, KFlash (MTP)",
+             "MTP speculative decoding depth 1",
+             "KFlash speculative decoding (DFlash2 lattice, tree verify), KFlash (DFlash2)",
+             "DFlash2 speculative decoding (verify 7 of 7)",
+             "LiLiCorr speculative decoding (7-token blocks)",
+             "DSpark speculative decoding (7-token blocks)",
+             "prompt-lookup speculative decoding (up to 4 drafts per cycle)",
+             "speculative decoding (prompt lookup, 2-3 per cycle), 2 loops by default (requests take 1-4), per-loop KV",
+             "plain decoding, self-speculative from 180000-token prompts (2 drafts per cycle, their full attention over "
+             "the last 4096 positions)",
+         }) {
+      check(!decoding_matches_dflash("none", spec_line),
+            std::string("--dflash none rejects speculative line '") + spec_line + "'");
+    }
+    check(decoding_matches_dflash("/tmp/drafter", "KFlash speculative decoding (DFlash2 lattice, tree verify)") &&
+              decoding_matches_dflash("/tmp/drafter", "DFlash2 speculative decoding (verify 7 of 7)") &&
+              decoding_matches_dflash("/tmp/drafter", "LiLiCorr speculative decoding (7-token blocks)") &&
+              decoding_matches_dflash("/tmp/drafter", "DSpark speculative decoding (7-token blocks)") &&
+              decoding_matches_dflash("/tmp/drafter", ""),
+          "named --dflash accepts drafter models and unknown lines");
+    for (const char* non_drafter : {
+             "plain decoding",
+             "MTP speculative decoding depth 2, KFlash (MTP)",
+             "prompt-lookup speculative decoding (up to 4 drafts per cycle)",
+             "speculative decoding (prompt lookup, 2-3 per cycle)",
+         }) {
+      check(!decoding_matches_dflash("/tmp/drafter", non_drafter),
+            std::string("named --dflash rejects non-drafter line '") + non_drafter + "'");
+    }
+    check(decoding_matches_dflash("", "MTP speculative decoding depth 2, KFlash (MTP)") &&
+              decoding_matches_dflash("auto", "MTP speculative decoding depth 2, KFlash (MTP)"),
+          "empty and auto --dflash accept any decoding");
+    // bench_server_args passes --spec 0 alongside --dflash none, and omits --spec otherwise.
+    auto has_pair = [](const std::vector<std::string>& v, const std::string& k, const std::string& val) {
+      for (size_t i = 0; i + 1 < v.size(); ++i)
+        if (v[i] == k && v[i + 1] == val) return true;
+      return false;
+    };
+    auto has_flag = [](const std::vector<std::string>& v, const std::string& k) {
+      return std::find(v.begin(), v.end(), k) != v.end();
+    };
+    const auto a_none = bench_server_args("kapitsa", "/m", "q4", 8192, 32768, 0, "none");
+    check(has_pair(a_none, "--dflash", "none") && has_pair(a_none, "--spec", "0"),
+          "bench_server_args(--dflash none) passes --dflash none and --spec 0");
+    const auto a_auto = bench_server_args("kapitsa", "/m", "q4", 8192, 32768, 2048, "auto");
+    check(has_pair(a_auto, "--dflash", "auto") && has_pair(a_auto, "--prefill-chunk", "2048") && !has_flag(a_auto, "--spec"),
+          "bench_server_args(--dflash auto) passes --dflash auto without --spec");
+    const auto a_dir = bench_server_args("kapitsa", "/m", "q4", 8192, 32768, 0, "/drafters/d");
+    check(has_pair(a_dir, "--dflash", "/drafters/d") && !has_flag(a_dir, "--spec"),
+          "bench_server_args(--dflash DIR) passes --dflash DIR without --spec");
+    const auto a_def = bench_server_args("kapitsa", "/m", "q4", 8192, 32768, 0, "");
+    check(!has_flag(a_def, "--dflash") && !has_flag(a_def, "--spec"),
+          "bench_server_args(default) passes neither --dflash nor --spec");
+
+    // Clover runs self-speculative decoding when no drafter is loaded, so --dflash none is refused for Clover
+    // (catalog name or local clover_moe folder) while auto / drafter folder and other models remain allowed.
+    check(dflash_model_problem("none", "clover-35b-a3b", "").find("not supported for Clover") != std::string::npos,
+          "dflash_model_problem rejects --dflash none for catalog Clover");
+    check(dflash_model_problem("auto", "clover-35b-a3b", "").empty() &&
+              dflash_model_problem("", "clover-35b-a3b", "").empty() &&
+              dflash_model_problem("/tmp/dflash2", "clover-35b-a3b", "").empty(),
+          "dflash_model_problem allows default/auto/named drafter for Clover");
+    char cdir[] = "/tmp/kap-bench-clover-XXXXXX";
+    if (const char* root = mkdtemp(cdir)) {
+      const std::string clover_dir = std::string(root) + "/clover", q4_dir = std::string(root) + "/qwen4";
+      mkdir(clover_dir.c_str(), 0755);
+      mkdir(q4_dir.c_str(), 0755);
+      { std::ofstream f(clover_dir + "/config.json"); f << R"({"model_type":"clover_moe"})"; }
+      { std::ofstream f(q4_dir + "/config.json"); f << R"({"model_type":"qwen4_exp"})"; }
+      check(dflash_model_problem("none", "", clover_dir).find("not supported for Clover") != std::string::npos,
+            "dflash_model_problem rejects --dflash none for local clover_moe folder");
+      check(dflash_model_problem("auto", "", clover_dir).empty() &&
+                dflash_model_problem("/tmp/dflash2", "", clover_dir).empty(),
+            "dflash_model_problem allows auto/named drafter for local clover_moe folder");
+      check(dflash_model_problem("none", "", q4_dir).empty() &&
+                dflash_model_problem("none", "qwen3.6-35b-a3b", "").empty(),
+            "dflash_model_problem allows --dflash none for non-Clover models");
+      unlink((clover_dir + "/config.json").c_str());
+      unlink((q4_dir + "/config.json").c_str());
+      rmdir(clover_dir.c_str());
+      rmdir(q4_dir.c_str());
+      rmdir(root);
+    }
+  }
   // the engine's "drafter: " line (src/engine/engine.cpp drafter_line): the last one, with or without a log prefix
   {
     const DrafterLine d = parse_drafter(
