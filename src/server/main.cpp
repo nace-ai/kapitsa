@@ -2312,6 +2312,9 @@ static int pull(int argc, char** argv) {
   }
   if (models.empty()) usage_error("which model? e.g. kapitsa pull 35b", help);
   if (!as_json && ui::can_prompt(false)) po.make_room = ui::make_room;  // out of disk space: which models to delete, asked
+  bool updated = false;
+  po.updated = &updated;
+  po.fail_on_refresh_transfer = true;
   EngineOptions eo;  // serve's defaults: one 32k conversation, the slots auto_slots picks (fit checks count 2)
   for (const auto& name : models) {
     hub::ModelRef ref;
@@ -2330,6 +2333,7 @@ static int pull(int argc, char** argv) {
       continue;
     }
     const bool had = hub::is_current(ref);
+    updated = false;
     try {
       hub::ensure(ref, po);
     } catch (const hub::Stopped& e) {
@@ -2337,15 +2341,16 @@ static int pull(int argc, char** argv) {
     } catch (const hub::Error& e) {
       return fail(e.what());
     }
+    const bool unchanged = had && !updated;
     const std::string start = ref.model ? hub::short_name(*ref.model, *ref.variant) : ref.name;
     if (term::fancy()) {
-      ui::ok(term::clip(term::bold(ref.name) + (had ? " is already downloaded" : " is ready") + term::dim("  " + hub::tilde(ref.dir)),
+      ui::ok(term::clip(term::bold(ref.name) + (unchanged ? " is already downloaded" : " is ready") + term::dim("  " + hub::tilde(ref.dir)),
                         term::columns() - 5),
              true);
       ui::note("kapitsa serve --model " + start + " starts it", true);
     } else {
       printf("%s %s in %s. Start it: kapitsa serve --model %s\n", ref.name.c_str(),
-             had ? "is already downloaded" : "is ready", hub::tilde(ref.dir).c_str(), start.c_str());
+             unchanged ? "is already downloaded" : "is ready", hub::tilde(ref.dir).c_str(), start.c_str());
     }
   }
   return 0;
