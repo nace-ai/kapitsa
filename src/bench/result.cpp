@@ -224,6 +224,38 @@ std::string decoding_of(const std::string& detail) {
 
 bool decoding_has_drafter(const std::string& d) { return d == "KFlash" || d == "DFlash2" || d == "LiLiCorr" || d == "DSpark"; }
 
+bool decoding_matches_dflash(const std::string& dflash, const std::string& detail) {
+  if (dflash.empty() || dflash == "auto") return true;
+  const std::string served = decoding_of(detail);
+  if (detail.rfind("speculative decoding", 0) == 0) return false;
+  if (dflash == "none") {
+    if (detail.find("self-speculative") != std::string::npos) return false;
+    return served == "unknown" || served == "plain";
+  }
+  return served == "unknown" || decoding_has_drafter(served);
+}
+
+std::vector<std::string> bench_server_args(const std::string& exe, const std::string& model_dir,
+                                           const std::string& model_id, int port, int context, int prefill_chunk,
+                                           const std::string& dflash) {
+  std::vector<std::string> args = {exe,        "serve",
+                                   "--model",  model_dir,
+                                   "--model-id", model_id,
+                                   "--host",   "127.0.0.1",
+                                   "--port",   std::to_string(port),
+                                   "--ctx",    std::to_string(context),
+                                   "--slots",  "1",
+                                   "--disk-cache", "0"};
+  if (prefill_chunk) args.insert(args.end(), {"--prefill-chunk", std::to_string(prefill_chunk)});
+  // `kapitsa serve --dflash none` turns off only block drafters and leaves MTP / prompt lookup on; pass --spec 0 too
+  // so `kapitsa bench --dflash none` runs plain decoding on models with an MTP head or prompt lookup.
+  if (!dflash.empty()) {
+    args.insert(args.end(), {"--dflash", dflash});
+    if (dflash == "none") args.insert(args.end(), {"--spec", "0"});
+  }
+  return args;
+}
+
 bool drafter_kind_is_model(const std::string& k) { return k == "DFlash2" || k == "DFlash" || k == "LiLiCorr" || k == "DSpark"; }
 
 DrafterLine parse_drafter(const std::string& log) {

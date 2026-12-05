@@ -359,6 +359,15 @@ struct RunInputs {
 std::string decoding_of(const std::string& detail);
 // Whether that method runs a drafter model, which the result records ("KFlash", "DFlash2", "LiLiCorr", "DSpark")
 bool decoding_has_drafter(const std::string& decoding);
+// Whether a server's decoding detail matches an explicit --dflash request: "none" requires plain decoding (no drafter,
+// MTP, prompt lookup or other speculation), a drafter folder requires a drafter model; empty / "auto" and unrecognized
+// non-speculative lines match.
+bool decoding_matches_dflash(const std::string& dflash, const std::string& detail);
+// Command-line argv `kapitsa bench` passes to the `kapitsa serve` child it starts; `--dflash none` also passes
+// `--spec 0` so models with an MTP head or prompt lookup decode plainly.
+std::vector<std::string> bench_server_args(const std::string& exe, const std::string& model_dir,
+                                           const std::string& model_id, int port, int context, int prefill_chunk,
+                                           const std::string& dflash);
 // A server log's last "drafter: <kind>[ <source>] (<reason>)" line (the engine's, src/engine/engine.h drafter_line);
 // kind "" when it has none
 struct DrafterLine {

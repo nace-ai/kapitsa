@@ -923,7 +923,11 @@ bad = run([KAPITSA, "bench", "--prefill-chunk", "4096", "--submit"], env=xenv)
 check(bad.returncode != 0 and "standard community" in bad.stderr, "custom chunk submission rejected before loading")
 
 # --dflash carries the drafter to the server bench starts: that server takes no NI_ variables (#1201's A/B of the
-# drafter read the default in both arms). A name that is neither auto, none nor a folder is refused before loading:
+# drafter read the default in both arms). Help documents that `none` also passes --spec 0 for MTP/prompt-lookup models.
+help_out = run([KAPITSA, "bench", "--help"], env=xenv)
+check(help_out.returncode == 0 and "--spec 0" in help_out.stdout,
+      "bench --help documents --spec 0 for --dflash none", help_out.stdout[-300:])
+# A name that is neither auto, none nor a folder is refused before loading:
 # --model names the model, so the refusal that comes back is the flag's, not "no model on this offline Mac".
 missing = run([KAPITSA, "bench", "--dflash"], env=xenv)
 check(missing.returncode != 0 and "needs a value" in missing.stderr, "dflash requires a value")
