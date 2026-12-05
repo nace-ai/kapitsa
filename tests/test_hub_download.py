@@ -266,46 +266,40 @@ def download_checks(kapitsa, check):
                       and json.loads(meta.read_bytes())["revision"] == saved, other.stderr)
 
             # Unpinned repo refresh (#1499): changed/added files fetched, unchanged kept, dropped files removed.
-            server.unavailable = False
-            server.corrupt = False
-            v1_files = {
-                "config.json": config,
-                "model.safetensors": b"weights v1!",
-                "chat_template.jinja": b"{{ old }}",
-                "tokenizer.json": b"unchanged tokenizer",
-                "README.md": b"will be dropped",
-            }
-            server.commit = "commit-v1"
-            server.files = dict(v1_files)
+            def is_dl(home):
+                r = dry_run(home)
+                return r.returncode == 0 and json.loads(r.stdout).get("downloaded") is True
+
+            def rnames():
+                return {p.rsplit("/", 1)[-1] for p, s in server.requests if s}
+
+            server.unavailable = server.corrupt = False
+            v1_files = {"config.json": config, "model.safetensors": b"weights v1!",
+                        "chat_template.jinja": b"{{ old }}", "tokenizer.json": b"unchanged tokenizer",
+                        "README.md": b"will be dropped"}
+            server.commit, server.files = "commit-v1", dict(v1_files)
             refresh_home = root / "refresh"
             refresh_model = refresh_home / "models" / "test--resume"
             refresh_manifest = refresh_model / ".kapitsa" / "manifest.json"
             first = pull(refresh_home)
             check("pull: initial unpinned pull succeeds at commit-v1",
-                  first.returncode == 0 and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v1",
-                  first.stderr)
+                  first.returncode == 0 and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v1", first.stderr)
 
-            kept_v1 = {name: (refresh_model / name).stat().st_mtime_ns
-                       for name in ("config.json", "tokenizer.json")}
-            v2_files = {
-                "config.json": config,
-                "model.safetensors": b"weights v2!",  # same length, new sha256
-                "chat_template.jinja": b"{{ fixed template v2 }}",  # different length & blobId
-                "tokenizer.json": b"unchanged tokenizer",
-                "added.txt": b"new file in v2",
-            }
-            server.commit = "commit-v2"
-            server.files = dict(v2_files)
+            kept_v1 = {n: (refresh_model / n).stat().st_mtime_ns for n in ("config.json", "tokenizer.json")}
+            v2_files = {"config.json": config, "model.safetensors": b"weights v2!",
+                        "chat_template.jinja": b"{{ fixed template v2 }}", "tokenizer.json": b"unchanged tokenizer",
+                        "added.txt": b"new file in v2"}
+            server.commit, server.files = "commit-v2", dict(v2_files)
             server.requests.clear()
             refreshed = pull(refresh_home)
-            range_names = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            range_names = rnames()
             check("pull: unpinned repo refreshes changed and added files when Hub head advances",
                   refreshed.returncode == 0 and "is ready" in refreshed.stdout
                   and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
-                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items())
+                  and all((refresh_model / n).read_bytes() == d for n, d in v2_files.items())
                   and not (refresh_model / "README.md").exists()
                   and range_names == {"model.safetensors", "chat_template.jinja", "added.txt"}
-                  and all((refresh_model / name).stat().st_mtime_ns == stamp for name, stamp in kept_v1.items()),
+                  and all((refresh_model / n).stat().st_mtime_ns == s for n, s in kept_v1.items()),
                   f"rc={refreshed.returncode} ranges={sorted(range_names)}\n{refreshed.stdout}{refreshed.stderr}")
 
             server.requests.clear()
@@ -315,250 +309,269 @@ def download_checks(kapitsa, check):
                   and server.requests == [("/api/models/test/resume/revision/main?blobs=true", None)],
                   second.stdout + second.stderr)
 
-            # Failed refresh (HTTP 404 on same-size weight transfer during v2 -> v3): keeps v2 complete and usable offline.
-            v3_files = {k: v for k, v in v2_files.items() if k != "added.txt"}
-            v3_files["model.safetensors"] = b"weights v3!"
-            v3_files["chat_template.jinja"] = b"{{ template v3 }}"
-            v3_files["README.md"] = b"readme v3"
-            v3_files["drop_me.txt"] = b"dropped in v4"
-            server.commit = "commit-v3"
-            server.files = dict(v3_files)
-            server.missing_files = {"model.safetensors"}
+            # Failed refresh (404 / corrupt weight during v2 -> v3): keeps v2 complete and usable offline.
+            v3_files = {k: v for k, v in v2_files.items() if k != "added.txt"} | {
+                "model.safetensors": b"weights v3!", "chat_template.jinja": b"{{ template v3 }}",
+                "README.md": b"readme v3", "drop_me.txt": b"dropped in v4"}
+            server.commit, server.files, server.missing_files = "commit-v3", dict(v3_files), {"model.safetensors"}
             missing_refresh = pull(refresh_home)
             check("pull: 404 weight transfer during unpinned refresh fails while keeping complete v2 copy",
-                  missing_refresh.returncode != 0
-                  and refresh_manifest.exists()
+                  missing_refresh.returncode != 0 and refresh_manifest.exists()
                   and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
-                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items())
-                  and not (refresh_model / "README.md").exists(),
-                  missing_refresh.stdout + missing_refresh.stderr)
+                  and all((refresh_model / n).read_bytes() == d for n, d in v2_files.items())
+                  and not (refresh_model / "README.md").exists(), missing_refresh.stdout + missing_refresh.stderr)
 
-            server.missing_files = set()
-            server.unavailable = True
+            server.missing_files, server.unavailable = set(), True
             server.requests.clear()
-            offline_dry = dry_run(refresh_home)
             offline_after_404 = pull(refresh_home)
             check("pull: going offline right after failed 404 refresh still reuses complete v2 copy",
-                  offline_dry.returncode == 0 and json.loads(offline_dry.stdout).get("downloaded") is True
-                  and offline_after_404.returncode == 0
-                  and "Using the copy of test/resume already here" in offline_after_404.stderr
-                  and not any(span for _, span in server.requests)
+                  is_dl(refresh_home) and offline_after_404.returncode == 0
+                  and "Using the copy of test/resume already here" in offline_after_404.stderr and not rnames()
                   and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
-                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items()),
-                  offline_dry.stdout + offline_dry.stderr + offline_after_404.stdout + offline_after_404.stderr)
+                  and all((refresh_model / n).read_bytes() == d for n, d in v2_files.items()),
+                  offline_after_404.stdout + offline_after_404.stderr)
 
-            # Corrupt weight during v2 -> v3: fails with checksum mismatch, keeps complete v2 usable offline, then retry completes.
-            server.unavailable = False
-            server.corrupt = True
+            server.unavailable, server.corrupt = False, True
             bad_refresh = pull(refresh_home)
             check("pull: corrupt weight during unpinned refresh fails while keeping complete v2 copy",
                   bad_refresh.returncode != 0 and "checksum mismatch" in bad_refresh.stderr
-                  and refresh_manifest.exists()
                   and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
-                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items()),
+                  and all((refresh_model / n).read_bytes() == d for n, d in v2_files.items()),
                   bad_refresh.stdout + bad_refresh.stderr)
 
-            server.corrupt = False
-            server.unavailable = True
+            server.corrupt, server.unavailable = False, True
             server.requests.clear()
             offline_after_corrupt = pull(refresh_home)
             check("pull: going offline right after corrupt refresh still reuses complete v2 copy",
                   offline_after_corrupt.returncode == 0
-                  and "Using the copy of test/resume already here" in offline_after_corrupt.stderr
-                  and not any(span for _, span in server.requests)
+                  and "Using the copy of test/resume already here" in offline_after_corrupt.stderr and not rnames()
                   and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v2"
-                  and all((refresh_model / name).read_bytes() == data for name, data in v2_files.items()),
+                  and all((refresh_model / n).read_bytes() == d for n, d in v2_files.items()),
                   offline_after_corrupt.stdout + offline_after_corrupt.stderr)
 
             server.unavailable = False
             server.requests.clear()
             ok_refresh = pull(refresh_home)
-            retry_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
-            ok_dry = dry_run(refresh_home)
+            retry_ranges = rnames()
             check("pull: online retry after failed refresh finishes commit-v3, reuses staged files, and removes dropped files",
                   ok_refresh.returncode == 0 and "is ready" in ok_refresh.stdout
                   and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v3"
-                  and not (refresh_model / "added.txt").exists()
-                  and not (refresh_model / ".kapitsa" / "stage").exists()
-                  and retry_ranges == {"model.safetensors"}
-                  and all((refresh_model / name).read_bytes() == data for name, data in v3_files.items())
-                  and ok_dry.returncode == 0 and json.loads(ok_dry.stdout).get("downloaded") is True,
+                  and not (refresh_model / "added.txt").exists() and not (refresh_model / ".kapitsa" / "stage").exists()
+                  and retry_ranges == {"model.safetensors"} and is_dl(refresh_home)
+                  and all((refresh_model / n).read_bytes() == d for n, d in v3_files.items()),
                   f"rc={ok_refresh.returncode} ranges={sorted(retry_ranges)}\n{ok_refresh.stdout}{ok_refresh.stderr}")
 
-            # Case-only renames on case-insensitive volumes: preserve kept entity (identical & changed bytes) and dry-run downloaded=true.
-            probe_lo = root / ".case-probe"
-            probe_hi = root / ".CASE-PROBE"
+            # Case-only renames on case-insensitive volumes: preserve kept entity (identical & changed bytes) and downloaded=true.
+            probe_lo, probe_hi = root / ".case-probe", root / ".CASE-PROBE"
             probe_lo.write_bytes(b"p")
             case_insensitive = probe_hi.exists() and os.lstat(probe_lo).st_ino == os.lstat(probe_hi).st_ino
 
-            v4_files = {k: v for k, v in v3_files.items() if k not in ("README.md", "drop_me.txt")}
-            v4_files["README.MD"] = v3_files["README.md"]  # identical bytes, case-only rename
-            server.commit = "commit-v4"
-            server.files = dict(v4_files)
+            v4_files = {k: v for k, v in v3_files.items() if k not in ("README.md", "drop_me.txt")} | {"README.MD": v3_files["README.md"]}
+            server.commit, server.files = "commit-v4", dict(v4_files)
             server.requests.clear()
             case_same = pull(refresh_home)
-            case_same_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
-            case_same_dry = dry_run(refresh_home)
             entries_v4 = set(os.listdir(refresh_model))
             check("pull: case-only rename with identical bytes preserves file, prunes dropped file, and stays downloaded",
-                  case_same.returncode == 0 and "is ready" in case_same.stdout
+                  case_same.returncode == 0 and "is ready" in case_same.stdout and is_dl(refresh_home)
                   and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v4"
-                  and (refresh_model / "README.MD").exists()
-                  and (refresh_model / "README.MD").read_bytes() == v4_files["README.MD"]
-                  and "README.MD" in entries_v4
-                  and not (refresh_model / "drop_me.txt").exists()
-                  and (not case_insensitive or not case_same_ranges)
-                  and case_same_dry.returncode == 0 and json.loads(case_same_dry.stdout).get("downloaded") is True,
-                  f"ci={case_insensitive} entries={sorted(entries_v4)} ranges={sorted(case_same_ranges)}\n"
-                  f"{case_same.stdout}{case_same.stderr}{case_same_dry.stdout}")
+                  and "README.MD" in entries_v4 and (refresh_model / "README.MD").read_bytes() == v4_files["README.MD"]
+                  and not (refresh_model / "drop_me.txt").exists() and (not case_insensitive or not rnames()),
+                  f"ci={case_insensitive} entries={sorted(entries_v4)}\n{case_same.stdout}{case_same.stderr}")
 
-            v5_files = {k: v for k, v in v4_files.items() if k != "README.MD"}
-            v5_files["readme.md"] = b"updated readme bytes in v5"  # changed bytes, case-only rename
-            server.commit = "commit-v5"
-            server.files = dict(v5_files)
-            server.requests.clear()
+            v5_files = {k: v for k, v in v4_files.items() if k != "README.MD"} | {"readme.md": b"updated readme bytes in v5"}
+            server.commit, server.files = "commit-v5", dict(v5_files)
             case_diff = pull(refresh_home)
-            case_diff_dry = dry_run(refresh_home)
             entries_v5 = set(os.listdir(refresh_model))
             check("pull: case-only rename with changed bytes updates content, preserves file, and stays downloaded",
-                  case_diff.returncode == 0 and "is ready" in case_diff.stdout
+                  case_diff.returncode == 0 and "is ready" in case_diff.stdout and is_dl(refresh_home)
                   and json.loads(refresh_manifest.read_bytes())["commit"] == "commit-v5"
-                  and (refresh_model / "readme.md").exists()
-                  and (refresh_model / "readme.md").read_bytes() == v5_files["readme.md"]
-                  and "readme.md" in entries_v5
-                  and case_diff_dry.returncode == 0 and json.loads(case_diff_dry.stdout).get("downloaded") is True,
-                  f"ci={case_insensitive} entries={sorted(entries_v5)}\n{case_diff.stdout}{case_diff.stderr}{case_diff_dry.stdout}")
+                  and "readme.md" in entries_v5 and (refresh_model / "readme.md").read_bytes() == v5_files["readme.md"],
+                  f"ci={case_insensitive} entries={sorted(entries_v5)}\n{case_diff.stdout}{case_diff.stderr}")
 
-            # 1) Single-transaction refresh: destination directory on extra.txt in listing order
-            #    [model.safetensors, extra.txt, tokenizer.json] must fail and leave v1 live files + manifest intact.
+            # 1) Transaction commit: destination collision, mid-commit rollback, and crash/interrupted install recovery.
             tx_home = root / "tx-dir-collision"
             tx_model = tx_home / "models" / "test--resume"
             tx_manifest = tx_model / ".kapitsa" / "manifest.json"
-            tx_v1 = {
-                "model.safetensors": b"weights-v1!",
-                "config.json": config,
-                "tokenizer.json": b"tok-v1!",
-            }
-            server.unavailable = False
-            server.corrupt = False
+            tx_v1 = {"model.safetensors": b"weights-v1!", "config.json": config, "tokenizer.json": b"tok-v1!"}
+            server.unavailable = server.corrupt = False
             server.missing_files = set()
-            server.commit = "tx-v1"
-            server.files = dict(tx_v1)
-            check("pull: initial v1 pull for transaction check succeeds",
-                  pull(tx_home).returncode == 0 and tx_manifest.exists())
+            server.commit, server.files = "tx-v1", dict(tx_v1)
+            check("pull: initial v1 pull for transaction check succeeds", pull(tx_home).returncode == 0 and tx_manifest.exists())
             tx_manifest_v1 = tx_manifest.read_bytes()
             (tx_model / "extra.txt").mkdir()
-            tx_v2 = {
-                "model.safetensors": b"weights-v2!",  # same length as v1
-                "extra.txt": b"blocked by dir",
-                "tokenizer.json": b"tok-v2!",         # same length as v1
-                "config.json": config,
-            }
-            server.commit = "tx-v2"
-            server.files = dict(tx_v2)
+            tx_v2 = {"model.safetensors": b"weights-v2!", "extra.txt": b"blocked by dir",
+                     "tokenizer.json": b"tok-v2!", "config.json": config}
+            server.commit, server.files = "tx-v2", dict(tx_v2)
             dir_fail = pull(tx_home)
             server.unavailable = True
-            tx_off_dry = dry_run(tx_home)
             tx_off_pull = pull(tx_home)
             check("pull: destination directory blocks commit atomically and keeps v1 intact offline",
-                  dir_fail.returncode != 0
-                  and tx_manifest.read_bytes() == tx_manifest_v1
-                  and (tx_model / "model.safetensors").read_bytes() == tx_v1["model.safetensors"]
-                  and (tx_model / "tokenizer.json").read_bytes() == tx_v1["tokenizer.json"]
-                  and tx_off_dry.returncode == 0 and json.loads(tx_off_dry.stdout).get("downloaded") is True
-                  and tx_off_pull.returncode == 0
-                  and (tx_model / "model.safetensors").read_bytes() == tx_v1["model.safetensors"]
-                  and (tx_model / "tokenizer.json").read_bytes() == tx_v1["tokenizer.json"],
+                  dir_fail.returncode != 0 and tx_manifest.read_bytes() == tx_manifest_v1 and is_dl(tx_home)
+                  and tx_off_pull.returncode == 0 and all((tx_model / k).read_bytes() == v for k, v in tx_v1.items()),
                   f"rc={dir_fail.returncode} off={tx_off_pull.returncode}\n{dir_fail.stderr}{tx_off_pull.stderr}")
             (tx_model / "extra.txt").rmdir()
             server.unavailable = False
             server.requests.clear()
             tx_retry = pull(tx_home)
-            tx_retry_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
             check("pull: online retry after clearing destination directory reuses staged files and publishes v2",
                   tx_retry.returncode == 0 and json.loads(tx_manifest.read_bytes())["commit"] == "tx-v2"
                   and all((tx_model / k).read_bytes() == v for k, v in tx_v2.items())
-                  and not tx_retry_ranges and not (tx_model / ".kapitsa" / "stage").exists(),
-                  f"rc={tx_retry.returncode} ranges={sorted(tx_retry_ranges)}\n{tx_retry.stdout}{tx_retry.stderr}")
+                  and not rnames() and not (tx_model / ".kapitsa" / "stage").exists(),
+                  f"rc={tx_retry.returncode}\n{tx_retry.stdout}{tx_retry.stderr}")
 
-            # 1b) Mid-commit rollback: failing manifest write after live swaps restores all v1 files & spelling.
             rb_manifest_v2 = tx_manifest.read_bytes()
             (tx_model / ".kapitsa" / "manifest.json.tmp").mkdir()
-            tx_v3 = {
-                "model.safetensors": b"weights-v3!",
-                "extra.txt": b"updated extra!",
-                "tokenizer.json": b"tok-v3!",
-                "config.json": config,
-            }
-            server.commit = "tx-v3"
-            server.files = dict(tx_v3)
+            tx_v3 = {"model.safetensors": b"weights-v3!", "extra.txt": b"updated extra!",
+                     "tokenizer.json": b"tok-v3!", "config.json": config}
+            server.commit, server.files = "tx-v3", dict(tx_v3)
             rb_fail = pull(tx_home)
             (tx_model / ".kapitsa" / "manifest.json.tmp").rmdir()
             server.unavailable = True
-            rb_off_dry = dry_run(tx_home)
             rb_off_pull = pull(tx_home)
             check("pull: mid-commit manifest write failure rolls back swapped live files to previous revision",
-                  rb_fail.returncode != 0
-                  and tx_manifest.read_bytes() == rb_manifest_v2
-                  and all((tx_model / k).read_bytes() == v for k, v in tx_v2.items())
-                  and rb_off_dry.returncode == 0 and json.loads(rb_off_dry.stdout).get("downloaded") is True
-                  and rb_off_pull.returncode == 0
-                  and all((tx_model / k).read_bytes() == v for k, v in tx_v2.items()),
+                  rb_fail.returncode != 0 and tx_manifest.read_bytes() == rb_manifest_v2 and is_dl(tx_home)
+                  and rb_off_pull.returncode == 0 and all((tx_model / k).read_bytes() == v for k, v in tx_v2.items()),
                   f"rc={rb_fail.returncode}\n{rb_fail.stderr}{rb_off_pull.stderr}")
+
+            # 1c) Interrupted install (killed after first live swap): dry-run rejects, offline pull rolls back, online finishes.
+            (tx_model / ".kapitsa" / "backup").mkdir(parents=True, exist_ok=True)
+            (tx_model / ".kapitsa" / "stage").mkdir(parents=True, exist_ok=True)
+            (tx_model / ".kapitsa" / "backup" / "0").write_bytes(tx_v2["model.safetensors"])
+            (tx_model / "model.safetensors").write_bytes(tx_v3["model.safetensors"])
+            (tx_model / ".kapitsa" / "stage" / "model.safetensors").unlink(missing_ok=True)
+            (tx_model / ".kapitsa" / "stage" / "extra.txt").write_bytes(tx_v3["extra.txt"])
+            (tx_model / ".kapitsa" / "stage" / "tokenizer.json").write_bytes(tx_v3["tokenizer.json"])
+            (tx_model / ".kapitsa" / "txn.json").write_text(json.dumps({
+                "manifest_sha256": "0" * 64, "case_renames": [], "drop": [],
+                "swaps": [
+                    {"stage": ".kapitsa/stage/model.safetensors", "live": "model.safetensors",
+                     "restore": "model.safetensors", "backup": ".kapitsa/backup/0"},
+                    {"stage": ".kapitsa/stage/extra.txt", "live": "extra.txt",
+                     "restore": "extra.txt", "backup": ".kapitsa/backup/1"},
+                    {"stage": ".kapitsa/stage/tokenizer.json", "live": "tokenizer.json",
+                     "restore": "tokenizer.json", "backup": ".kapitsa/backup/2"},
+                ]}))
+            mid_dry_before = dry_run(tx_home)
+            mid_off_pull = pull(tx_home)
+            check("pull: interrupted install mid-swap is not trusted by dry-run and rolls back cleanly on offline pull",
+                  mid_dry_before.returncode == 0 and json.loads(mid_dry_before.stdout).get("downloaded") is False
+                  and mid_off_pull.returncode == 0 and tx_manifest.read_bytes() == rb_manifest_v2
+                  and all((tx_model / k).read_bytes() == v for k, v in tx_v2.items())
+                  and not (tx_model / ".kapitsa" / "txn.json").exists() and is_dl(tx_home),
+                  f"dry={mid_dry_before.stdout} off={mid_off_pull.returncode}\n{mid_off_pull.stderr}")
+            server.unavailable = False
+            server.requests.clear()
+            mid_online = pull(tx_home)
+            check("pull: online retry after rolled-back interrupted install reuses staged files and completes v3",
+                  mid_online.returncode == 0 and json.loads(tx_manifest.read_bytes())["commit"] == "tx-v3"
+                  and all((tx_model / k).read_bytes() == v for k, v in tx_v3.items())
+                  and not rnames() and is_dl(tx_home), mid_online.stdout + mid_online.stderr)
+
+            # 1d) Post-commit interruption (manifest written, dropped file and txn.json left behind): rolls forward cleanly.
+            (tx_model / "stale.txt").write_bytes(b"old dropped file")
+            (tx_model / ".kapitsa" / "txn.json").write_text(json.dumps({
+                "manifest_sha256": hashlib.sha256(tx_manifest.read_bytes()).hexdigest(),
+                "swaps": [], "case_renames": [], "drop": ["stale.txt"]}))
+            server.unavailable = True
+            post_dry_before = dry_run(tx_home)
+            post_off_pull = pull(tx_home)
+            check("pull: interrupted post-commit cleanup is not trusted until offline pull prunes dropped files",
+                  post_dry_before.returncode == 0 and json.loads(post_dry_before.stdout).get("downloaded") is False
+                  and post_off_pull.returncode == 0 and not (tx_model / "stale.txt").exists()
+                  and not (tx_model / ".kapitsa" / "txn.json").exists() and is_dl(tx_home),
+                  f"dry={post_dry_before.stdout} off={post_off_pull.returncode}\n{post_off_pull.stderr}")
 
             # 2) Same-length file without a digest (NOTICE: "aa" -> "bb") must be fetched when Hub commit changes.
             nd_home = root / "no-digest-refresh"
             nd_model = nd_home / "models" / "test--resume"
             nd_manifest = nd_model / ".kapitsa" / "manifest.json"
-            nd_v1 = {
-                "config.json": config,
-                "model.safetensors": b"weights nd",
-                "tokenizer.json": b"tok nd",
-                "NOTICE": b"aa",  # make_listing omits digest for NOTICE
-            }
+            nd_v1 = {"config.json": config, "model.safetensors": b"weights nd",
+                     "tokenizer.json": b"tok nd", "NOTICE": b"aa"}
             server.unavailable = False
-            server.commit = "nd-v1"
-            server.files = dict(nd_v1)
+            server.commit, server.files = "nd-v1", dict(nd_v1)
             check("pull: initial pull with unhashed NOTICE succeeds",
                   pull(nd_home).returncode == 0 and (nd_model / "NOTICE").read_bytes() == b"aa")
-            nd_v2 = dict(nd_v1, NOTICE=b"bb")  # same length (2 bytes), different content, new commit
-            server.commit = "nd-v2"
-            server.files = dict(nd_v2)
+            nd_v2 = dict(nd_v1, NOTICE=b"bb")
+            server.commit, server.files = "nd-v2", dict(nd_v2)
             server.requests.clear()
             nd_ref = pull(nd_home)
-            nd_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
             check("pull: unhashed same-length NOTICE is re-fetched when Hub commit advances",
                   nd_ref.returncode == 0 and json.loads(nd_manifest.read_bytes())["commit"] == "nd-v2"
-                  and (nd_model / "NOTICE").read_bytes() == b"bb"
-                  and nd_ranges == {"NOTICE"},
-                  f"rc={nd_ref.returncode} notice={(nd_model / 'NOTICE').read_bytes()!r} ranges={sorted(nd_ranges)}\n"
-                  f"{nd_ref.stdout}{nd_ref.stderr}")
+                  and (nd_model / "NOTICE").read_bytes() == b"bb" and rnames() == {"NOTICE"},
+                  f"rc={nd_ref.returncode} ranges={sorted(rnames())}\n{nd_ref.stdout}{nd_ref.stderr}")
 
             # 3) Revision missing required tokenizer.json must be rejected before changing or pruning the local copy.
             nd_manifest_v2 = nd_manifest.read_bytes()
-            missing_tok = {
-                "config.json": config,
-                "model.safetensors": b"weights v3",
-                "NOTICE": b"cc",
-            }
             server.commit = "nd-v3-no-tok"
-            server.files = dict(missing_tok)
+            server.files = {"config.json": config, "model.safetensors": b"weights v3", "NOTICE": b"cc"}
             server.requests.clear()
             no_tok = pull(nd_home)
-            no_tok_ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            no_tok_ranges = rnames()
             server.unavailable = True
-            no_tok_dry = dry_run(nd_home)
-            no_tok_off = pull(nd_home)
             check("pull: refresh missing required tokenizer.json fails without deleting or mutating v2 copy",
-                  no_tok.returncode != 0 and "tokenizer.json" in no_tok.stderr
-                  and not no_tok_ranges
+                  no_tok.returncode != 0 and "tokenizer.json" in no_tok.stderr and not no_tok_ranges
                   and nd_manifest.read_bytes() == nd_manifest_v2
-                  and (nd_model / "tokenizer.json").read_bytes() == nd_v2["tokenizer.json"]
-                  and (nd_model / "model.safetensors").read_bytes() == nd_v2["model.safetensors"]
-                  and (nd_model / "NOTICE").read_bytes() == b"bb"
-                  and no_tok_dry.returncode == 0 and json.loads(no_tok_dry.stdout).get("downloaded") is True
-                  and no_tok_off.returncode == 0,
-                  f"rc={no_tok.returncode} ranges={sorted(no_tok_ranges)}\n{no_tok.stderr}{no_tok_off.stderr}")
+                  and all((nd_model / k).read_bytes() == v for k, v in nd_v2.items())
+                  and is_dl(nd_home) and pull(nd_home).returncode == 0,
+                  f"rc={no_tok.returncode} ranges={sorted(no_tok_ranges)}\n{no_tok.stderr}")
+
+            # 4) Model-specific required files: Flash-Next (qwen4_exp) with PLE enabled requires an n-gram table and trunk weights.
+            fn_text = {
+                "model_type": "qwen4_exp_text", "hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 248320,
+                "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 12, "full_attention_interval": 4,
+                "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "partial_rotary_factor": 0.25,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "num_experts": 512, "num_experts_per_tok": 10,
+                "moe_intermediate_size": 640, "shared_expert_intermediate_size": 640, "hc_count": 4, "hc_lowrank": 320,
+                "indexer_budget": 2048, "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_kv_heads": 1,
+                "indexer_n_heads": 4, "max_position_embeddings": 262144, "rms_norm_eps": 1e-06,
+                "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 20000000, "split_ngram_parts": 128,
+                "make_ngram_vocab_size_divisible_by": 128, "ple_embed_dim": 2560, "ple_layer_ids": [2],
+                "ple_conv_kernel_size": 4, "output_gate_type": "sigmoid", "eos_token_id": 248044,
+                "rope_parameters": {"mrope_interleaved": True, "mrope_section": [11, 11, 10],
+                                    "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
+            }
+            fn_cfg = json.dumps({"model_type": "qwen4_exp", "text_config": fn_text}).encode()
+            fn_home = root / "flash-next-ple"
+            fn_model = fn_home / "models" / "test--resume"
+            fn_manifest = fn_model / ".kapitsa" / "manifest.json"
+            fn_v1 = {"config.json": fn_cfg, "model.safetensors": b"fn-weights-v1",
+                     "tokenizer.json": b"fn-tok", "ngram_table.bin": b"fn-table-v1"}
+            server.unavailable = False
+            server.commit, server.files = "fn-v1", dict(fn_v1)
+            check("pull: initial Flash-Next PLE pull with ngram_table.bin succeeds",
+                  pull(fn_home).returncode == 0 and (fn_model / "ngram_table.bin").read_bytes() == b"fn-table-v1")
+            fn_manifest_v1 = fn_manifest.read_bytes()
+            server.commit = "fn-v2-no-ple"
+            server.files = {"config.json": fn_cfg, "model.safetensors": b"fn-weights-v2", "tokenizer.json": b"fn-tok"}
+            server.requests.clear()
+            no_ple = pull(fn_home)
+            no_ple_ranges = rnames()
+            server.unavailable = True
+            check("pull: Flash-Next PLE refresh omitting ngram_table.bin is rejected without pruning table",
+                  no_ple.returncode != 0 and "n-gram table" in no_ple.stderr and not no_ple_ranges
+                  and fn_manifest.read_bytes() == fn_manifest_v1
+                  and (fn_model / "ngram_table.bin").read_bytes() == b"fn-table-v1"
+                  and (fn_model / "model.safetensors").read_bytes() == b"fn-weights-v1"
+                  and is_dl(fn_home) and pull(fn_home).returncode == 0,
+                  f"rc={no_ple.returncode} ranges={sorted(no_ple_ranges)}\n{no_ple.stderr}")
+            server.unavailable = False
+            server.commit = "fn-v3-ple-only"
+            server.files = {"config.json": fn_cfg, "ple.safetensors": b"fn-ple-st", "tokenizer.json": b"fn-tok"}
+            ple_only = pull(fn_home)
+            check("pull: Flash-Next refresh with ple.safetensors alone (no trunk weights) is rejected",
+                  ple_only.returncode != 0 and "safetensors weights" in ple_only.stderr
+                  and fn_manifest.read_bytes() == fn_manifest_v1 and (fn_model / "ngram_table.bin").exists(),
+                  ple_only.stderr)
+            server.commit = "fn-v4-ple-st"
+            server.files = {"config.json": fn_cfg, "model.safetensors": b"fn-weights-v4",
+                            "ple.safetensors": b"fn-ple-st", "tokenizer.json": b"fn-tok"}
+            ple_ok = pull(fn_home)
+            check("pull: Flash-Next PLE refresh migrating ngram_table.bin to ple.safetensors succeeds",
+                  ple_ok.returncode == 0 and json.loads(fn_manifest.read_bytes())["commit"] == "fn-v4-ple-st"
+                  and (fn_model / "ple.safetensors").read_bytes() == b"fn-ple-st"
+                  and not (fn_model / "ngram_table.bin").exists() and is_dl(fn_home),
+                  ple_ok.stdout + ple_ok.stderr)
     finally:
         server.shutdown()
         server.server_close()

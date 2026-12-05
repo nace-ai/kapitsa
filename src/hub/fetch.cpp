@@ -1123,6 +1123,13 @@ std::string plan_id(const SidecarPlan& p) {
 // ---------------------------------------------------------------- manifest
 
 std::string manifest_path(const std::string& dir) { return dir + "/.kapitsa/manifest.json"; }
+std::string txn_path(const std::string& dir) { return dir + "/.kapitsa/txn.json"; }
+
+std::string sha256_bytes(const std::string& s) {
+  unsigned char d[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(s.data(), CC_LONG(s.size()), d);
+  return hex(d, sizeof d);
+}
 
 std::string now_iso() {
   char b[32];
@@ -1137,7 +1144,7 @@ std::string now_iso() {
 // affine 3/4/5/6/8-bit with groups of 64 (4-bit also 32, 8-bit also 128), one format or mixed per module (the engine's
 // format_supported, model/qwen35.cpp); or Recursive's Flint in MLX 4- or 8-bit group 64 (its 4-bit export, 8-bit or mixed
 // 4/8-bit packs; model/flint.h, which checks each module's format at load).
-void check_supported(HttpClient& c, HubAuth& auth, const Listing& L) {
+json check_supported(HttpClient& c, HubAuth& auth, const Listing& L) {
   const RemoteFile* cfg = L.find("config.json");
   bool st = false;
   for (const auto& f : L.files)
@@ -1163,12 +1170,12 @@ void check_supported(HttpClient& c, HubAuth& auth, const Listing& L) {
     if (!q.is_object() || (q.value("bits", 0) != 4 && q.value("bits", 0) != 8) || q.value("group_size", 0) != 64)
       throw Error(L.repo + " is a Flint checkpoint Kapitsa does not run: it runs Flint in MLX 4- or 8-bit group 64, "
                            "as Recursive's 4-bit export, RecursiveSI/flint-int4 (`kapitsa pull flint`).");
-    return;
+    return j;
   }
   if (!t.contains("linear_num_value_heads") || !t.contains("num_hidden_layers"))
     throw Error(L.repo + " is a " + j.value("model_type", std::string("different")) + " model." + runs);
   const json q = j.value("quantization", json::object());
-  if (!q.is_object() || q.empty()) return;  // unquantized (bf16): runs as is
+  if (!q.is_object() || q.empty()) return j;  // unquantized (bf16): runs as is
   // the default format and every per-module one (mixed recipes)
   auto check = [&](const json& e) {
     const int bits = e.value("bits", q.value("bits", 0)), gs = e.value("group_size", q.value("group_size", 64));
@@ -1183,11 +1190,12 @@ void check_supported(HttpClient& c, HubAuth& auth, const Listing& L) {
   check(q);
   for (auto& [k, v] : q.items())
     if (v.is_object()) check(v);
+  return j;
 }
 
 bool keep_file(const std::string& p) {  // files of a generic repo worth fetching: the top level, no other formats
   if (p.find('/') != std::string::npos || p == ".gitattributes") return false;
-  if (p == "ngram_table.bin") return true;  // the EXL3 Qwen3.8-Flash-Next packs: the n-gram table (safetensors inside)
+  if (p == "ngram_table.bin" || p == "ple.gguf") return true;  // Flash-Next n-gram tables (safetensors / GGUF)
   for (const char* x : {".gguf", ".bin", ".pt", ".pth", ".onnx", ".h5", ".msgpack", ".ckpt", ".png", ".jpg", ".jpeg",
                         ".gif", ".webp", ".mp4"}) {
     const size_t n = strlen(x);
@@ -1218,6 +1226,8 @@ std::string sha256_file(const std::string& path) {
 }
 
 bool is_complete(const std::string& dir) {
+  struct stat st;
+  if (lstat(txn_path(dir).c_str(), &st) == 0) return false;
   try {
     const json m = json::parse(read_text(manifest_path(dir)));
     for (const auto& f : m.at("files")) {
@@ -1365,35 +1375,152 @@ struct RefreshTransferError : Error {
   using Error::Error;
 };
 
+bool is_safe_internal_relpath(const std::string& p, const char* prefix) {
+  const size_t n = strlen(prefix);
+  return p.size() > n && p.compare(0, n, prefix) == 0 && is_safe_manifest_relpath(p.substr(n));
+}
+
 bool is_safetensors_path(const std::string& p) {
   return p.size() > 12 && p.compare(p.size() - 12, 12, ".safetensors") == 0;
 }
 
-// Verify a refresh listing carries every file the engine loads unconditionally before changing the local copy.
-void check_refresh_required_listing(const Listing& L) {
-  bool has_config = false, has_tokenizer = false, has_weights = false;
-  for (const auto& f : L.files) {
-    if (!keep_file(f.path)) continue;
-    if (f.path == "config.json" && f.size > 0) has_config = true;
-    else if (f.path == "tokenizer.json" && f.size > 0) has_tokenizer = true;
-    else if (is_safetensors_path(f.path) && f.size > 0) has_weights = true;
-  }
-  if (!has_config || !has_tokenizer || !has_weights) {
-    const std::string missing = !has_config ? "config.json" : !has_tokenizer ? "tokenizer.json" : "safetensors weights";
-    throw Error(L.repo + " is missing required file " + missing + "; keeping the local copy unchanged.");
-  }
+bool is_trunk_weight_path(const std::string& p) {
+  return is_safetensors_path(p) && p.rfind("._", 0) != 0 && p != "ple.safetensors" && p != "mtp.safetensors";
 }
 
-void check_dir_has_required_files(const std::string& dir, const ojson& mfiles) {
-  uint64_t sz = 0;
-  bool has_weights = false;
+bool is_ple_table(const std::string& p) {
+  return p == "ple.safetensors" || p == "ngram_table.bin" || p == "ple.gguf";
+}
+
+bool requires_ple_table(const json& cfg) {
+  if (qwen_layout(cfg) != QwenLayout::qwen4exp) return false;
+  const json& t = cfg.contains("text_config") && cfg["text_config"].is_object() ? cfg["text_config"] : cfg;
+  return t.contains("ple_layer_ids") && t["ple_layer_ids"].is_array() && !t["ple_layer_ids"].empty() &&
+         t["ple_layer_ids"][0].is_number() && t["ple_layer_ids"][0].get<int>() >= 1;
+}
+
+std::string missing_required_file(const std::vector<std::string>& names, const json& cfg) {
+  bool has_config = false, has_tokenizer = false, has_weights = false, has_ple = false;
+  for (const auto& p : names) {
+    if (p == "config.json") has_config = true;
+    else if (p == "tokenizer.json") has_tokenizer = true;
+    else if (is_trunk_weight_path(p)) has_weights = true;
+    if (is_ple_table(p)) has_ple = true;
+  }
+  if (!has_config) return "config.json";
+  if (!has_tokenizer) return "tokenizer.json";
+  if (!has_weights) return "safetensors weights";
+  if (requires_ple_table(cfg) && !has_ple) return "n-gram table (ple.safetensors, ngram_table.bin, or ple.gguf)";
+  return "";
+}
+
+// Verify a refresh listing carries every file the engine loads unconditionally before changing the local copy.
+void check_refresh_required_listing(const Listing& L, const json& cfg) {
+  std::vector<std::string> names;
+  for (const auto& f : L.files)
+    if (keep_file(f.path) && f.size > 0) names.push_back(f.path);
+  if (const std::string missing = missing_required_file(names, cfg); !missing.empty())
+    throw Error(L.repo + " is missing required file " + missing + "; keeping the local copy unchanged.");
+}
+
+void check_dir_has_required_files(const std::string& dir, const ojson& mfiles, const json& cfg) {
+  std::vector<std::string> names;
   for (const auto& e : mfiles) {
     if (!e.contains("path") || !e["path"].is_string()) continue;
     const std::string rel = e["path"].get<std::string>();
-    if (is_safetensors_path(rel) && file_size(dir + "/" + rel, sz) && sz > 0) has_weights = true;
+    uint64_t sz = 0;
+    if (file_size(dir + "/" + rel, sz) && sz > 0) names.push_back(rel);
   }
-  if (!file_size(dir + "/config.json", sz) || sz == 0 || !file_size(dir + "/tokenizer.json", sz) || sz == 0 || !has_weights)
+  if (!missing_required_file(names, cfg).empty())
     throw Error("Refreshed model in " + tilde(dir) + " is missing required files; keeping the local copy unchanged.");
+}
+
+// Roll forward a committed refresh or roll back an interrupted one before trusting manifest.json.
+bool recover_refresh_txn(const std::string& dir) {
+  struct stat st;
+  const std::string tp = txn_path(dir);
+  if (lstat(tp.c_str(), &st) != 0) return true;
+  json txn;
+  try {
+    txn = json::parse(read_text(tp));
+    if (!txn.is_object() || txn.value("manifest_sha256", std::string()).empty()) return false;
+  } catch (...) {
+    return false;
+  }
+  std::string have_sha;
+  const bool committed =
+      hash_file(manifest_path(dir), &have_sha, nullptr) && have_sha == txn["manifest_sha256"].get<std::string>();
+  std::error_code ec;
+  if (committed) {
+    std::unordered_set<std::string> keep_names;
+    std::unordered_map<FileId, std::string, FileIdHash> keep_ids;
+    try {
+      const json m = json::parse(read_text(manifest_path(dir)));
+      for (const auto& e : m.at("files")) {
+        const std::string rel = e.at("path").get<std::string>();
+        keep_names.insert(rel);
+        if (lstat((dir + "/" + rel).c_str(), &st) == 0) keep_ids.emplace(FileId{st.st_dev, st.st_ino}, rel);
+      }
+    } catch (...) {
+      return false;
+    }
+    if (txn.contains("drop") && txn["drop"].is_array()) {
+      for (const auto& d : txn["drop"]) {
+        if (!d.is_string()) continue;
+        const std::string rel = d.get<std::string>();
+        if (!is_safe_manifest_relpath(rel) || keep_names.count(rel)) continue;
+        const std::string path = dir + "/" + rel;
+        if (lstat(path.c_str(), &st) == 0 && !keep_ids.count(FileId{st.st_dev, st.st_ino})) unlink(path.c_str());
+      }
+    }
+    std::filesystem::remove_all(dir + "/.kapitsa/backup", ec);
+    std::filesystem::remove_all(dir + "/.kapitsa/stage", ec);
+    return unlink(tp.c_str()) == 0 || errno == ENOENT;
+  }
+  if (txn.contains("case_renames") && txn["case_renames"].is_array()) {
+    const auto& crs = txn["case_renames"];
+    for (size_t i = crs.size(); i-- > 0;) {
+      if (!crs[i].is_object()) return false;
+      const std::string from = crs[i].value("from", std::string()), to = crs[i].value("to", std::string());
+      if (!is_safe_manifest_relpath(from) || !is_safe_manifest_relpath(to)) return false;
+      const std::string to_p = dir + "/" + to;
+      if (lstat(to_p.c_str(), &st) == 0 && rename(to_p.c_str(), (dir + "/" + from).c_str()) != 0) return false;
+    }
+  }
+  if (txn.contains("swaps") && txn["swaps"].is_array()) {
+    const auto& sws = txn["swaps"];
+    for (size_t i = sws.size(); i-- > 0;) {
+      if (!sws[i].is_object()) return false;
+      const std::string stage_rel = sws[i].value("stage", std::string()), live_rel = sws[i].value("live", std::string()),
+                        restore_rel = sws[i].value("restore", std::string()), backup_rel = sws[i].value("backup", std::string());
+      if (!is_safe_internal_relpath(stage_rel, ".kapitsa/stage/") || !is_safe_manifest_relpath(live_rel) ||
+          !is_safe_manifest_relpath(restore_rel) ||
+          (!backup_rel.empty() && !is_safe_internal_relpath(backup_rel, ".kapitsa/backup/")))
+        return false;
+      const std::string stage = dir + "/" + stage_rel, live = dir + "/" + live_rel, restore = dir + "/" + restore_rel,
+                        backup = backup_rel.empty() ? "" : (dir + "/" + backup_rel);
+      const bool has_backup = !backup.empty() && lstat(backup.c_str(), &st) == 0;
+      const bool has_stage = lstat(stage.c_str(), &st) == 0;
+      const bool has_live = lstat(live.c_str(), &st) == 0;
+      if (!backup.empty()) {
+        if (has_backup) {
+          if (has_live && !has_stage) {
+            std::filesystem::create_directories(dirname_of(stage), ec);
+            if (rename(live.c_str(), stage.c_str()) != 0) return false;
+          }
+          std::filesystem::create_directories(dirname_of(restore), ec);
+          if (rename(backup.c_str(), restore.c_str()) != 0) return false;
+        } else if (!has_stage) {
+          return false;
+        }
+      } else if (has_live && !has_stage) {
+        std::filesystem::create_directories(dirname_of(stage), ec);
+        if (rename(live.c_str(), stage.c_str()) != 0) return false;
+      }
+    }
+  }
+  std::filesystem::remove_all(dir + "/.kapitsa/backup", ec);
+  return unlink(tp.c_str()) == 0 || errno == ENOENT;
 }
 
 // Validate that staged files and destination paths can be committed before mutating any live file.
@@ -1422,6 +1549,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   const bool adopt = is_dir(ref.dir) && !is_dir(ref.dir + "/.kapitsa");
   mkdirs(ref.dir);
   FolderLock lock(ref.dir);
+  const bool unrecovered_txn = !recover_refresh_txn(ref.dir);
   const bool unpinned = is_unpinned_repo(ref);
   if (!unpinned && is_current(ref)) return ref.dir;  // another kapitsa just finished it
   const bool had_complete = unpinned && is_complete(ref.dir);
@@ -1474,10 +1602,11 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
       fn();
     }
   };
+  json repo_config;
   if (ref.kind == ModelRef::kRepo) {
     run_refresh_step([&] {
-      check_supported(api, auth, main);
-      if (had_complete) check_refresh_required_listing(main);
+      repo_config = check_supported(api, auth, main);
+      if (had_complete) check_refresh_required_listing(main, repo_config);
     });
   }
 
@@ -1600,8 +1729,8 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
     uint64_t check_bytes = 0;
     for (size_t i = 0; i < targets.size(); ++i) {
       const Target& t = *targets[i];
-      // Across a revision change, never assume equal length proves equal content when no digest is available.
-      if (had_complete && t.sha256.empty() && t.blob.empty()) {
+      // Across a revision change or unrecovered transaction, never assume equal length proves equal content.
+      if ((had_complete || unrecovered_txn) && t.sha256.empty() && t.blob.empty()) {
         matches[i] = 0;
         continue;
       }
@@ -1803,12 +1932,12 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   m["total_bytes"] = total;
   m["completed_at"] = now_iso();
   m["kapitsa"] = KAPITSA_VERSION;
+  const std::string manifest_body = m.dump(2) + "\n";
   if (had_complete) {
-    // Publish staged replacements, case-only spelling alignments, and the new manifest as one rollback-safe
-    // transaction; dropped old files are unlinked once the new manifest is written.
+    // Persist the commit journal before mutating live files so crashes and exceptions recover cleanly.
     run_refresh_step([&] {
       preflight_staged_commit(ref.dir, staged_commit);
-      std::unordered_map<FileId, std::string, FileIdHash> old_by_id;
+      std::unordered_map<FileId, std::string, FileIdHash> old_by_id, unchanged_keep_ids;
       for (const auto& old_rel : old_manifest_files) {
         if (!is_safe_manifest_relpath(old_rel)) continue;
         struct stat st;
@@ -1819,93 +1948,78 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
         std::error_code ec;
         std::filesystem::remove_all(backup_dir, ec);
       }
-      struct Swap {
-        std::string stage_path, live_path, restore_path, backup_path;
-        bool installed = false;
-      };
-      std::vector<Swap> swaps;
-      std::vector<std::pair<std::string, std::string>> case_renames;
-      std::unordered_set<std::string> backed_up_olds;
-      auto rollback = [&] {
-        std::error_code ec;
-        for (auto it = case_renames.rbegin(); it != case_renames.rend(); ++it)
-          rename(it->second.c_str(), it->first.c_str());
-        for (auto it = swaps.rbegin(); it != swaps.rend(); ++it) {
-          if (it->installed) {
-            std::filesystem::create_directories(dirname_of(it->stage_path), ec);
-            if (rename(it->live_path.c_str(), it->stage_path.c_str()) != 0) unlink(it->live_path.c_str());
+      std::unordered_set<std::string> staged_labels, backed_up_olds, keep_names;
+      json swaps_j = json::array(), case_j = json::array(), drop_j = json::array();
+      bool need_backup = false;
+      for (size_t idx = 0; idx < staged_commit.size(); ++idx) {
+        Target* t = staged_commit[idx];
+        staged_labels.insert(t->label);
+        std::string restore = t->label, backup;
+        struct stat st;
+        if (lstat(t->final_path.c_str(), &st) == 0) {
+          if (S_ISDIR(st.st_mode)) throw Error(disk_error(EISDIR, t->final_path));
+          if (const auto it = old_by_id.find(FileId{st.st_dev, st.st_ino}); it != old_by_id.end()) {
+            restore = it->second;
+            backed_up_olds.insert(it->second);
           }
-          if (!it->backup_path.empty()) {
-            std::filesystem::create_directories(dirname_of(it->restore_path), ec);
-            rename(it->backup_path.c_str(), it->restore_path.c_str());
-          }
+          backup = ".kapitsa/backup/" + std::to_string(idx);
+          need_backup = true;
         }
-        std::filesystem::remove_all(backup_dir, ec);
-      };
-      std::unordered_set<std::string> keep_names;
-      std::unordered_map<FileId, std::string, FileIdHash> keep_ids;
-      try {
-        if (!staged_commit.empty()) mkdirs(backup_dir);
-        for (size_t idx = 0; idx < staged_commit.size(); ++idx) {
-          Target* t = staged_commit[idx];
-          Swap sw{t->stage_path, t->final_path, t->final_path, "", false};
-          struct stat st;
-          if (lstat(t->final_path.c_str(), &st) == 0) {
-            if (S_ISDIR(st.st_mode)) throw Error(disk_error(EISDIR, t->final_path));
-            if (const auto it = old_by_id.find(FileId{st.st_dev, st.st_ino}); it != old_by_id.end()) {
-              sw.restore_path = ref.dir + "/" + it->second;
-              backed_up_olds.insert(it->second);
-            }
-            sw.backup_path = backup_dir + "/" + std::to_string(idx);
-            if (rename(sw.restore_path.c_str(), sw.backup_path.c_str()) != 0)
-              throw Error(disk_error(errno, sw.restore_path));
-            swaps.push_back(sw);
-          } else {
-            swaps.push_back(sw);
-          }
-          mkdirs(dirname_of(t->final_path));
-          if (rename(t->stage_path.c_str(), t->final_path.c_str()) != 0)
-            throw Error(disk_error(errno, t->final_path));
-          swaps.back().installed = true;
-        }
-        for (const auto& e : mfiles) {
-          if (!e.contains("path") || !e["path"].is_string()) continue;
-          const std::string rel = e["path"].get<std::string>();
-          keep_names.insert(rel);
-          struct stat st;
-          if (lstat((ref.dir + "/" + rel).c_str(), &st) == 0) keep_ids.emplace(FileId{st.st_dev, st.st_ino}, rel);
-        }
-        for (const auto& old_rel : old_manifest_files) {
-          if (!is_safe_manifest_relpath(old_rel) || keep_names.count(old_rel) || backed_up_olds.count(old_rel)) continue;
-          const std::string old_path = ref.dir + "/" + old_rel;
-          struct stat st;
-          if (lstat(old_path.c_str(), &st) != 0) continue;
-          if (const auto it = keep_ids.find(FileId{st.st_dev, st.st_ino}); it != keep_ids.end()) {
-            const std::string new_path = ref.dir + "/" + it->second;
-            if (rename(old_path.c_str(), new_path.c_str()) != 0) throw Error(disk_error(errno, new_path));
-            case_renames.emplace_back(old_path, new_path);
-          }
-        }
-        if (ref.kind == ModelRef::kRepo) check_dir_has_required_files(ref.dir, mfiles);
-        write_atomic(manifest_path(ref.dir), m.dump(2) + "\n");
-      } catch (...) {
-        rollback();
-        throw;
+        swaps_j.push_back(json{{"stage", ".kapitsa/stage/" + t->label}, {"live", t->label}, {"restore", restore}, {"backup", backup}});
+      }
+      for (const auto& e : mfiles) {
+        if (!e.contains("path") || !e["path"].is_string()) continue;
+        const std::string rel = e["path"].get<std::string>();
+        keep_names.insert(rel);
+        if (staged_labels.count(rel)) continue;
+        struct stat st;
+        if (lstat((ref.dir + "/" + rel).c_str(), &st) == 0) unchanged_keep_ids.emplace(FileId{st.st_dev, st.st_ino}, rel);
       }
       for (const auto& old_rel : old_manifest_files) {
         if (!is_safe_manifest_relpath(old_rel) || keep_names.count(old_rel) || backed_up_olds.count(old_rel)) continue;
-        const std::string old_path = ref.dir + "/" + old_rel;
         struct stat st;
-        if (lstat(old_path.c_str(), &st) != 0) continue;
-        if (keep_ids.count(FileId{st.st_dev, st.st_ino})) continue;
-        unlink(old_path.c_str());
+        if (lstat((ref.dir + "/" + old_rel).c_str(), &st) != 0) continue;
+        if (const auto it = unchanged_keep_ids.find(FileId{st.st_dev, st.st_ino}); it != unchanged_keep_ids.end())
+          case_j.push_back(json{{"from", old_rel}, {"to", it->second}});
+        else
+          drop_j.push_back(old_rel);
       }
-      std::error_code ec;
-      std::filesystem::remove_all(backup_dir, ec);
-      std::filesystem::remove_all(ref.dir + "/.kapitsa/stage", ec);
+      const json txn{{"manifest_sha256", sha256_bytes(manifest_body)}, {"swaps", swaps_j}, {"case_renames", case_j}, {"drop", drop_j}};
+      write_atomic(txn_path(ref.dir), txn.dump() + "\n");
+      try {
+        if (need_backup) mkdirs(backup_dir);
+        for (const auto& sw : swaps_j) {
+          const std::string live = ref.dir + "/" + sw["live"].get<std::string>();
+          const std::string stage = ref.dir + "/" + sw["stage"].get<std::string>();
+          if (const std::string backup_rel = sw["backup"].get<std::string>(); !backup_rel.empty()) {
+            const std::string restore = ref.dir + "/" + sw["restore"].get<std::string>();
+            if (rename(restore.c_str(), (ref.dir + "/" + backup_rel).c_str()) != 0) throw Error(disk_error(errno, restore));
+          }
+          mkdirs(dirname_of(live));
+          if (rename(stage.c_str(), live.c_str()) != 0) throw Error(disk_error(errno, live));
+        }
+        for (const auto& cr : case_j) {
+          const std::string to_p = ref.dir + "/" + cr["to"].get<std::string>();
+          if (rename((ref.dir + "/" + cr["from"].get<std::string>()).c_str(), to_p.c_str()) != 0) throw Error(disk_error(errno, to_p));
+        }
+        if (ref.kind == ModelRef::kRepo) check_dir_has_required_files(ref.dir, mfiles, repo_config);
+        write_atomic(manifest_path(ref.dir), manifest_body);
+      } catch (...) {
+        try {
+          recover_refresh_txn(ref.dir);
+        } catch (...) {
+        }
+        throw;
+      }
+      if (!recover_refresh_txn(ref.dir))
+        throw Error("Can't finish refresh cleanup in " + tilde(ref.dir) + ".");
     });
   } else {
-    write_atomic(manifest_path(ref.dir), m.dump(2) + "\n");
+    write_atomic(manifest_path(ref.dir), manifest_body);
+    std::error_code ec;
+    std::filesystem::remove_all(ref.dir + "/.kapitsa/backup", ec);
+    std::filesystem::remove_all(ref.dir + "/.kapitsa/stage", ec);
+    unlink(txn_path(ref.dir).c_str());
   }
   if (opt.updated) *opt.updated = true;
   for (const auto& t : targets)  // the companions' part folders (dflash/ ...), then the parts folder: empty now
