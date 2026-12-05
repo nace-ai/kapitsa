@@ -2426,7 +2426,7 @@ static int rm(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     hub::ModelRef ref;
     try {
-      ref = hub::resolve(argv[i]);
+      ref = hub::resolve(argv[i], /*for_removal=*/true);
     } catch (const hub::Error& e) {
       return fail(e.what(), 2);
     }

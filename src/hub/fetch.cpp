@@ -1384,10 +1384,6 @@ void clear_stage(const std::string& path) {
   if (ec) throw Error("Can't clear " + tilde(path) + ": " + ec.message() + ".");
 }
 
-std::string refresh_stage(const std::string& dir) {
-  return dirname_of(dir) + "/.kapitsa-refresh-" + std::filesystem::path(dir).filename().string();
-}
-
 bool has_chat_template(const std::string& dir) {
   if (!read_text(dir + "/chat_template.jinja").empty()) return true;
   const json cfg = json::parse(read_text(dir + "/tokenizer_config.json"), nullptr, false);
@@ -1845,12 +1841,11 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
 }
 
 std::optional<uint64_t> remove_download(const ModelRef& ref) {
-  const bool unpinned = ref.kind == ModelRef::kRepo && ref.revision.empty();
+  const std::string stage = refresh_stage(ref.dir);
   std::optional<FolderLock> lock;
-  if (unpinned) lock.emplace(ref.dir, true);
-  const std::string stage = unpinned ? refresh_stage(ref.dir) : "";
+  if (!stage.empty()) lock.emplace(ref.dir, true);
   struct stat st;
-  const bool has_stage = unpinned && lstat(stage.c_str(), &st) == 0;
+  const bool has_stage = !stage.empty() && lstat(stage.c_str(), &st) == 0;
   if (!has_stage && lstat(ref.dir.c_str(), &st) != 0) return std::nullopt;
   uint64_t bytes = freeable_bytes(ref.dir);
   if (has_stage) {
