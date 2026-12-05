@@ -436,6 +436,14 @@ class Engine {
     } ssd;
   };
   View view() const;
+  // Summary of the SSD prefix cache for `kapitsa serve`'s startup card (waits briefly for the initial store open).
+  struct DiskStartup {
+    bool supported = false, enabled = false, ready = false, opening = false;
+    std::string note;
+    size_t entries = 0;
+    uint64_t bytes = 0, limit = 0;
+  };
+  DiskStartup disk_startup(int wait_ms = 500) const;
   // Splash mode (EngineOptions::splash_model): generation runs in the Splash child; chat() refuses (it is the native
   // path), and the caller picks chat_splash(), which has chat()'s signature and results.
   bool splash_mode() const { return splash_ != nullptr; }
@@ -560,6 +568,7 @@ class Engine {
     std::vector<std::pair<int32_t, uint64_t>> fills;
     uint64_t version = 0, disk_version = 0;
     bool live_ok = false;
+    uint64_t disk_read_bytes = 0;
   };
   // A free slot for a request (nullptr: every slot is busy). `arrival`: the request's number (requests_ when it
   // arrived); mm: the prompt's images (null for text), when `prompt` holds its prefix-reuse keys; key: its
@@ -828,6 +837,17 @@ class Engine {
   // refuse() must be read back by refused(), and a slot outside the store must read 0. A store is not built without a
   // model, so its wiring is checked here (api_test, no model loaded) rather than through the helpers alone (#467).
   static bool disk_wait_selftest(size_t slots);
+  // One piece read by disk_restore(): its kind, content key, exact expected header metadata, payload size, and sink.
+  struct DiskRestorePiece {
+    pcache::Kind kind = pcache::kKv;
+    pcache::Key key;
+    std::string meta;
+    uint64_t bytes = 0;
+    std::function<void(uint64_t off, const uint8_t* src, size_t n)> in;
+  };
+  // Reads all pieces in parallel, writing the exact sum of bytes read by this restore into *read_bytes (0 on failure).
+  static bool disk_read_pieces(pcache::Store& store, const std::vector<DiskRestorePiece>& pieces, uint64_t* read_bytes,
+                               const std::function<void(size_t)>& after_piece = nullptr);
 };
 
 } // namespace ni
