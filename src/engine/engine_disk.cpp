@@ -297,6 +297,10 @@ struct Engine::Disk {
         const DFlashSeq& r = c < 0 ? *slot.dseq : *slot.dckpts[size_t(c)];
         bufs.push_back(r.ring_k), bufs.push_back(r.ring_v);
       }
+      if (en.lili_ && !(sn.flags & pcache::Snap::kPrefix)) {
+        const LiliSeq& r = c < 0 ? *slot.lseq : *slot.lckpts[size_t(c)];
+        bufs.push_back(r.ring_k), bufs.push_back(r.ring_v), bufs.push_back(r.anchor);
+      }
       Gather g;
       pcache::Hasher h;
       for (const Buffer& b : bufs) g.add(b.ptr(), b.size), h.u64(b.size);
@@ -348,6 +352,11 @@ int Engine::reuse_start(const Slot& slot, size_t common, int n) {
   return best;
 }
 
+void Engine::disk_copied_fills(Slot& dst, const Slot& src, int n) {
+  dst.fills = src.fills;
+  dc::cut_fills(dst.fills, n);
+}
+
 void Engine::disk_filled(Slot& slot, int start, int end) {
   dc::cut_fills(slot.fills, start);
   if (end > start) {
@@ -375,8 +384,8 @@ void Engine::disk_start() {
   if (quota == 0) return;
   const std::string fmt = model_->disk_format();
   if (fmt.empty()) {
-    logi("SSD prefix cache: off: not available for this model's states yet (the Qwen3.5-family models, single-Mac "
-         "Flash-Next, Flint and Dory are)");
+    logi("SSD prefix cache: off: not available for this model's states yet (Qwen3.5-family, single-Mac "
+         "Flash-Next, Flint, Nemotron-H, and Dory are)");
     return;
   }
   // one refused-version entry per slot (the store's write-behind skips a slot only while its own entry says so, #467)
@@ -389,13 +398,15 @@ void Engine::disk_start() {
   d->capture_max = std::min<uint64_t>(pcache::kGiB, dc::ram_bytes() / 32);
   const char* root = getenv("NI_DISK_CACHE_DIR");
   d->root = root && *root ? root : hub::home_dir() + "/prefix-cache";
-  const std::string mode = dfl_ ? "DFlash2 drafter (" + std::to_string(dfl_->bits()) + "-bit), its context ring"
-                           : spec_ ? std::string("MTP head: its KV rows and gathered draft rows")
-                                   : std::string("no drafter");
+  const std::string mode = dfl_  ? "DFlash2 drafter (" + std::to_string(dfl_->bits()) + "-bit), its context ring"
+                         : lili_ ? std::string(lili_->name()) + " drafter, its context ring"
+                         : spec_ ? std::string("MTP head: its KV rows and gathered draft rows")
+                                 : std::string("no drafter");
+  const std::string drafter_dir = dfl_ ? dfl_dir_ : lili_ ? lili_dir_ : std::string();
   d->about = "Kapitsa SSD prefix cache, state format " + std::to_string(dc::kStateFormat) +
              " (src/engine/engine_disk.cpp)\nmodel: " + opts_.model_dir + "\n" +
              dc::folder_id(opts_.model_dir) + "states: " + fmt + "\ndecoding: " + mode + "\n" +
-             (dfl_ ? "drafter: " + dfl_dir_ + "\n" + dc::folder_id(dfl_dir_) : std::string()) +
+             (!drafter_dir.empty() ? "drafter: " + drafter_dir + "\n" + dc::folder_id(drafter_dir) : std::string()) +
              "KV rows per block: " + std::to_string(kBlockRows) + "\n";
   d->ns_key = pcache::Hasher().str(d->about).done();
   d->ns = d->ns_key.hex();
@@ -428,21 +439,29 @@ std::unique_ptr<Engine::DiskPlan> Engine::disk_plan(const Slot& slot) const {
   struct C {
     int pos, src;
     uint32_t flags;
+    uint8_t prod;
   };
   std::vector<C> cs;
-  if (slot.live_ok && live >= d.min_pos) cs.push_back({live, -1, pcache::Snap::kLive});
+  auto prod_ok = [&](uint8_t p) { return !nh_ || p == 1 || p == 2; };
+  if (slot.live_ok && live >= d.min_pos && prod_ok(slot.prod)) cs.push_back({live, -1, pcache::Snap::kLive, slot.prod});
   for (bool want_prefix : {false, true}) {
     for (size_t i = 0; i < slot.ckpts.size(); ++i) {
       const TurnCheckpoint& c = slot.ckpts[i];
-      if (c.temporary || c.prefix != want_prefix) continue;
+      if (c.temporary || c.prefix != want_prefix || !prod_ok(c.prod)) continue;
       if (dfl_ && !c.prefix && !slot.dckpts[i]) continue;
+      if (lili_ && !c.prefix && !slot.lckpts[i]) continue;
       std::vector<Buffer> bufs;  // (a checkpoint without its whole state, as Dory's rings when memory was short: none)
       model_->disk_state(*slot.seq, &c, bufs);
       const bool whole = std::all_of(bufs.begin(), bufs.end(), [](const Buffer& b) { return b.mtl != nullptr; });
       const bool dup = std::any_of(cs.begin(), cs.end(), [&](const C& x) { return x.pos == c.pos; });
       if (c.pos >= d.min_pos && c.pos <= live && !dup && whole)
-        cs.push_back({c.pos, int(i), (c.query ? pcache::Snap::kQuery : 0u) | (c.prefix ? pcache::Snap::kPrefix : 0u)});
+        cs.push_back({c.pos, int(i), (c.query ? pcache::Snap::kQuery : 0u) | (c.prefix ? pcache::Snap::kPrefix : 0u),
+                      c.prod});
     }
+  }
+  if (nh_ && cs.size() > 1) {
+    const uint8_t keep = cs.front().prod;
+    cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const C& x) { return x.prod != keep; }), cs.end());
   }
   if (cs.empty()) return nullptr;
   std::sort(cs.begin(), cs.end(), [](const C& a, const C& b) { return a.pos < b.pos; });
@@ -486,6 +505,14 @@ std::unique_ptr<Engine::DiskPlan> Engine::disk_plan(const Slot& slot) const {
         const DFlashSeq& r = c.src < 0 ? *slot.dseq : *slot.dckpts[size_t(c.src)];
         sn.dctx = r.ctx, sn.dvalid = r.valid_lo;
       }
+    } else if (lili_) {
+      if (c.flags & pcache::Snap::kPrefix) {
+        sn.dctx = 0, sn.dvalid = c.pos;
+      } else {
+        const LiliSeq& r = c.src < 0 ? *slot.lseq : *slot.lckpts[size_t(c.src)];
+        sn.dctx = r.ctx;
+        sn.dvalid = std::max(r.valid_lo, std::max(0, r.hi - lili_->window()));
+      }
     }
     const int fb = c.pos / kBlockRows;
     const pcache::Key at = chain(fb == 0 ? d.ns_key : full[size_t(fb - 1)], fb * kBlockRows, c.pos);
@@ -494,7 +521,7 @@ std::unique_ptr<Engine::DiskPlan> Engine::disk_plan(const Slot& slot) const {
     p->src.push_back(c.src);
   }
   if (d.mtp && q35_) e.vocab = q35_->draft_vocab_ids(*slot.seq, &e.vocab_scanned);
-  e.tag = dory_ ? uint32_t(slot.loops) : 0;  // (a looped model's KV holds the loop count that computed it)
+  e.tag = dory_ ? uint32_t(slot.loops) : nh_ ? uint32_t(cs.front().prod) : 0;  // (loop count, or Nemotron-H GPU/ANE producer)
   e.attach = dc::images_of(slot.img_spans, slot.img_digests, N);
   e.conv = pcache::conversation_key(slot.key);  // (its last request's: chat() sets the next one's after disk_leaving)
   return p;
@@ -959,8 +986,10 @@ bool Engine::disk_restore(Slot& slot, const pcache::Hit& hit) {
   }
   std::vector<Buffer> bufs;
   model_->disk_state(s, nullptr, bufs);
-  if (dfl_ && !(sn.flags & pcache::Snap::kPrefix))
-    bufs.push_back(slot.dseq->ring_k), bufs.push_back(slot.dseq->ring_v);
+  const bool has_draft = !(sn.flags & pcache::Snap::kPrefix);
+  if (dfl_ && has_draft) bufs.push_back(slot.dseq->ring_k), bufs.push_back(slot.dseq->ring_v);
+  if (lili_ && has_draft)
+    bufs.push_back(slot.lseq->ring_k), bufs.push_back(slot.lseq->ring_v), bufs.push_back(slot.lseq->anchor);
   Gather st;
   pcache::Hasher h;
   for (const Buffer& b : bufs) st.add(b.ptr(), b.size), h.u64(b.size);
@@ -968,6 +997,8 @@ bool Engine::disk_restore(Slot& slot, const pcache::Hit& hit) {
   s.n_pend = 0;
   s.n_back = 0;
   s.pend_tree = false;
+  s.pend_pos = 0;
+  s.pend_half = 0;
   const double t0 = now_ms();
   const uint64_t r0 = d.store.stats().read;
   // the reads take no GPU turn: the slot is this request's alone, and other requests go on meanwhile. The pieces (the
@@ -1033,10 +1064,19 @@ bool Engine::disk_restore(Slot& slot, const pcache::Hit& hit) {
     if (sn.flags & pcache::Snap::kPrefix) DFlash2::reset(*slot.dseq);
     slot.dseq->ctx = sn.dctx, slot.dseq->valid_lo = sn.dvalid;
   }
+  if (lili_) {
+    if (sn.flags & pcache::Snap::kPrefix) NhDrafter::reset(*slot.lseq);
+    else {
+      slot.lseq->ctx = sn.dctx;
+      slot.lseq->hi = sn.dctx;
+      slot.lseq->valid_lo = sn.dvalid;
+    }
+  }
   if (d.mtp && q35_) q35_->draft_vocab_restore(s, e.vocab, e.vocab_scanned);
   model_->disk_restored(s);
   slot.turns = std::max(slot.turns, 2);
   slot.live_ok = false;
+  slot.prod = nh_ ? uint8_t(e.tag) : 0;
   logi("SSD cache: read %d tokens of a stored conversation into slot %d (%.0f MB in %.0f ms)", P, idx,
        (d.store.stats().read - r0) / 1e6, now_ms() - t0);
   return true;
