@@ -1487,6 +1487,10 @@ bool recover_refresh_txn(const std::string& dir) {
       if (lstat(to_p.c_str(), &st) == 0 && rename(to_p.c_str(), (dir + "/" + from).c_str()) != 0) return false;
     }
   }
+  auto move_into = [&](const std::string& src, const std::string& dst) {
+    std::filesystem::create_directories(dirname_of(dst), ec);
+    return rename(src.c_str(), dst.c_str()) == 0;
+  };
   if (txn.contains("swaps") && txn["swaps"].is_array()) {
     const auto& sws = txn["swaps"];
     for (size_t i = sws.size(); i-- > 0;) {
@@ -1500,27 +1504,57 @@ bool recover_refresh_txn(const std::string& dir) {
       const std::string stage = dir + "/" + stage_rel, live = dir + "/" + live_rel, restore = dir + "/" + restore_rel,
                         backup = backup_rel.empty() ? "" : (dir + "/" + backup_rel);
       const bool has_backup = !backup.empty() && lstat(backup.c_str(), &st) == 0;
-      const bool has_stage = lstat(stage.c_str(), &st) == 0;
-      const bool has_live = lstat(live.c_str(), &st) == 0;
+      const bool has_stage = lstat(stage.c_str(), &st) == 0, has_live = lstat(live.c_str(), &st) == 0;
       if (!backup.empty()) {
         if (has_backup) {
-          if (has_live && !has_stage) {
-            std::filesystem::create_directories(dirname_of(stage), ec);
-            if (rename(live.c_str(), stage.c_str()) != 0) return false;
-          }
-          std::filesystem::create_directories(dirname_of(restore), ec);
-          if (rename(backup.c_str(), restore.c_str()) != 0) return false;
+          if ((has_live && !has_stage && !move_into(live, stage)) || !move_into(backup, restore)) return false;
         } else if (!has_stage) {
           return false;
         }
-      } else if (has_live && !has_stage) {
-        std::filesystem::create_directories(dirname_of(stage), ec);
-        if (rename(live.c_str(), stage.c_str()) != 0) return false;
+      } else if (has_live && !has_stage && !move_into(live, stage)) {
+        return false;
       }
     }
   }
   std::filesystem::remove_all(dir + "/.kapitsa/backup", ec);
   return unlink(tp.c_str()) == 0 || errno == ENOENT;
+}
+
+// Verify no two incoming manifest paths resolve to the same entry on the destination volume.
+void check_incoming_path_collisions(const std::string& dir, const std::string& label, const ojson& mfiles) {
+  const std::string probe = dir + "/.kapitsa/preflight";
+  struct Guard {
+    std::string p;
+    ~Guard() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+  } guard{probe};
+  std::error_code ec;
+  std::filesystem::remove_all(probe, ec);
+  mkdirs(probe);
+  std::unordered_map<FileId, std::string, FileIdHash> seen;
+  for (const auto& e : mfiles) {
+    if (!e.contains("path") || !e["path"].is_string()) continue;
+    const std::string rel = e["path"].get<std::string>();
+    if (!is_safe_manifest_relpath(rel))
+      throw Error(label + " has an invalid file path (" + rel + "); keeping the local copy unchanged.");
+    const std::string full = probe + "/" + rel, parent = dirname_of(full);
+    if (parent != probe && !std::filesystem::create_directories(parent, ec) && !is_dir(parent))
+      throw Error(label + " has colliding paths on this volume (" + rel + "); keeping the local copy unchanged.");
+    const int fd = open(full.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) {
+      if (errno == EEXIST || errno == EISDIR || errno == ENOTDIR) {
+        struct stat st;
+        std::string other;
+        if (lstat(full.c_str(), &st) == 0)
+          if (const auto it = seen.find(FileId{st.st_dev, st.st_ino}); it != seen.end()) other = it->second;
+        throw Error(label + " has filenames that resolve to the same path on this volume (" +
+                    (other.empty() ? rel : (other + " and " + rel)) + "); keeping the local copy unchanged.");
+      }
+      throw Error(disk_error(errno, full));
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0) seen.emplace(FileId{st.st_dev, st.st_ino}, rel);
+    close(fd);
+  }
 }
 
 // Validate that staged files and destination paths can be committed before mutating any live file.
@@ -1690,6 +1724,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
                        fmt_bytes(cbytes));
     }
   }
+  run_refresh_step([&] { check_incoming_path_collisions(ref.dir, ref.name, mfiles); });
 
   // what is already here: finished files, the Hugging Face cache, --from folders (or files), and the Nace Agent
   // app's copy of a catalog model (~/.nace/models/<key>, companions included): exact checksum matches only
