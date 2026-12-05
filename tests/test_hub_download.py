@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real pull/resume against a local Hub; tiny files, no model load or external network."""
+import fcntl
 import hashlib
 import http.server
 import json
@@ -373,19 +374,38 @@ def refresh_checks(root, server, pull, config, check):
     check("pull: an embedded chat template can replace a standalone template",
           result.returncode == 0 and has_revision(model, "commit-v2", embedded), result.stderr)
 
-    for recovery in ("offline-pull", "rm"):
-        home, model = start("recover-stage-" + recovery)
+    def interrupted_swap(name):
+        home, model = start("recover-stage-" + name)
         offer()
         result = pull(home, DYLD_INSERT_LIBRARIES=str(shim), TEST_HUB_SWAP_INTERRUPT="after")
         stage = model.with_name(".kapitsa-refresh-" + model.name)
         assert result.returncode == -signal.SIGKILL and has_revision(stage, "commit-v1", v1), result.stderr
-        if recovery == "offline-pull":
-            check("pull: offline reuse reclaims the exchanged old weights",
-                  offline(home, model, "commit-v2", v2) and not stage.exists())
-        else:
-            removed = pull(home, command="rm")
-            check("rm: removes installed and hidden weights after an interrupted refresh",
-                  removed.returncode == 0 and not model.exists() and not stage.exists(), removed.stderr)
+        return home, model, stage
+
+    home, model, stage = interrupted_swap("offline-pull")
+    check("pull: offline reuse reclaims the exchanged old weights",
+          offline(home, model, "commit-v2", v2) and not stage.exists())
+
+    for form, name in (("repo", lambda m: "test/resume"), ("folder name", lambda m: m.name),
+                       ("absolute folder", str)):
+        home, model, stage = interrupted_swap(form)
+        lock = model.parent / ".kapitsa-refresh-locks" / model.name
+        with lock.open("r+") as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = pull(home, name(model), command="rm")
+            check(f"rm: {form} cannot delete while refresh is locked",
+                  blocked.returncode != 0 and "Another kapitsa" in blocked.stderr
+                  and has_revision(model, "commit-v2", v2) and has_revision(stage, "commit-v1", v1), blocked.stderr)
+        # Use a fresh fixture even if the lock check deleted the model on a broken build.
+        home, model, stage = interrupted_swap(form + "-unlocked")
+        removed = pull(home, name(model), command="rm")
+        check(f"rm: {form} removes installed and hidden weights",
+              removed.returncode == 0 and not model.exists() and not stage.exists(), removed.stderr)
+        home, model, stage = interrupted_swap(form + "-stage-only")
+        model.rename(home / "manually-removed")
+        removed = pull(home, name(model), command="rm")
+        check(f"rm: {form} cleans up even if only the hidden weights remain",
+              removed.returncode == 0 and not stage.exists(), removed.stderr)
 
     hard_v1 = dict(v1, **{"tokenizer.backup.json": v1["tokenizer.json"]})
     hard_v2 = dict(hard_v1, **{"tokenizer.backup.json": b"new-token"})

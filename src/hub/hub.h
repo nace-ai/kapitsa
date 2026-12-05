@@ -123,7 +123,9 @@ struct ModelRef {
 };
 // A catalog name or alias with an optional variant ("35b", "qwen3.6-35b", "27b:8bit" ...), a Hugging Face repo id
 // "org/name[@revision]", or a local folder. Throws Error with the choices when `arg` is none of them.
-ModelRef resolve(const std::string& arg);
+ModelRef resolve(const std::string& arg, bool for_removal = false);
+// Hidden sibling for a model-store folder, or empty if the path has no refresh state.
+std::string refresh_stage(const std::string& dir);
 
 // A download that does not fit the disk: what it needs and what is free beyond the 1 GB ensure() keeps spare
 struct SpaceShort {

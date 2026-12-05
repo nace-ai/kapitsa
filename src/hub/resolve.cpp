@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <strings.h>
 
 namespace ni::hub {
@@ -221,7 +222,15 @@ static const Variant* combined_variant(std::string s, const CatalogModel** model
   return v;
 }
 
-ModelRef resolve(const std::string& arg0) {
+std::string refresh_stage(const std::string& dir) {
+  const std::filesystem::path p(dir);
+  const std::string name = p.filename().string();
+  std::error_code ec;
+  if (name.empty() || name.front() == '.' || !std::filesystem::equivalent(p.parent_path(), models_dir(), ec)) return "";
+  return (p.parent_path() / (".kapitsa-refresh-" + name)).string();
+}
+
+ModelRef resolve(const std::string& arg0, bool for_removal) {
   std::string arg = arg0;
   while (!arg.empty() && std::isspace(static_cast<unsigned char>(arg.back()))) arg.pop_back();
   while (!arg.empty() && std::isspace(static_cast<unsigned char>(arg.front()))) arg.erase(arg.begin());
@@ -235,16 +244,23 @@ ModelRef resolve(const std::string& arg0) {
     r.id = r.dir.substr(r.dir.find_last_of('/') + 1);
     return r;
   };
+  auto local_exists = [&](const std::string& path) {
+    if (is_dir(path)) return true;
+    if (!for_removal) return false;
+    const std::string stage = refresh_stage(path);
+    return !stage.empty() && is_dir(stage);
+  };
   const bool path_like = arg[0] == '/' || arg[0] == '~' || arg.rfind("./", 0) == 0 || arg.rfind("../", 0) == 0 ||
                          arg == "." || arg == "..";
   if (path_like) {
-    const std::string p = expand(arg);
-    if (!is_dir(p) && p.size() > 5 && strcasecmp(p.c_str() + p.size() - 5, ".gguf") == 0 && access(p.c_str(), R_OK) == 0)
+    const ModelRef folder = local(expand(arg));
+    const std::string& p = folder.dir;
+    if (local_exists(p)) return folder;
+    if (p.size() > 5 && strcasecmp(p.c_str() + p.size() - 5, ".gguf") == 0 && access(p.c_str(), R_OK) == 0)
       throw Error(arg + " is a GGUF file: `kapitsa import " + arg + "` converts it into a model folder (kapitsa serve "
                   "--model " + arg + " converts it on first use).");
-    if (!is_dir(p)) throw Error("No folder at " + arg + ". A model is a folder, a name (" + choices() +
-                                ") or a Hugging Face repo (org/name).");
-    return local(p);
+    throw Error("No folder at " + arg + ". A model is a folder, a name (" + choices() +
+                ") or a Hugging Face repo (org/name).");
   }
   // <name>[:<variant>]
   const size_t colon = arg.rfind(':');
@@ -284,7 +300,8 @@ ModelRef resolve(const std::string& arg0) {
     return r;
   }
   // a folder of the models dir by its name (kapitsa import's conversions)
-  if (arg.find('/') == std::string::npos && arg[0] != '.' && is_dir(models_dir() + "/" + arg)) return local(models_dir() + "/" + arg);
+  if (arg.find('/') == std::string::npos && arg[0] != '.' && local_exists(models_dir() + "/" + arg))
+    return local(models_dir() + "/" + arg);
   if (is_dir(arg)) return local(arg);
   throw Error("Unknown model \"" + arg + "\". Choose " + choices() +
               ", a Hugging Face repo of a Qwen3.5-family MLX model (org/name), or a model folder.");
