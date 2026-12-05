@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -219,6 +220,8 @@ std::vector<Installed> installed();
 // else its allocated size. A model cloned from another copy (Nace Agent's, a --from folder, the Hugging Face cache)
 // frees little or nothing.
 uint64_t freeable_bytes(const std::string& dir);
+// Remove the model and any pending refresh. No value if neither exists.
+std::optional<uint64_t> remove_download(const ModelRef& ref);
 
 // tools/mtp_sidecar.py: mtp.safetensors from an official Qwen3.5 checkpoint's 15 bf16 mtp.* tensors (a Hugging
 // Face repo, fetched by range requests at `revision`, or a local folder of HF safetensors). Norm weights get + 1

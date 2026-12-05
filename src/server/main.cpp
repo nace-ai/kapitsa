@@ -2429,21 +2429,22 @@ static int rm(int argc, char** argv) {
     }
     if (ref.kind == hub::ModelRef::kLocal && ref.dir.rfind(hub::models_dir() + "/", 0) != 0)
       return fail(ref.dir + " is a folder of yours, not a downloaded model: kapitsa rm leaves it alone.", 2);
-    if (stat(ref.dir.c_str(), &st) != 0) {
+    const std::string root = hub::models_dir() + "/";
+    if (ref.dir.compare(0, root.size(), root) != 0 || ref.dir.size() <= root.size())
+      return fail("refusing to delete " + ref.dir + " (not in " + root + ")");
+    std::optional<uint64_t> bytes;
+    try {
+      bytes = hub::remove_download(ref);
+    } catch (const hub::Error& e) {
+      return fail(e.what());
+    }
+    if (!bytes) {
       if (term::fancy()) ui::note(term::bold(ref.name) + " is not downloaded.", true);
       else printf("%s is not downloaded.\n", ref.name.c_str());
       continue;
     }
-    const std::string root = hub::models_dir() + "/";
-    if (ref.dir.compare(0, root.size(), root) != 0 || ref.dir.size() <= root.size())
-      return fail("refusing to delete " + ref.dir + " (not in " + root + ")");
-    // what it gives back: files cloned from another copy (Nace Agent's, the Hugging Face cache) free nothing
-    const uint64_t bytes = hub::freeable_bytes(ref.dir);
-    std::error_code ec;
-    std::filesystem::remove_all(ref.dir, ec);
-    if (ec) return fail("Can't delete " + hub::tilde(ref.dir) + ": " + ec.message());
-    const std::string freed = bytes < (1u << 20) ? "nothing freed: its files are shared with another copy"
-                                                 : hub::fmt_bytes(bytes) + " freed";
+    const std::string freed = *bytes < (1u << 20) ? "nothing freed: its files are shared with another copy"
+                                                  : hub::fmt_bytes(*bytes) + " freed";
     if (term::fancy()) ui::ok("Deleted " + term::bold(ref.name) + term::dim("  " + freed), true);
     else printf("Deleted %s (%s).\n", ref.name.c_str(), freed.c_str());
   }
