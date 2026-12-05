@@ -2368,6 +2368,15 @@ std::string xhigh_high_effort(const ChatRequest& r) {
   return set && asked == want ? "" : want;
 }
 
+std::string xhigh_high_thinking_level(const std::string& level, const ChatRequest& r) {
+  if (level != "low" && level != "medium" && level != "xhigh") return level;  // off, none, minimal, a budget, on
+  const auto& k = r.template_kwargs;
+  const auto re = k.find("reasoning_effort");
+  const std::string asked = re != k.end() && re->is_string() ? re->get<std::string>() : r.effort;
+  if (asked == "low") return "low";
+  return asked == "xhigh" || asked == "max" ? "xhigh" : "high";  // medium, high and the default render as high
+}
+
 // Thinking is on unless a system or user message says "/no_think" (the last flag wins), and the template strips the
 // flags from the text it renders: enable_thinking becomes the flag after the last user message's text
 ChatRequest think_flag_request(const ChatRequest& r) {
@@ -5124,7 +5133,8 @@ std::string Engine::thinking_level(const ChatRequest& r, bool think, bool reason
 
 std::string Engine::request_thinking_level(const ChatRequest& r, bool think) const {
   if (ink2_) return inkling2_thinking_level(r);
-  return thinking_level(r, think, reasoning_effort_template_, think_open_ >= 0 || text_tags_.think);
+  const std::string level = thinking_level(r, think, reasoning_effort_template_, think_open_ >= 0 || text_tags_.think);
+  return xhigh_high_effort_ ? xhigh_high_thinking_level(level, r) : level;
 }
 
 void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const std::function<PrefillStop()>& cancelled) {

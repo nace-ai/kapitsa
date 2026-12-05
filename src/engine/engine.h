@@ -310,6 +310,8 @@ ChatRequest think_flag_request(const ChatRequest& r);
 // apply_effort leaves to the template's default) as xhigh. CPU only; tools/api_test checks them.
 bool xhigh_high_effort_template(const std::string& template_source);
 std::string xhigh_high_effort(const ChatRequest& r);
+// The thinking level shown for such a template: thinking_level's Qwen3.8 rungs as xhigh_high_effort renders them
+std::string xhigh_high_thinking_level(const std::string& level, const ChatRequest& r);
 // A template with a preserve_thinking switch (Qwen3.6) and the default Engine::default_template_kwargs gives it: on, unless
 // the request sets it itself (chat_template_kwargs, false included). CPU only; tools/api_test checks them.
 bool preserve_thinking_template(const std::string& template_source);

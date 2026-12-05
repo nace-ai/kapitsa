@@ -1973,6 +1973,30 @@ void xhigh_high_effort_unit() {
   check(rendered(chat_request(k), true) == "Reasoning effort is set to low.", "qwen4 effort: the kwargs' low over xhigh");
   k["chat_template_kwargs"]["reasoning_effort"] = "medium";
   check(rendered(chat_request(k), true) == "Reasoning effort is set to high.", "qwen4 effort: the kwargs' medium is high");
+
+  // The level shown: thinking_level's Qwen3.8 rungs, as the request is rendered here
+  const auto shown = [](const char* effort, const char* kwarg = nullptr) {
+    ChatRequest r;
+    if (effort) r.effort = effort;
+    if (kwarg) r.template_kwargs["reasoning_effort"] = kwarg;
+    return xhigh_high_thinking_level(Engine::thinking_level(r, true, true), r);
+  };
+  check(shown(nullptr) == "high", "xhigh-high level: default -> high");
+  check(shown("low") == "low", "xhigh-high level: low -> low");
+  check(shown("medium") == "high", "xhigh-high level: medium -> high");
+  check(shown("high") == "high", "xhigh-high level: high -> high");
+  check(shown("xhigh") == "xhigh", "xhigh-high level: xhigh -> xhigh");
+  check(shown("max") == "xhigh", "xhigh-high level: max -> xhigh");
+  check(shown("high", "xhigh") == "xhigh", "xhigh-high level: chat_template_kwargs effort ahead of the request's");
+  for (const char* off : {"none", "minimal"}) {
+    ChatRequest r;
+    r.effort = off;
+    check(xhigh_high_thinking_level(Engine::thinking_level(r, false, true), r) == off,
+          std::string("xhigh-high level: ") + off + " kept");
+  }
+  ChatRequest budget;
+  budget.thinking_budget = 2048;
+  check(xhigh_high_thinking_level(Engine::thinking_level(budget, true, true), budget) == "budget 2048", "xhigh-high level: budget kept");
 }
 
 // Tool arguments keep each value's spelling (src/engine/tool_args.h) through the Qwen3.5 / Nemotron templates' `| string`
