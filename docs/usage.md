@@ -427,6 +427,9 @@ folder holds its GGUF file until the import replaces the folder with the convers
 - Every file is checked after download against its sha256, or its git blob id for small files; a mismatch deletes it
   and says so. Ctrl+C keeps what has arrived (a second one quits at once) and the same command continues. A download
   needs what is left plus 1 GB of free disk; a finished one needs no network access.
+- `kapitsa pull` and `kapitsa serve --model` check the Hub for a new revision of an unpinned repo. Kapitsa keeps the
+  installed copy until it has checked the new revision and can replace the folder in one step. If the Hub is offline,
+  Kapitsa uses the installed copy. Repos named with `@revision` do not refresh automatically.
 - Files already on this Mac are used instead of downloaded, as APFS clones (no extra space; copies across volumes): the
   Hugging Face cache (`HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`), folders given to
   `kapitsa pull M --from DIR` (matched by checksum, up to 3 levels deep) and, for a catalog model, the Nace Agent app's

@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,14 +22,16 @@ def download_checks(kapitsa, check):
     def blob(data):
         return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
-    listing = {"sha": "fixture-revision", "siblings": []}
-    for name, data in files.items():
-        entry = {"rfilename": name, "size": len(data)}
-        if name.endswith(".safetensors"):
-            entry["lfs"] = {"sha256": hashlib.sha256(data).hexdigest()}
-        elif name != "NOTICE":
-            entry["blobId"] = blob(data)
-        listing["siblings"].append(entry)
+    def make_listing(sha, file_map, extra):
+        entries = []
+        for name, data in [*file_map.items(), *extra]:
+            entry = {"rfilename": name, "size": len(data)}
+            if name.endswith(".safetensors"):
+                entry["lfs"] = {"sha256": hashlib.sha256(data).hexdigest()}
+            elif name != "NOTICE":
+                entry["blobId"] = blob(data)
+            entries.append(entry)
+        return {"sha": sha, "siblings": entries}
 
     class Hub(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -41,13 +44,14 @@ def download_checks(kapitsa, check):
                 return
             if self.path in ("/api/models/test/resume/revision/main?blobs=true",
                              "/api/models/test/resume/revision/refs%2Fpr%2F123?blobs=true"):
-                data = json.dumps(listing).encode()
-            elif self.path.startswith("/test/resume/resolve/fixture-revision/"):
+                data = json.dumps(make_listing(self.server.commit, self.server.files,
+                                               self.server.extra_siblings)).encode()
+            elif self.path.startswith(f"/test/resume/resolve/{self.server.commit}/"):
                 name = self.path.rsplit("/", 1)[1]
-                if name not in files:
+                if name not in self.server.files or name in self.server.missing_files:
                     self.send_error(404)
                     return
-                data = files[name]
+                data = self.server.files[name]
                 if self.server.corrupt and name == "model.safetensors":
                     data = b"bad weights"
             else:
@@ -71,6 +75,9 @@ def download_checks(kapitsa, check):
     server.requests = []
     server.unavailable = False
     server.corrupt = False
+    server.commit, server.files = "fixture-revision", files
+    server.missing_files = set()
+    server.extra_siblings = []
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -83,9 +90,9 @@ def download_checks(kapitsa, check):
                        HUGGING_FACE_HUB_TOKEN="", HF_TOKEN_PATH=str(root / "no-token"),
                        KAPITSA_NO_AUTO_UPDATE="1", KAPITSA_NO_PROMPT="1", NI_LOG="0")
 
-            def pull(home, model_ref="test/resume"):
-                return subprocess.run([kapitsa, "pull", model_ref],
-                                      env=dict(env, KAPITSA_HOME=str(home)),
+            def pull(home, model_ref="test/resume", *, flags=(), **settings):
+                return subprocess.run([kapitsa, "pull", *flags, model_ref],
+                                      env=dict(env, KAPITSA_HOME=str(home), **settings),
                                       capture_output=True, text=True, timeout=30)
 
             revision_home = root / "revision"
@@ -125,8 +132,9 @@ def download_checks(kapitsa, check):
             server.unavailable = True
             server.requests.clear()
             completed = pull(home)
-            check("pull: a completed manifest is still reused offline",
-                  completed.returncode == 0 and not server.requests, completed.stderr)
+            check("pull: a completed manifest is still reused when the Hub listing fails",
+                  completed.returncode == 0
+                  and server.requests == [("/api/models/test/resume/revision/main?blobs=true", None)], completed.stderr)
 
             # A failed transfer can also leave verified final files but no manifest.
             home = root / "transfer"
@@ -232,10 +240,163 @@ def download_checks(kapitsa, check):
                 check("pull: a different ref cannot reuse the legacy revision " + saved,
                       other.returncode != 0 and server.requests and (legacy / "model.safetensors").read_bytes() == data
                       and json.loads(meta.read_bytes())["revision"] == saved, other.stderr)
+            refresh_checks(root, server, pull, config, check)
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def refresh_checks(root, server, pull, config, check):
+    shim = root / "hub-swap-interrupt.dylib"
+    subprocess.run(["cc", "-dynamiclib", str(Path(__file__).with_name("hub_swap_interrupt.c")),
+                    "-o", str(shim)], check=True)
+    v1 = {"config.json": config, "model.safetensors": b"weights v1!", "NOTICE": b"aa",
+          "tokenizer.json": b"tokens-v1", "README.md": b"old notes", "old.txt": b"drop me"}
+    v2 = dict(v1, NOTICE=b"bb", **{"model.safetensors": b"weights v2!", "tokenizer.json": b"tokens-v2"})
+    v2["README.MD"] = v2.pop("README.md")
+    v2["added.txt"] = b"new file"
+    del v2["old.txt"]
+
+    def start(label, files=v1):
+        home = root / label
+        model = home / "models" / "test--resume"
+        server.unavailable, server.corrupt = False, False
+        server.commit, server.files = "commit-v1", files
+        result = pull(home)
+        assert result.returncode == 0 and has_revision(model, "commit-v1", files), result.stderr
+        return home, model
+
+    def has_revision(model, revision, files):
+        manifest = model / ".kapitsa" / "manifest.json"
+        return (manifest.exists() and json.loads(manifest.read_bytes())["commit"] == revision
+                and {p.name: p.read_bytes() for p in model.iterdir() if p.name != ".kapitsa"} == files)
+
+    def offer(files=v2):
+        server.commit, server.files = "commit-v2", files
+        server.requests.clear()
+
+    def ranges():
+        return {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+
+    def offline(home, model, revision, files):
+        server.unavailable = True
+        server.requests.clear()
+        dry = pull(home, flags=("--dry-run", "--json"))
+        dry_offline = not server.requests
+        result = pull(home)
+        return (dry.returncode == 0 and json.loads(dry.stdout)["downloaded"] and dry_offline
+                and result.returncode == 0 and not ranges() and has_revision(model, revision, files))
+
+    home, model = start("refresh")
+    insensitive = (model / "README.MD").exists()
+    offer()
+    result = pull(home)
+    expected_ranges = {"model.safetensors", "tokenizer.json", "NOTICE", "added.txt"}
+    if not insensitive:
+        expected_ranges.add("README.MD")
+    check("pull: new Hub commit refreshes changed, added, dropped, case-renamed and unhashed files",
+          result.returncode == 0 and has_revision(model, "commit-v2", v2) and ranges() == expected_ranges,
+          result.stdout + result.stderr)
+    server.requests.clear()
+    result = pull(home)
+    check("pull: unchanged Hub head makes only the listing request",
+          result.returncode == 0 and server.requests == [("/api/models/test/resume/revision/main?blobs=true", None)],
+          str(server.requests))
+
+    for fault in ("404", "checksum"):
+        home, model = start(f"failed-refresh-{fault}")
+        offer()
+        server.missing_files = {"model.safetensors"} if fault == "404" else set()
+        server.corrupt = fault == "checksum"
+        result = pull(home)
+        preserved = offline(home, model, "commit-v1", v1)
+        check(f"pull: failed {fault} transfer leaves v1 complete offline",
+              result.returncode != 0 and preserved, result.stdout + result.stderr)
+        server.missing_files.clear()
+
+    for when, revision, expected in (("before", "commit-v1", v1), ("after", "commit-v2", v2)):
+        home, model = start(f"swap-kill-{when}")
+        offer()
+        result = pull(home, DYLD_INSERT_LIBRARIES=str(shim), TEST_HUB_SWAP_INTERRUPT=when)
+        before_retry = has_revision(model, revision, expected)
+        preserved = offline(home, model, revision, expected)
+        check(f"pull: SIGKILL {when} swap leaves an intact {revision} before and after offline retry",
+              result.returncode == -signal.SIGKILL and before_retry and preserved,
+              f"exit={result.returncode}, intact before retry={before_retry}\n{result.stdout}{result.stderr}")
+        server.unavailable = False
+        retry = pull(home)
+        check(f"pull: online retry after SIGKILL {when} swap converges to v2",
+              retry.returncode == 0 and has_revision(model, "commit-v2", v2), retry.stderr)
+
+    hard_v1 = dict(v1, **{"tokenizer.backup.json": v1["tokenizer.json"]})
+    hard_v2 = dict(hard_v1, **{"tokenizer.backup.json": b"new-token"})
+    home, model = start("hardlinks", hard_v1)
+    (model / "tokenizer.backup.json").unlink()
+    os.link(model / "tokenizer.json", model / "tokenizer.backup.json")
+    alias = root / "runtime-tokenizer.json"
+    os.link(model / "tokenizer.backup.json", alias)
+    cache_alias = root / "cache-tokenizer.json"
+    cache_alias.symlink_to(model / "tokenizer.json")
+    offer(hard_v2)
+    result = pull(home)
+    preserved = offline(home, model, "commit-v2", hard_v2)
+    check("pull: two hard-linked filenames refresh independently and old file aliases still resolve",
+          result.returncode == 0 and preserved and alias.read_bytes() == v1["tokenizer.json"]
+          and cache_alias.read_bytes() == v1["tokenizer.json"], result.stdout + result.stderr)
+
+    home, model = start("case-collision")
+    collision = dict(v1, **{"Tokenizer.json": b"not-token"})
+    offer(collision)
+    result = pull(home)
+    if insensitive:
+        no_transfers = not ranges()
+        preserved = offline(home, model, "commit-v1", v1)
+        check("pull: tokenizer.json and Tokenizer.json collide on the destination volume",
+              result.returncode != 0 and no_transfers and preserved, result.stdout + result.stderr)
+    else:
+        check("pull: distinct case spellings both survive on a case-sensitive volume",
+              result.returncode == 0 and has_revision(model, "commit-v2", collision), result.stderr)
+
+    home, model = start("exact-collision")
+    offer(v1)
+    server.extra_siblings = [("tokenizer.json", b"dup-token")]
+    result = pull(home)
+    no_transfers = not ranges()
+    server.extra_siblings = []
+    check("pull: duplicate Hub filename is rejected on any volume",
+          result.returncode != 0 and no_transfers and offline(home, model, "commit-v1", v1), result.stderr)
+
+    fn_text = {
+        "model_type": "qwen4_exp_text", "hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 248320,
+        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 12, "full_attention_interval": 4,
+        "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "partial_rotary_factor": 0.25,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "num_experts": 512, "num_experts_per_tok": 10,
+        "moe_intermediate_size": 640, "shared_expert_intermediate_size": 640, "hc_count": 4, "hc_lowrank": 320,
+        "indexer_budget": 2048, "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_kv_heads": 1,
+        "indexer_n_heads": 4, "max_position_embeddings": 262144, "rms_norm_eps": 1e-06, "ngram_size": 3,
+        "heads_per_ngram": 8, "ngram_vocab_size_base": 20000000, "split_ngram_parts": 128,
+        "make_ngram_vocab_size_divisible_by": 128, "ple_embed_dim": 2560, "ple_layer_ids": [2],
+        "ple_conv_kernel_size": 4, "output_gate_type": "sigmoid", "eos_token_id": 248044,
+        "rope_parameters": {"mrope_interleaved": True, "mrope_section": [11, 11, 10],
+                            "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
+    }
+    fn_cfg = json.dumps({"model_type": "qwen4_exp", "text_config": fn_text}).encode()
+    fn_v1 = dict(v1, **{"config.json": fn_cfg, "ngram_table.bin": b"fn-table-v1"})
+    for missing, message in (("ngram_table.bin", "n-gram table"), ("tokenizer.json", "tokenizer.json"),
+                             ("model.safetensors", "safetensors weights")):
+        home, model = start("missing-" + missing, fn_v1)
+        candidate = {name: data for name, data in fn_v1.items() if name != missing}
+        if missing == "model.safetensors":
+            candidate["ple.safetensors"] = b"not trunk weights"
+        offer(candidate)
+        result = pull(home)
+        no_transfers = not ranges()
+        preserved = offline(home, model, "commit-v1", fn_v1)
+        check(f"pull: Flash-Next refresh missing {missing} keeps v1 offline",
+              result.returncode != 0 and message in result.stderr and no_transfers and preserved,
+              result.stdout + result.stderr)
 
 
 def auth_checks(kapitsa, check):

@@ -138,10 +138,14 @@ struct PullOptions {
   // Asked when the download does not fit the disk (in a terminal, ui::make_room offers to delete other downloaded
   // models); true when it freed space, and the check runs again
   std::function<bool(const SpaceShort&)> make_room;
+  bool* updated = nullptr;               // set when a new or refreshed copy is installed
+  bool fail_on_refresh_transfer = false;  // explicit pull reports errors after finding a changed Hub head
 };
 
-// Makes sure everything the model needs is in ref.dir and returns it. A finished download (its manifest, written
-// last) is reused without any network access. Otherwise: list the repos, take what is already there (finished
+// Makes sure everything the model needs is in ref.dir and returns it. A finished catalog or pinned repo download
+// is reused without checking the network. For an unpinned repo, check the Hub head and publish changed revisions
+// with an atomic directory exchange; a Hub listing failure leaves the installed copy usable offline.
+// Otherwise: list the repos, take what is already there (finished
 // files, and in a folder Kapitsa did not download only those that match the pinned checksums; the Hugging Face cache;
 // `from` folders; checksums verified, APFS clones so no extra disk), check the free disk space, download the rest in
 // parallel ranges (resumable: run again after an interruption), build the MTP
