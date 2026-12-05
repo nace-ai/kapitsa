@@ -304,6 +304,14 @@ DraftPrompt draft_prompt(const ChatRequest& answered, const std::string& draft,
 // the text.
 bool think_flag_template(const std::string& template_source);
 ChatRequest think_flag_request(const ChatRequest& r);
+// Qwen 4's chat template reads reasoning_effort as one of xhigh, high (its default), low and off, and raises on any
+// other: a template that names xhigh and high and no medium. The effort to render a request with there ("" when the
+// request's own renders as asked): medium, OpenAI's default amount, as high, the template's; xhigh and max (which
+// apply_effort leaves to the template's default) as xhigh. CPU only; tools/api_test checks them.
+bool xhigh_high_effort_template(const std::string& template_source);
+std::string xhigh_high_effort(const ChatRequest& r);
+// The thinking level shown for such a template: thinking_level's Qwen3.8 rungs as xhigh_high_effort renders them
+std::string xhigh_high_thinking_level(const std::string& level, const ChatRequest& r);
 // A template with a preserve_thinking switch (Qwen3.6) and the default Engine::default_template_kwargs gives it: on, unless
 // the request sets it itself (chat_template_kwargs, false included). CPU only; tools/api_test checks them.
 bool preserve_thinking_template(const std::string& template_source);
@@ -756,6 +764,7 @@ class Engine {
   ReasoningMemory reasoning_;  // remember_reasoning / restore_reasoning
   bool preserve_thinking_default_ = false;  // the template has a preserve_thinking switch: on unless the request says
   bool reasoning_effort_template_ = false;  // chat_template has reasoning_effort parameter (e.g. Qwen3.8 default xhigh)
+  bool xhigh_high_effort_ = false;          // its efforts are xhigh, high, low and off (Qwen 4): xhigh_high_effort
   int think_open_ = -1, think_close_ = -1, tc_open_ = -1, tc_close_ = -1;
   // per token id, 1 when its text is whitespace only: a thinking budget waits through these for a generated <think>
   std::vector<uint8_t> think_space_;
