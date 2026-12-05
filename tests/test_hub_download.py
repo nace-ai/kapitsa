@@ -90,8 +90,8 @@ def download_checks(kapitsa, check):
                        HUGGING_FACE_HUB_TOKEN="", HF_TOKEN_PATH=str(root / "no-token"),
                        KAPITSA_NO_AUTO_UPDATE="1", KAPITSA_NO_PROMPT="1", NI_LOG="0")
 
-            def pull(home, model_ref="test/resume", *, flags=(), **settings):
-                return subprocess.run([kapitsa, "pull", *flags, model_ref],
+            def pull(home, model_ref="test/resume", *, flags=(), command="pull", **settings):
+                return subprocess.run([kapitsa, command, *flags, model_ref],
                                       env=dict(env, KAPITSA_HOME=str(home), **settings),
                                       capture_output=True, text=True, timeout=30)
 
@@ -328,6 +328,64 @@ def refresh_checks(root, server, pull, config, check):
         retry = pull(home)
         check(f"pull: online retry after SIGKILL {when} swap converges to v2",
               retry.returncode == 0 and has_revision(model, "commit-v2", v2), retry.stderr)
+
+    template = b"{{ messages[0].content }}"
+    home, model = start("local-additions")
+    (model / "chat_template.jinja").write_bytes(template)
+    drafter = model / "dflash2/model.safetensors"
+    drafter.parent.mkdir()
+    drafter.write_bytes(b"local drafter")
+    alias = model / "local-drafter.safetensors"
+    alias.symlink_to(drafter.relative_to(model))
+    offer()
+    result = pull(home)
+    installed = json.loads((model / ".kapitsa/manifest.json").read_bytes())
+    check("pull: refresh preserves local template and drafter without making them Hub-managed",
+          result.returncode == 0 and installed["commit"] == "commit-v2"
+          and (model / "chat_template.jinja").exists() and (model / "chat_template.jinja").read_bytes() == template
+          and drafter.exists() and drafter.read_bytes() == b"local drafter"
+          and alias.is_symlink() and alias.read_bytes() == b"local drafter"
+          and {"chat_template.jinja", "dflash2/model.safetensors"}.isdisjoint(f["path"] for f in installed["files"]),
+          result.stderr)
+
+    home, model = start("local-name-collision")
+    local = model / "added.txt"
+    local.write_bytes(b"local notes")
+    offer()
+    result = pull(home)
+    check("pull: the Hub cannot overwrite a local addition",
+          result.returncode != 0 and "local name added.txt" in result.stderr
+          and offline(home, model, "commit-v1", dict(v1, **{"added.txt": b"local notes"})), result.stderr)
+
+    for label, new_config in (("no-source", {}), ("no-embedded-template", {"tokenizer_config.json": b"{}"})):
+        with_template = dict(v1, **{"chat_template.jinja": template})
+        home, model = start(label, with_template)
+        offer(dict(v2, **new_config))
+        result = pull(home)
+        check(f"pull: {label} cannot replace the only chat template",
+              result.returncode != 0 and "chat template" in result.stderr
+              and offline(home, model, "commit-v1", with_template), result.stderr)
+
+    home, model = start("embedded-template", with_template)
+    embedded = dict(v2, **{"tokenizer_config.json": json.dumps({"chat_template": template.decode()}).encode()})
+    offer(embedded)
+    result = pull(home)
+    check("pull: an embedded chat template can replace a standalone template",
+          result.returncode == 0 and has_revision(model, "commit-v2", embedded), result.stderr)
+
+    for recovery in ("offline-pull", "rm"):
+        home, model = start("recover-stage-" + recovery)
+        offer()
+        result = pull(home, DYLD_INSERT_LIBRARIES=str(shim), TEST_HUB_SWAP_INTERRUPT="after")
+        stage = model.with_name(".kapitsa-refresh-" + model.name)
+        assert result.returncode == -signal.SIGKILL and has_revision(stage, "commit-v1", v1), result.stderr
+        if recovery == "offline-pull":
+            check("pull: offline reuse reclaims the exchanged old weights",
+                  offline(home, model, "commit-v2", v2) and not stage.exists())
+        else:
+            removed = pull(home, command="rm")
+            check("rm: removes installed and hidden weights after an interrupted refresh",
+                  removed.returncode == 0 and not model.exists() and not stage.exists(), removed.stderr)
 
     hard_v1 = dict(v1, **{"tokenizer.backup.json": v1["tokenizer.json"]})
     hard_v2 = dict(hard_v1, **{"tokenizer.backup.json": b"new-token"})

@@ -45,6 +45,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -1383,6 +1384,39 @@ void clear_stage(const std::string& path) {
   if (ec) throw Error("Can't clear " + tilde(path) + ": " + ec.message() + ".");
 }
 
+std::string refresh_stage(const std::string& dir) {
+  return dirname_of(dir) + "/.kapitsa-refresh-" + std::filesystem::path(dir).filename().string();
+}
+
+bool has_chat_template(const std::string& dir) {
+  if (!read_text(dir + "/chat_template.jinja").empty()) return true;
+  const json cfg = json::parse(read_text(dir + "/tokenizer_config.json"), nullptr, false);
+  if (!cfg.is_object()) return false;
+  const auto t = cfg.find("chat_template");
+  return t != cfg.end() && t->is_string() && !t->get_ref<const std::string&>().empty();
+}
+
+// Generic Hub pulls only manage top-level names in the manifest. Link local additions into the stage without
+// changing their data or following symlinks. If the Hub claims a local name, refuse the swap rather than overwrite it.
+void preserve_local_files(const std::string& dir, const std::string& stage, const json& installed) {
+  namespace fs = std::filesystem;
+  std::set<std::string> managed{".kapitsa"};
+  for (const auto& f : installed.at("files")) managed.insert(f.at("path").get<std::string>());
+  try {
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      const auto name = entry.path().filename();
+      if (managed.contains(name.string())) continue;
+      const auto dst = fs::path(stage) / name;
+      if (fs::exists(fs::symlink_status(dst)))
+        throw Error("Can't refresh " + tilde(dir) + ": the Hub now lists the local name " + name.string() + ".");
+      fs::copy(entry.path(), dst, fs::copy_options::recursive | fs::copy_options::copy_symlinks |
+                                 fs::copy_options::create_hard_links);
+    }
+  } catch (const fs::filesystem_error& e) {
+    throw Error("Can't preserve local files in " + tilde(dir) + ": " + e.what());
+  }
+}
+
 std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refreshing) {
   for (const auto& d : opt.from) {
     uint64_t sz;
@@ -1410,18 +1444,20 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
                                                 : "Fetching the file list of " + term::bold(ref.name) + term::dim(" from " + endpoint_host()));
   else if (opt.progress && !gguf) fprintf(stderr, "Fetching the file list of %s from %s...\n", ref.name.c_str(), endpoint_host().c_str());
 
+  const std::string stage = refresh_stage(ref.dir);
+  const std::string marker = stage + "/.kapitsa/refresh-commit";
+  if (unpinned && read_text(marker).empty()) clear_stage(stage);  // no resumable transfer; may hold the exchanged old copy
   const Listing main = gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
-  const std::string stage = dirname_of(ref.dir) + "/.kapitsa-refresh-" + std::filesystem::path(ref.dir).filename().string();
   refreshing = current && unpinned;
+  json old_manifest;
   if (refreshing) {
-    const json installed = json::parse(read_text(manifest_path(ref.dir)), nullptr, false);
-    if (installed.is_object() && installed.value("commit", json()) == main.commit) {
+    old_manifest = json::parse(read_text(manifest_path(ref.dir)));
+    if (old_manifest.value("commit", json()) == main.commit) {
       clear_stage(stage);  // a killed process may have already swapped the old revision here
       return ref.dir;
     }
   }
   const std::string& dir = refreshing ? stage : ref.dir;
-  const std::string marker = stage + "/.kapitsa/refresh-commit";
   if (ref.kind == ModelRef::kRepo) {
     const json config = check_supported(api, auth, main);
     if (refreshing) {
@@ -1751,8 +1787,12 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
     // The parts journal is not part of the installed revision. A crash before the exchange still leaves ref.dir intact.
     clear_stage(stage + "/.kapitsa/parts");
     if (!is_complete(stage)) throw Error(ref.name + ": staged revision is incomplete; keeping the installed copy.");
-    if (g_stop) throw Stopped("Download stopped. Run the same command again to continue where it stopped.");
     if (unlink(marker.c_str()) != 0) throw Error(disk_error(errno, marker));
+    // From here the stage contains local files too. Do not resume it as a Hub-only transfer after an interruption.
+    preserve_local_files(ref.dir, stage, old_manifest);
+    if (has_chat_template(ref.dir) && !has_chat_template(stage))
+      throw Error(ref.repo + " at " + main.commit + " would remove its only chat template.");
+    if (g_stop) throw Stopped("Download stopped. Run the same command again to continue where it stopped.");
     if (renamex_np(stage.c_str(), ref.dir.c_str(), RENAME_SWAP) != 0) throw Error(disk_error(errno, ref.dir));
     try {
       clear_stage(stage);  // now holds the old directory, not the newly installed one
@@ -1802,6 +1842,23 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
     if (!existed) remove_if_empty(ref.dir);
     throw;
   }
+}
+
+std::optional<uint64_t> remove_download(const ModelRef& ref) {
+  const bool unpinned = ref.kind == ModelRef::kRepo && ref.revision.empty();
+  std::optional<FolderLock> lock;
+  if (unpinned) lock.emplace(ref.dir, true);
+  const std::string stage = unpinned ? refresh_stage(ref.dir) : "";
+  struct stat st;
+  const bool has_stage = unpinned && lstat(stage.c_str(), &st) == 0;
+  if (!has_stage && lstat(ref.dir.c_str(), &st) != 0) return std::nullopt;
+  uint64_t bytes = freeable_bytes(ref.dir);
+  if (has_stage) {
+    bytes += freeable_bytes(stage);
+    clear_stage(stage);
+  }
+  clear_stage(ref.dir);
+  return bytes;
 }
 
 void build_mtp_sidecar(const std::string& src, const std::string& revision, const std::string& out,
