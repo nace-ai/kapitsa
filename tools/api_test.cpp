@@ -1892,6 +1892,89 @@ void thinking_level_unit() {
   check(res.thinking_level == "low", "ChatResult holds thinking_level");
 }
 
+// Qwen 4's efforts (xhigh_high_effort): its template's own effort lines (no model folder, so CI runs it), rendered
+// as Engine::render does for every API's effort, against what the template wrote before.
+void xhigh_high_effort_unit() {
+  const std::string qwen4 = R"(
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{{- 'Reasoning effort is set to ' + effort + '.' -}})";
+  check(xhigh_high_effort_template(qwen4), "qwen4 effort: Qwen 4's template recognised");
+  check(!xhigh_high_effort_template("{%- if reasoning_effort not in ('xhigh', 'medium', 'low') -%}"),
+        "qwen4 effort: Qwen3.8's (low, medium, xhigh) is not");
+  check(!xhigh_high_effort_template("{%- if reasoning_effort not in ('no_think', 'high', 'max') -%}"),
+        "qwen4 effort: Hy4-flash's (no_think, high, max) is not");
+  check(!xhigh_high_effort_template("{{ 'xhigh' }} {{ 'high' }}"), "qwen4 effort: a template without reasoning_effort is not");
+
+  minja::chat_template tmpl(qwen4, "", "");
+  auto rendered = [&](const ChatRequest& r, bool remap) {
+    ChatRequest q = r;
+    const std::string want = remap ? xhigh_high_effort(r) : "";
+    if (!want.empty()) q.template_kwargs["reasoning_effort"] = want;
+    try {
+      return render_chat(tmpl, q, false);
+    } catch (const std::exception& e) {
+      return std::string("raised: ") + e.what();
+    }
+  };
+  auto chat = [](const char* e) {
+    ojson b = J(R"({"messages": [{"role": "user", "content": "hi"}]})");
+    if (e) b["reasoning_effort"] = e;
+    return chat_request(b);
+  };
+  const std::vector<std::pair<const char*, const char*>> want = {
+      {"none", "off"}, {"minimal", "off"}, {"low", "low"},     {"medium", "high"},
+      {"high", "high"}, {"xhigh", "xhigh"}, {"max", "xhigh"}, {nullptr, "high"}};
+  for (const auto& [e, level] : want) {
+    const std::string out = rendered(chat(e), true);
+    check(out == std::string("Reasoning effort is set to ") + level + ".",
+          std::string("qwen4 effort: chat completions ") + (e ? e : "unset") + " renders " + level, out);
+  }
+  // before: medium raised, and xhigh and max rendered the default
+  check(rendered(chat("medium"), false).rfind("raised: Unexpected reasoning effort medium", 0) == 0,
+        "qwen4 effort: medium raised without the remap", rendered(chat("medium"), false));
+  check(rendered(chat("xhigh"), false) == "Reasoning effort is set to high.", "qwen4 effort: xhigh was the default without it");
+
+  // the Responses and Messages APIs' efforts the same
+  ResponseStore store;
+  for (const auto& [e, level] : std::vector<std::pair<const char*, const char*>>{{"medium", "high"}, {"xhigh", "xhigh"}}) {
+    ojson b = J(R"({"model": "m", "input": "hi"})");
+    b["reasoning"] = {{"effort", e}};
+    std::string out = rendered(responses_request(b, store).chat, true);
+    check(out == std::string("Reasoning effort is set to ") + level + ".", std::string("qwen4 effort: responses ") + e, out);
+    b = J(R"({"model": "m", "max_tokens": 10, "thinking": {"type": "adaptive"}, "messages": [{"role": "user", "content": "hi"}]})");
+    b["output_config"] = {{"effort", e}};
+    out = rendered(messages_request(b).chat, true);
+    check(out == std::string("Reasoning effort is set to ") + level + ".", std::string("qwen4 effort: messages ") + e, out);
+  }
+  ojson b = J(R"({"model": "m", "max_tokens": 10, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]})");
+  b["output_config"] = {{"effort", "xhigh"}};
+  check(rendered(messages_request(b).chat, true) == "Reasoning effort is set to off.", "qwen4 effort: messages thinking disabled stays off");
+
+  // a chat_template_kwargs reasoning_effort goes first: one the template takes is left as it is, medium is high
+  ojson k = J(R"({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "xhigh",
+                  "chat_template_kwargs": {"reasoning_effort": "low"}})");
+  check(rendered(chat_request(k), true) == "Reasoning effort is set to low.", "qwen4 effort: the kwargs' low over xhigh");
+  k["chat_template_kwargs"]["reasoning_effort"] = "medium";
+  check(rendered(chat_request(k), true) == "Reasoning effort is set to high.", "qwen4 effort: the kwargs' medium is high");
+}
+
 // Tool arguments keep each value's spelling (src/engine/tool_args.h) through the Qwen3.5 / Nemotron templates' `| string`
 // (a minimal template with their argument line, no model folder, so CI runs it): what the model wrote (`true`, `null`,
 // `2.50`, `[1,2]`, non-ASCII text) is what the next prompt holds, from an OpenAI client that sends the arguments text
@@ -4269,6 +4352,7 @@ int main(int argc, char** argv) {
   tool_arguments_spelling();
   preserve_thinking_default_unit();
   thinking_level_unit();
+  xhigh_high_effort_unit();
   disk_wait_unit();
   disk_saved_unit();
   chat_template_format_unit();

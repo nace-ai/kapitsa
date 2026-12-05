@@ -488,6 +488,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
                                                    flint_ ? "<|end_of_text|>" : "<|im_end|>");
     preserve_thinking_default_ = !flint_ && !nh_ && !dory_ && preserve_thinking_template(src);
     reasoning_effort_template_ = !flint_ && !nh_ && !dory_ && src.find("reasoning_effort") != std::string::npos;
+    xhigh_high_effort_ = reasoning_effort_template_ && xhigh_high_effort_template(src);
     think_open_ = tok_.find("<think>");
     think_close_ = tok_.find("</think>");
     if (think_open_ < 0 && think_close_ < 0) {  // Hy4-flash: its tags carry the template's HYTK suffix
@@ -2347,6 +2348,26 @@ bool think_flag_template(const std::string& src) {
   return true;
 }
 
+bool xhigh_high_effort_template(const std::string& src) {
+  const auto names = [&](const char* e) {
+    return src.find(std::string("'") + e + "'") != std::string::npos ||
+           src.find(std::string("\"") + e + "\"") != std::string::npos;
+  };
+  return src.find("reasoning_effort") != std::string::npos && names("xhigh") && names("high") && !names("medium");
+}
+
+std::string xhigh_high_effort(const ChatRequest& r) {
+  const auto& k = r.template_kwargs;
+  const auto et = k.find("enable_thinking");
+  if (et != k.end() && et->is_boolean() && !et->get<bool>()) return "";  // off: the template's own
+  // a chat_template_kwargs reasoning_effort goes ahead of the request's, as chat_request keeps it
+  const auto re = k.find("reasoning_effort");
+  const bool set = re != k.end() && re->is_string();
+  const std::string asked = set ? re->get<std::string>() : r.effort;
+  const std::string want = asked == "medium" ? "high" : asked == "xhigh" || asked == "max" ? "xhigh" : "";
+  return set && asked == want ? "" : want;
+}
+
 // Thinking is on unless a system or user message says "/no_think" (the last flag wins), and the template strips the
 // flags from the text it renders: enable_thinking becomes the flag after the last user message's text
 ChatRequest think_flag_request(const ChatRequest& r) {
@@ -2605,6 +2626,16 @@ std::string Engine::render(const ChatRequest& r, bool add_generation_prompt) con
     if (et != k.end() && et->is_boolean() && !et->get<bool>()) want = "no_think";
     else if (re != k.end() && re->is_string() && (*re == "low" || *re == "medium")) want = "high";
     if (!want.empty() && !(re != k.end() && re->is_string() && *re == want)) {
+      ChatRequest q = r;
+      q.template_kwargs["reasoning_effort"] = want;
+      return render_chat(*tmpl_, q, add_generation_prompt, images);
+    }
+  }
+  if (xhigh_high_effort_) {
+    // apply_effort's rungs are Qwen3.8's (low and medium, xhigh as the default); Qwen 4's template raises on medium,
+    // and its default is high, not xhigh
+    const std::string want = xhigh_high_effort(r);
+    if (!want.empty()) {
       ChatRequest q = r;
       q.template_kwargs["reasoning_effort"] = want;
       return render_chat(*tmpl_, q, add_generation_prompt, images);
