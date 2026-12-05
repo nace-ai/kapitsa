@@ -1267,9 +1267,9 @@ Custom-chunk runs are labelled `prefill` or `prefill-quick` and cannot be submit
 
 `--dflash auto|none|DIR` goes to the benchmark server as `kapitsa serve --dflash` does, because the server starts
 without `NI_*` variables: `NI_DFLASH=none kapitsa bench` measures the drafter in both arms. `--dflash none` also passes
-`--spec 0` so models with an MTP head or prompt lookup decode plainly. With `none` (or a folder) the run stops if the
-server reports other decoding, so an A/B cannot quietly become the same run twice. The result records the decoding it
-measured (`decoding`, `decoding_detail`).
+`--spec 0` so models with an MTP head or prompt lookup decode plainly (Clover has no plain decoding path, so `--dflash
+none` is refused for Clover). With `none` (or a folder) the run stops if the server reports other decoding, so an A/B
+cannot quietly become the same run twice. The result records the decoding it measured (`decoding`, `decoding_detail`).
 
 It runs the protocol of [bench/harness](../bench/harness/README.md) (`bench.py`), request for request, as a client
 of the local API: it starts the model's server (`kapitsa serve` with one conversation slot and a 32K context, `NI_*`

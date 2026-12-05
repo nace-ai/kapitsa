@@ -955,6 +955,21 @@ ext = dict(xenv, KAPITSA_BENCH_SERVER="9")
 bad = run([KAPITSA, "bench", "--model", "4b", "--quick", "--dflash", "none"], env=ext)
 check(bad.returncode != 0 and "KAPITSA_BENCH_SERVER" in bad.stderr,
       "--dflash refused against a server it did not start", bad.stderr[-200:])
+# Clover has no plain decoding path (without a drafter it runs self-speculative decoding), so --dflash none is refused
+# before downloading or starting a server — both by catalog name and for a local clover_moe folder.
+bad = run([KAPITSA, "bench", "--model", "clover", "--quick", "--dflash", "none"], env=xenv)
+check(bad.returncode == 2 and "not supported for Clover" in bad.stderr and "self-speculative" in bad.stderr,
+      "--dflash none refused for catalog Clover before loading", bad.stderr[-200:])
+clover_dir = os.path.join(xhome, "clover-local")
+os.makedirs(clover_dir, exist_ok=True)
+with open(os.path.join(clover_dir, "config.json"), "w") as fh:
+    json.dump({"model_type": "clover_moe"}, fh)
+bad = run([KAPITSA, "bench", "--model", clover_dir, "--quick", "--dflash", "none"], env=xenv)
+check(bad.returncode == 2 and "not supported for Clover" in bad.stderr,
+      "--dflash none refused for local clover_moe folder before loading", bad.stderr[-200:])
+bad = run([KAPITSA, "bench", "--model", clover_dir, "--quick", "--dflash", "auto"], env=ext)
+check(bad.returncode != 0 and "KAPITSA_BENCH_SERVER" in bad.stderr and "not supported for Clover" not in bad.stderr,
+      "--dflash auto is not refused by the Clover --dflash none guard", bad.stderr[-200:])
 
 
 shutil.rmtree(xhome, ignore_errors=True)

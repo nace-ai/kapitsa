@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <csignal>
 #ifndef KAPITSA_VERSION
@@ -206,6 +207,36 @@ int self_test() {
     const auto a_def = bench_server_args("kapitsa", "/m", "q4", 8192, 32768, 0, "");
     check(!has_flag(a_def, "--dflash") && !has_flag(a_def, "--spec"),
           "bench_server_args(default) passes neither --dflash nor --spec");
+
+    // Clover runs self-speculative decoding when no drafter is loaded, so --dflash none is refused for Clover
+    // (catalog name or local clover_moe folder) while auto / drafter folder and other models remain allowed.
+    check(dflash_model_problem("none", "clover-35b-a3b", "").find("not supported for Clover") != std::string::npos,
+          "dflash_model_problem rejects --dflash none for catalog Clover");
+    check(dflash_model_problem("auto", "clover-35b-a3b", "").empty() &&
+              dflash_model_problem("", "clover-35b-a3b", "").empty() &&
+              dflash_model_problem("/tmp/dflash2", "clover-35b-a3b", "").empty(),
+          "dflash_model_problem allows default/auto/named drafter for Clover");
+    char cdir[] = "/tmp/kap-bench-clover-XXXXXX";
+    if (const char* root = mkdtemp(cdir)) {
+      const std::string clover_dir = std::string(root) + "/clover", q4_dir = std::string(root) + "/qwen4";
+      mkdir(clover_dir.c_str(), 0755);
+      mkdir(q4_dir.c_str(), 0755);
+      { std::ofstream f(clover_dir + "/config.json"); f << R"({"model_type":"clover_moe"})"; }
+      { std::ofstream f(q4_dir + "/config.json"); f << R"({"model_type":"qwen4_exp"})"; }
+      check(dflash_model_problem("none", "", clover_dir).find("not supported for Clover") != std::string::npos,
+            "dflash_model_problem rejects --dflash none for local clover_moe folder");
+      check(dflash_model_problem("auto", "", clover_dir).empty() &&
+                dflash_model_problem("/tmp/dflash2", "", clover_dir).empty(),
+            "dflash_model_problem allows auto/named drafter for local clover_moe folder");
+      check(dflash_model_problem("none", "", q4_dir).empty() &&
+                dflash_model_problem("none", "qwen3.6-35b-a3b", "").empty(),
+            "dflash_model_problem allows --dflash none for non-Clover models");
+      unlink((clover_dir + "/config.json").c_str());
+      unlink((q4_dir + "/config.json").c_str());
+      rmdir(clover_dir.c_str());
+      rmdir(q4_dir.c_str());
+      rmdir(root);
+    }
   }
   // the engine's "drafter: " line (src/engine/engine.cpp drafter_line): the last one, with or without a log prefix
   {

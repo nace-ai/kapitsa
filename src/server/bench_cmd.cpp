@@ -732,6 +732,8 @@ int run(const Options& o) {
       return fail(ref.dir + " has no config.json. --model takes a model folder, a model name (kapitsa --help) or a Hugging Face repo.", 2);
     if (const std::string why = unsupported_model(ref.dir); !why.empty()) return fail(why, 2);
   }
+  if (const std::string why = dflash_model_problem(o.dflash, ref.model ? ref.model->name : "", ref.dir); !why.empty())
+    return fail(why, 2);
   ModelInfo mi = model_info(ref);
   const Mac mac = this_mac();
   const std::string mac_name = mac_display(mac.name, mac.year, mac.chip, mac.identifier);
@@ -777,8 +779,11 @@ int run(const Options& o) {
   } catch (const hub::Error& e) {
     return fail(e.what());
   }
-  if (!external)  // a repo already downloaded is not checked again by the download
+  if (!external) {  // a repo already downloaded is not checked again by the download
     if (const std::string why = unsupported_model(ref.dir); !why.empty()) return fail(why, 2);
+    if (const std::string why = dflash_model_problem(o.dflash, ref.model ? ref.model->name : "", ref.dir); !why.empty())
+      return fail(why, 2);
+  }
 
   if (o.context) {
     const int limit = model_context_limit(ref.dir);

@@ -363,6 +363,10 @@ bool decoding_has_drafter(const std::string& decoding);
 // MTP, prompt lookup or other speculation), a drafter folder requires a drafter model; empty / "auto" and unrecognized
 // non-speculative lines match.
 bool decoding_matches_dflash(const std::string& dflash, const std::string& detail);
+// Non-empty error when a model cannot honor the requested --dflash mode (e.g. Clover with --dflash none, since
+// without a block drafter Clover runs its own self-speculative decoding rather than plain decoding).
+std::string dflash_model_problem(const std::string& dflash, const std::string& catalog_name,
+                                 const std::string& model_dir);
 // Command-line argv `kapitsa bench` passes to the `kapitsa serve` child it starts; `--dflash none` also passes
 // `--spec 0` so models with an MTP head or prompt lookup decode plainly.
 std::vector<std::string> bench_server_args(const std::string& exe, const std::string& model_dir,

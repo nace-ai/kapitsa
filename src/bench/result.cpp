@@ -235,6 +235,23 @@ bool decoding_matches_dflash(const std::string& dflash, const std::string& detai
   return served == "unknown" || decoding_has_drafter(served);
 }
 
+std::string dflash_model_problem(const std::string& dflash, const std::string& catalog_name,
+                                 const std::string& model_dir) {
+  if (dflash != "none") return "";
+  bool clover = catalog_name.rfind("clover", 0) == 0;
+  if (!clover && !model_dir.empty()) {
+    std::ifstream f(model_dir + "/config.json");
+    if (f) {
+      const ojson cfg = ojson::parse(f, nullptr, false);
+      clover = cfg.is_object() && cfg.contains("model_type") && cfg["model_type"].is_string() &&
+               cfg["model_type"] == "clover_moe";
+    }
+  }
+  if (!clover) return "";
+  return "--dflash none is not supported for Clover: without a drafter Clover runs its own self-speculative decoding "
+         "rather than plain decoding";
+}
+
 std::vector<std::string> bench_server_args(const std::string& exe, const std::string& model_dir,
                                            const std::string& model_id, int port, int context, int prefill_chunk,
                                            const std::string& dflash) {
