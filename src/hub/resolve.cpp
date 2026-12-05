@@ -222,12 +222,26 @@ static const Variant* combined_variant(std::string s, const CatalogModel** model
   return v;
 }
 
+std::string refresh_lock_dir() { return home_dir() + "/.kapitsa-refresh-locks"; }
+
 std::string refresh_stage(const std::string& dir) {
-  const std::filesystem::path p(dir);
+  namespace fs = std::filesystem;
+  const fs::path p(dir);
   const std::string name = p.filename().string();
+  const std::string store = models_dir();
+  const auto refuse_reserved = [&](const fs::path& candidate) {
+    for (const auto& reserved : {home_dir(), store, refresh_lock_dir()}) {
+      std::error_code ec;
+      if (fs::equivalent(candidate, reserved, ec))
+        throw Error("Refusing to use reserved Kapitsa path " + tilde(candidate.string()) + " as a model or refresh stage.");
+    }
+  };
+  refuse_reserved(p);
   std::error_code ec;
-  if (name.empty() || name.front() == '.' || !std::filesystem::equivalent(p.parent_path(), models_dir(), ec)) return "";
-  return (p.parent_path() / (".kapitsa-refresh-" + name)).string();
+  if (name.empty() || name.front() == '.' || !fs::equivalent(p.parent_path(), store, ec)) return "";
+  const fs::path stage = p.parent_path() / (".kapitsa-refresh-" + name);
+  refuse_reserved(stage);
+  return stage.string();
 }
 
 ModelRef resolve(const std::string& arg0, bool for_removal) {

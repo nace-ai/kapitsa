@@ -857,7 +857,7 @@ struct SignalGuard {
 struct FolderLock {
   int fd = -1;
   explicit FolderLock(const std::string& dir, bool swappable = false) {
-    const std::string path = swappable ? dirname_of(dir) + "/.kapitsa-refresh-locks/" + std::filesystem::path(dir).filename().string()
+    const std::string path = swappable ? refresh_lock_dir() + "/" + std::filesystem::path(dir).filename().string()
                                        : dir + "/.kapitsa/lock";
     mkdirs(dirname_of(path));
     fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);

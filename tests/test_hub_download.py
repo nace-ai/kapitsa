@@ -386,10 +386,17 @@ def refresh_checks(root, server, pull, config, check):
     check("pull: offline reuse reclaims the exchanged old weights",
           offline(home, model, "commit-v2", v2) and not stage.exists())
 
+    def refresh_lock(home, model):
+        lock = home / ".kapitsa-refresh-locks" / model.name
+        if not lock.exists():
+            # Run the same regressions against the old placement as well.
+            lock = model.parent / ".kapitsa-refresh-locks" / model.name
+        return lock
+
     for form, name in (("repo", lambda m: "test/resume"), ("folder name", lambda m: m.name),
                        ("absolute folder", str)):
         home, model, stage = interrupted_swap(form)
-        lock = model.parent / ".kapitsa-refresh-locks" / model.name
+        lock = refresh_lock(home, model)
         with lock.open("r+") as fd:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             blocked = pull(home, name(model), command="rm")
@@ -406,6 +413,37 @@ def refresh_checks(root, server, pull, config, check):
         removed = pull(home, name(model), command="rm")
         check(f"rm: {form} cleans up even if only the hidden weights remain",
               removed.returncode == 0 and not stage.exists(), removed.stderr)
+
+    for label in ("locks", "LOCKS", "absolute lock directory", "unrelated folder", "local locks folder",
+                  "stage alias of lock directory"):
+        home, model, stage = interrupted_swap("isolated-" + label)
+        lock = refresh_lock(home, model)
+        name, expected = label, 2
+        other = alias = None
+        if label == "absolute lock directory":
+            name = str(lock.parent)
+        if label in ("unrelated folder", "local locks folder", "stage alias of lock directory"):
+            name = "locks" if label == "local locks folder" else "unrelated"
+            other = model.parent / name
+            other.mkdir()
+            (other / "notes.txt").write_text("local notes")
+            expected = 0
+        if label == "stage alias of lock directory":
+            alias = model.parent / (".kapitsa-refresh-" + name)
+            alias.symlink_to(lock.parent, target_is_directory=True)
+            expected = 1
+        with lock.open("r+") as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert "Another kapitsa" in pull(home, command="rm").stderr
+            attempted = pull(home, name, command="rm")
+            blocked = pull(home, command="rm")
+            same_lock = lock.exists() and os.path.samestat(os.fstat(fd.fileno()), lock.stat())
+            check(f"rm: {label} cannot disturb another model's lock outside the store",
+                  attempted.returncode == expected and same_lock and model.parent not in lock.parents
+                  and blocked.returncode != 0 and "Another kapitsa" in blocked.stderr
+                  and has_revision(model, "commit-v2", v2) and has_revision(stage, "commit-v1", v1)
+                  and (other is None or other.exists() == (expected != 0))
+                  and (alias is None or alias.is_symlink()), attempted.stderr + blocked.stderr)
 
     hard_v1 = dict(v1, **{"tokenizer.backup.json": v1["tokenizer.json"]})
     hard_v2 = dict(hard_v1, **{"tokenizer.backup.json": b"new-token"})
