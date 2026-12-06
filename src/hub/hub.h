@@ -119,6 +119,7 @@ struct ModelRef {
   std::string id;                       // the API's model id: "qwen3.5-4b" (default variant), "qwen3.5-4b:8bit", ...
   std::string dir;                      // the model's folder
   std::string canonical_pin_dir;        // if dir uses a legacy pin name, also lock the encoded slot
+  std::string legacy_pin_dir;           // candidate for matching marked scratch, even without a manifest
   bool variant_given = false;           // kCatalog: named by <name>:<variant> or by its repo (not the default)
 };
 // A catalog name or alias with an optional variant ("35b", "qwen3.6-35b", "27b:8bit" ...), a Hugging Face repo id

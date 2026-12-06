@@ -1344,43 +1344,55 @@ bool store_slot(const std::string& dir) {
   return dirname_of(dir) == models_dir() && !leaf.empty() && leaf.front() != '.';
 }
 
+enum class GuardMode { Write, Check, List };
+
+std::string ascii_lower(std::string s) {
+  for (auto& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+  return s;
+}
+
 struct SlotLock {
   static std::string path(const std::string& dir) {
-    return models_dir() + "/.model-locks/" + std::filesystem::path(dir).filename().native();
+    // State and models may be on volumes with different case semantics.
+    return home_dir() + "/model-locks/" + ascii_lower(std::filesystem::path(dir).filename().native());
   }
 
-  static Fd open_lock(const std::string& dir, bool inspect) {
+  static Fd open_lock(const std::string& dir, GuardMode mode) {
     const auto p = path(dir);
-    if (!inspect) mkdirs(dirname_of(p));
+    const bool write = mode == GuardMode::Write;
+    if (write) mkdirs(dirname_of(p));
     Fd parent(open(dirname_of(p).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     Fd f(parent.get() < 0 ? -1 : openat(parent.get(), std::filesystem::path(p).filename().c_str(),
-                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (inspect ? 0 : O_CREAT), 0600));
+                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (write ? O_CREAT : 0), 0600));
     struct stat st;
     int err = 0;
     if (f.get() < 0 || fstat(f.get(), &st) != 0) err = errno;
     else if (!S_ISREG(st.st_mode) || st.st_nlink != 1) err = EINVAL;
-    else if (flock(f.get(), (inspect ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) err = errno;
+    else if (flock(f.get(), (write ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) err = errno;
     if (!err) return f;
-    if (inspect) return Fd();
+    if (mode == GuardMode::List || (mode == GuardMode::Check && err == ENOENT)) return Fd();
     if (err == EWOULDBLOCK) throw Error("Another kapitsa is using " + tilde(dir) + ". Try again when it finishes.");
     throw Error("Can't lock " + tilde(dir) + ": " + strerror(err) + ".");
   }
 
-  // The guard is outside both model trees. Keep it even after rm so everyone flocks the same inode.
-  explicit SlotLock(const std::string& dir, bool inspect = false) : fd(open_lock(dir, inspect)) {}
+  // Keep the guard outside models/ and leave its name in place even after rm.
+  explicit SlotLock(const std::string& dir, GuardMode mode = GuardMode::Write) : fd(open_lock(dir, mode)) {}
 
   bool owns(const std::string& dir) const {
     struct stat a, b;
     return fstat(fd.get(), &a) == 0 && lstat(path(dir).c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
   }
+  bool unchanged(const std::string& dir) const {
+    return fd.get() >= 0 || SlotLock(dir, GuardMode::Check).fd.get() < 0;
+  }
   Fd fd;
 };
 
 struct PinLocks {
-  PinLocks(const std::string& dir, const ModelRef* pin)
+  PinLocks(const std::string& dir, const ModelRef* pin, GuardMode mode = GuardMode::Write)
       : canonical(pin && !pin->canonical_pin_dir.empty()
-                      ? std::optional<SlotLock>(std::in_place, pin->canonical_pin_dir) : std::nullopt),
-        physical(dir) {}
+                      ? std::optional<SlotLock>(std::in_place, pin->canonical_pin_dir, mode) : std::nullopt),
+        physical(dir, mode) {}
 
   bool owns(const std::string& dir) const { return physical.owns(dir) || (canonical && canonical->owns(dir)); }
 
@@ -1442,19 +1454,33 @@ void remove_tree(const std::string& path) {
   if (ec) throw Error("Can't delete " + tilde(path) + ": " + ec.message() + ".");
 }
 
-CacheRemoval reclaim_repairs(const PinLocks& lock, const std::string& pin, bool measure = false) {
+bool same_slot(const std::string& a, const std::string& b) {
+  struct stat x, y;
+  return a == b || (lstat(a.c_str(), &x) == 0 && lstat(b.c_str(), &y) == 0 && S_ISDIR(x.st_mode) &&
+                    S_ISDIR(y.st_mode) && x.st_dev == y.st_dev && x.st_ino == y.st_ino);
+}
+
+bool owned_repair(const RepairOwner& owner, const std::string& dir, const ModelRef* pin) {
+  if (owner.dir.empty()) return false;
+  if (same_slot(dir, owner.dir)) return true;
+  if (!pin) return false;
+  if (owner.pin == pin->name || same_slot(pin->canonical_pin_dir, owner.dir)) return true;
+  // Slash and dash revisions can flatten to the same legacy slot. Require the original revision too.
+  const auto at = owner.pin.find('@');
+  return at != std::string::npos && std::string_view(owner.pin).substr(at + 1) == pin->revision &&
+         same_slot(pin->legacy_pin_dir, owner.dir);
+}
+
+CacheRemoval reclaim_repairs(const PinLocks& lock, const std::string& dir, const ModelRef* pin, bool measure = false) {
   CacheRemoval result;
   for (const auto& scratch : repair_stages()) {
     const auto owner = RepairOwner::read(scratch);
-    if (owner.dir.empty()) continue;
-    const bool same_slot = lock.owns(owner.dir);
-    if (!same_slot && (pin.empty() || owner.pin != pin)) continue;
-    // A legacy slot whose manifest was lost may no longer be the slot resolve() selects for this pin.
+    if (!owned_repair(owner, dir, pin)) continue;
     std::optional<SlotLock> legacy;
-    if (!same_slot) {
+    if (!lock.owns(owner.dir)) {
       legacy.emplace(owner.dir);
       const auto current = RepairOwner::read(scratch);
-      if (current.pin != pin || !legacy->owns(current.dir)) continue;
+      if (!owned_repair(current, dir, pin) || !legacy->owns(current.dir)) continue;
     }
     if (measure) result.bytes += freeable_bytes(scratch);
     remove_tree(scratch);
@@ -1870,8 +1896,17 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
   if (ref.kind == ModelRef::kLocal) return ref.dir;
   std::optional<PinLocks> lock;
   if (pinned_ref(ref)) {
+    if (is_current(ref)) {
+      PinLocks check(ref.dir, &ref, GuardMode::Check);
+      const auto stages = repair_stages();
+      // A writer creates a missing guard before touching the model and never unlinks it.
+      if (is_current(ref) && std::none_of(stages.begin(), stages.end(), [&](const auto& scratch) {
+            return owned_repair(RepairOwner::read(scratch), ref.dir, &ref);
+          }) && check.physical.unchanged(ref.dir) &&
+          (!check.canonical || check.canonical->unchanged(ref.canonical_pin_dir))) return ref.dir;
+    }
     lock.emplace(ref.dir, &ref);
-    reclaim_repairs(*lock, ref.name);
+    reclaim_repairs(*lock, ref.dir, &ref);
   }
   if (is_current(ref)) return ref.dir;
   const bool existed = is_dir(ref.dir);
@@ -2222,7 +2257,7 @@ CacheRemoval remove_cached_model(const std::string& dir, const ModelRef* pin) {
   CacheRemoval result;
   if (std::filesystem::path(dir).filename().native().find('@') != std::string::npos) {
     lock.emplace(dir, pin);
-    result = reclaim_repairs(*lock, pin ? pin->name : "", true);
+    result = reclaim_repairs(*lock, dir, pin, true);
   }
   struct stat st;
   if (lstat(dir.c_str(), &st) != 0) {
@@ -2330,7 +2365,7 @@ std::vector<Installed> installed(bool report_repairs) {
     for (const auto& scratch : repair_stages()) {
       auto owner = RepairOwner::read(scratch);
       if (owner.dir.empty()) continue;
-      SlotLock guard(owner.dir, true);
+      SlotLock guard(owner.dir, GuardMode::List);
       if (guard.fd.get() < 0) continue;
       owner = RepairOwner::read(scratch);
       if (owner.dir.empty() || !guard.owns(owner.dir)) continue;

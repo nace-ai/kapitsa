@@ -19,6 +19,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
     subprocess.run(["cc", "-dynamiclib", "-o", shim, Path(__file__).with_name("hub_repair_checkpoint.c")], check=True)
     pin = "test/resume@refs/pr/123"
     other_pin = "test/resume@refs/pr/124"
+    slot = "test--resume@refs%2Fpr%2F123"
     weight = "model.safetensors"
     manifest = ".kapitsa/manifest.json"
     part_path = f".kapitsa/parts/{weight}.part"
@@ -52,7 +53,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
             assert result.returncode == 0, result.stderr
         models = home / "models"
         neighbor = models / "test--resume"
-        pinned = models / "test--resume@refs%2Fpr%2F123"
+        pinned = models / slot
         (pinned / "README.md").unlink()
         offer("new", new)
         return models, pinned, neighbor
@@ -74,8 +75,46 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
         return (journal.is_file() and json.loads(journal.read_bytes()) == expected and part.is_file()
                 and part.stat().st_size == size and part.read_bytes()[:end] == new[:end])
 
+    donor = root / "lock-collision"
+    collision = donor / "models" / ".model-locks"
+    collision.mkdir(parents=True)
+    (collision / "config.json").write_bytes(files["config.json"])
+    before = snapshot(collision)
+    offer("old", old)
+    installed = cli(donor, "pull", pin)
+    assert installed.returncode == 0, installed.stderr
+    check("pull: leaves an existing .model-locks model folder untouched", snapshot(collision) == before)
+
+    home = root / "read-only-pin"
+    models = home / "models"
+    models.mkdir(parents=True)
+    # Move only the install so no lock from the donor can mask a write requirement.
+    pinned = (collision.parent / slot).rename(models / slot)
+    for complete in (True, False):
+        if not complete:
+            (pinned / "README.md").unlink()
+        paths = (home, *home.rglob("*")) if complete else (home,)
+        modes = {p: p.stat().st_mode & 0o777 for p in paths}
+        try:
+            for p, mode in modes.items():
+                p.chmod(mode & ~0o222)
+            before = snapshot(home)
+            server.requests.clear()
+            server.unavailable = complete
+            result = cli(home, "pull", pin)
+            label = ("reuses a complete pin offline on read-only model and state directories" if complete
+                     else "refuses a pin repair when the state directory is read-only")
+            ok = result.returncode == 0 if complete else result.returncode != 0 and "lock" in result.stderr.lower()
+            check(f"pull: {label} without writes or Hub requests",
+                  ok and snapshot(home) == before and not server.requests, result.stderr + repr(server.requests))
+        finally:
+            server.unavailable = False
+            for p, mode in modes.items():
+                if p.exists():
+                    p.chmod(mode)
+
     cuts = ("clone", "lock-link", "empty-file-publish", "part-size", "part-write", "journal-publish",
-            "weights-publish", "manifest-publish", "before-swap", "after-swap")
+            "weights-publish", "manifest-publish", "before-swap", "after-swap", "during-cleanup")
     owner_xattr = "com.naceai.kapitsa.pin-repair.v1"
 
     def read_owner(path):
@@ -96,8 +135,10 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
             alias_list = cut == "journal-publish" and op == "pull" and alias.exists() and alias.samefile(pinned)
             crashed = interrupt(home, cut, pin.replace("test/", "Test/", 1) if alias_list else pin)
             stages = list(models.glob(stage_glob))
-            swapped = cut == "after-swap"
+            swapped = cut in ("after-swap", "during-cleanup")
             landed = crashed.returncode == -signal.SIGKILL and f"repair-cut={cut}" in crashed.stderr and len(stages) == 1
+            if landed and cut == "during-cleanup":
+                landed = not (stages[0] / "model").exists()
             check(f"{label}: kill reaches the checkpoint with the expected installed state",
                   landed and ((pinned / weight).read_bytes() == new if swapped else snapshot(pinned) == before),
                   crashed.stderr)
@@ -108,7 +149,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
                 continue
             stage, = stages
             staged_weight = stage / "model" / weight
-            if swapped:
+            if cut == "after-swap":
                 assert staged_weight.stat().st_ino == old_inode, cut
             if op == "pull" and cut == "journal-publish":
                 check(f"{label}: a reusable-looking range exists in the abandoned stage",
@@ -227,11 +268,39 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
     (legacy / manifest).unlink()
     kept = snapshot(legacy)
     server.requests.clear()
+    for revision in ("refs-pr-123", "refs/PR/123"):
+        different = cli(home, "rm", f"test/resume@{revision}")
+        check(f"rm: distinct revision {revision} leaves the legacy stage alone",
+              different.returncode == 0 and stage.is_dir() and snapshot(legacy) == kept and not server.requests,
+              different.stdout + different.stderr)
     removed = cli(home, "rm", pin)
     check("rm: reclaims an orphaned legacy stage without deleting the now-unidentified install",
           removed.returncode == 0 and not stage.exists() and not pinned.exists()
           and (legacy / weight).read_bytes() == new and snapshot(legacy) == kept and not server.requests,
           removed.stdout + removed.stderr)
+
+    alias = pin.replace("test/", "Test/", 1)
+    alias_dir = legacy.with_name(legacy.name.replace("test--", "Test--", 1))
+    if alias_dir.exists() and alias_dir.samefile(legacy):
+        for op in ("pull", "rm"):
+            for manifest_lost in (False, True):
+                label = f"legacy case alias {op} (manifest present={not manifest_lost})"
+                home = root / f"legacy-alias-{op}-{manifest_lost}"
+                models, pinned, _ = install(home)
+                legacy = pinned.rename(models / legacy.name)
+                old_inode = (legacy / weight).stat().st_ino
+                stopped = interrupt(home, "after-swap")
+                assert stopped.returncode == -signal.SIGKILL and "repair-cut=after-swap" in stopped.stderr, stopped.stderr
+                stage, = models.glob(stage_glob)
+                assert (legacy / weight).read_bytes() == new and (stage / "model" / weight).stat().st_ino == old_inode
+                if manifest_lost:
+                    (legacy / manifest).unlink()
+                result = cli(home, op, alias)
+                check(f"{label}: reclaims the stage and old weight", result.returncode == 0 and not stage.exists()
+                      and all(p.stat().st_ino != old_inode for p in models.rglob(weight)),
+                      f"exit={result.returncode}, stage present={stage.exists()}\n{result.stderr}")
+    else:
+        print("SKIP legacy case aliases: volume distinguishes case")
 
     home = root / "active"
     models, pinned, _ = install(home)

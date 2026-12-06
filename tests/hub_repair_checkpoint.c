@@ -78,19 +78,26 @@ static void pause_removed(const char *p) {
   char byte = 'R';
   if (write(ready, &byte, 1) != 1 || read(release, &byte, 1) != 1) _exit(3);
 }
+static void removed_dir(int fd, const char *p) {
+  char parent[MAXPATHLEN];
+  if ((stage(p) && ends(p, "/model")) ||
+      (!strcmp(p, "model") && fcntl(fd, F_GETPATH, parent) == 0 && stage(parent)))
+    checkpoint("during-cleanup");
+  pause_removed(p);
+}
 static int rmdir_hook(const char *p) {
   int r = rmdir(p);
-  if (!r) pause_removed(p);
+  if (!r) removed_dir(AT_FDCWD, p);
   return r;
 }
 static int unlinkat_hook(int fd, const char *p, int flags) {
   int r = unlinkat(fd, p, flags);
-  if (!r && (flags & AT_REMOVEDIR)) pause_removed(p);
+  if (!r && (flags & AT_REMOVEDIR)) removed_dir(fd, p);
   return r;
 }
 static int remove_hook(const char *p) {
   int r = remove(p);
-  if (!r) pause_removed(p);
+  if (!r) removed_dir(AT_FDCWD, p);
   return r;
 }
 #define HOOK(name, replacement) __attribute__((used,section("__DATA,__interpose"))) \
