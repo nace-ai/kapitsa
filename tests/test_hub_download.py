@@ -93,8 +93,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
     for complete in (True, False):
         if not complete:
             (pinned / "README.md").unlink()
-        paths = (home, *home.rglob("*")) if complete else (home,)
-        modes = {p: p.stat().st_mode & 0o777 for p in paths}
+        modes = {p: p.stat().st_mode & 0o777 for p in (home, *home.rglob("*"))}
         try:
             for p, mode in modes.items():
                 p.chmod(mode & ~0o222)
@@ -103,7 +102,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
             server.unavailable = complete
             result = cli(home, "pull", pin)
             label = ("reuses a complete pin offline on read-only model and state directories" if complete
-                     else "refuses a pin repair when the state directory is read-only")
+                     else "refuses a pin repair on a read-only model store")
             ok = result.returncode == 0 if complete else result.returncode != 0 and "lock" in result.stderr.lower()
             check(f"pull: {label} without writes or Hub requests",
                   ok and snapshot(home) == before and not server.requests, result.stderr + repr(server.requests))
@@ -314,14 +313,17 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
             if not release.wait(15):
                 raise TimeoutError("waiting to release repair weight request")
 
-    competitors = [("pull", pin), ("list", "--json")]
+    other_home = root / "active-other-home"
+    other_home.mkdir()
+    (other_home / "models").symlink_to(models, target_is_directory=True)
+    competitors = [(home, ("pull", pin)), (home, ("list", "--json"))]
     alias = pinned.with_name(pinned.name.replace("test--", "Test--", 1))
     if alias.exists() and alias.samefile(pinned):
         # Exercise alias rm before canonical rm on a baseline that can delete the active install.
-        competitors.append(("rm", pin.replace("test/", "Test/", 1)))
+        competitors.append((home, ("rm", pin.replace("test/", "Test/", 1))))
     else:
         print("SKIP case alias: volume distinguishes case")
-    competitors.append(("rm", pin))
+    competitors.extend(((home, ("rm", pin)), (other_home, ("rm", pin))))
     server.observe = pause
     with subprocess.Popen([kapitsa, "pull", pin], env=cli_env(home), stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as active:
@@ -330,21 +332,24 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
             stage, = models.glob(stage_glob)
             part = stage / "model" / part_path
             staged_before = (stage.stat().st_ino, part.stat().st_ino, part.read_bytes())
-            for args in competitors:
+            for competitor, args in competitors:
                 requests = server.requests.copy()
+                source = " from a second home sharing the store" if competitor == other_home else ""
+                label = f"active repair: {' '.join(args)}{source}"
                 try:
-                    result = cli(home, *args, timeout=3)
+                    result = cli(competitor, *args, timeout=3)
                 except subprocess.TimeoutExpired as e:
-                    check(f"active repair: {' '.join(args)} refuses promptly", False, str(e))
+                    check(f"{label} refuses promptly", False, str(e))
                     continue
                 if args[0] == "list":
                     ok = result.returncode == 0 and not any(m.get("reclaimable_bytes") for m in json.loads(result.stdout))
                 else:
                     ok = result.returncode != 0
-                check(f"active repair: {' '.join(args)} leaves the stage and install alone",
+                check(f"{label} leaves the stage and install alone",
                       ok and stage.is_dir() and part.is_file()
                       and (stage.stat().st_ino, part.stat().st_ino, part.read_bytes()) == staged_before
-                      and snapshot(pinned) == before and server.requests == requests, result.stdout + result.stderr)
+                      and snapshot(pinned) == before and server.requests == requests,
+                      f"exit={result.returncode}, install={pinned.is_dir()}, stage={stage.is_dir()}\n" + result.stdout + result.stderr)
         finally:
             server.observe = None
             release.set()

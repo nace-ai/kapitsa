@@ -1346,15 +1346,9 @@ bool store_slot(const std::string& dir) {
 
 enum class GuardMode { Write, Check, List };
 
-std::string ascii_lower(std::string s) {
-  for (auto& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-  return s;
-}
-
 struct SlotLock {
   static std::string path(const std::string& dir) {
-    // State and models may be on volumes with different case semantics.
-    return home_dir() + "/model-locks/" + ascii_lower(std::filesystem::path(dir).filename().native());
+    return models_dir() + "/.kapitsa-model-locks/" + std::filesystem::path(dir).filename().native();
   }
 
   static Fd open_lock(const std::string& dir, GuardMode mode) {
@@ -1375,7 +1369,7 @@ struct SlotLock {
     throw Error("Can't lock " + tilde(dir) + ": " + strerror(err) + ".");
   }
 
-  // Keep the guard outside models/ and leave its name in place even after rm.
+  // Keep the guard beside the model and leave its name in place even after rm.
   explicit SlotLock(const std::string& dir, GuardMode mode = GuardMode::Write) : fd(open_lock(dir, mode)) {}
 
   bool owns(const std::string& dir) const {
