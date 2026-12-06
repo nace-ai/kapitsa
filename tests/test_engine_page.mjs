@@ -145,7 +145,7 @@ await until(async () => {
   const v = a.view(), now = await get(s, "/engine/status");
   return v.state === now.state && v.reqs === now.requests.map(r => r.request_id).sort().join(",");
 }, 10000, "the page's state and requests follow the server's");
-await until(() => /Prefix cache[\s\S]*In memory[\s\S]*On the SSD[\s\S]*of [\d.]+ GB it may hold/.test(a.el("cache").innerHTML), 10000,
+await until(() => /前缀缓存[\s\S]*内存中[\s\S]*SSD 上[\s\S]*上限 [\d.]+ GB/.test(a.el("cache").innerHTML), 10000,
             "the Memory card shows the RAM and SSD prefix caches");
 console.log("link, key and live view ok");
 
@@ -167,17 +167,17 @@ await until(async () => late.view().state === (await get(s, "/engine/status")).s
                         late.view().reqs === (await get(s, "/engine/status")).requests.map(r => r.request_id).sort().join(","),
             10000, "the late page's state and requests are the server's, not the replayed events'");
 late.drawNow();
-check(/loading qwen/.test(late.el("logs").innerHTML) && /earlier/.test(late.el("logs").innerHTML), "the replayed lines are drawn");
+check(/loading qwen/.test(late.el("logs").innerHTML) && /之前/.test(late.el("logs").innerHTML), "the replayed lines are drawn");
 late.tap("logf");
 late.drawNow();
 check(late.el("logs").innerHTML.includes("a made-up state message"), "the filter keeps a replayed state message");
 check(late.el("logs").innerHTML.includes("a made-up warning") && late.el("logs").innerHTML.includes("a made-up error") &&
       !late.el("logs").innerHTML.includes("loading qwen") &&
-      /^\d+ of \d+ lines$/.test(late.el("lognote").textContent) && late.el("logf").textContent === "Warnings and errors",
+      /^\d+ \/ \d+ 行$/.test(late.el("lognote").textContent) && late.el("logf").textContent === "仅警告和错误",
       `the filter keeps only warnings and errors and says how many (${late.el("lognote").textContent})`);
 late.tap("logf");
 late.drawNow();
-check(late.el("logs").innerHTML.includes("loading qwen") && late.el("logf").textContent === "All lines", "the filter turns off");
+check(late.el("logs").innerHTML.includes("loading qwen") && late.el("logf").textContent === "全部日志", "the filter turns off");
 console.log("log replay and filter ok");
 
 // 1c. a bus that kept too little (8 events): the status is all the page gets, and it is live with no "caught up" line
@@ -196,20 +196,20 @@ console.log("thin bus ok");
 await until(() => a.view().done.includes("req-4"), 40000, "the stand-in's failing request (req-4) finishes");
 a.drawNow();
 const rows = () => a.el("reqs").innerHTML + a.el("done").innerHTML;
-check(rows().includes("a made-up error: the prompt and 4,096 tokens do not fit") && rows().includes("waited 140 ms") &&
-      /read [\d,]+ tokens in [\d.]+ (ms|s)/.test(rows()) && /wrote in/.test(rows()),
+check(rows().includes("a made-up error: the prompt and 4,096 tokens do not fit") && rows().includes("等待 140 ms") &&
+      /读取 [\d,]+ 个词元，用时 [\d.]+ (ms|s)/.test(rows()) && /生成用时/.test(rows()),
       "a failed request shows its error text and its waited, read and wrote times without a click");
 const okId = vm.runInContext("S.done.find(d => !d.error).request_id", a.ctx), tapRow = id => a.el("done").onclick({target: {closest: () => ({dataset: {id}})}});
-check(!rows().includes(`waited ${35 * Number(okId.slice(4))} ms`), `a request that finished well shows no detail until it is clicked (${okId})`);
+check(!rows().includes(`等待 ${35 * Number(okId.slice(4))} ms`), `a request that finished well shows no detail until it is clicked (${okId})`);
 tapRow(okId);
-check(rows().includes(`waited ${35 * Number(okId.slice(4))} ms`), "a click on a finished request opens its times");
+check(rows().includes(`等待 ${35 * Number(okId.slice(4))} ms`), "a click on a finished request opens its times");
 tapRow(okId);
-check(!rows().includes(`waited ${35 * Number(okId.slice(4))} ms`), "a second click closes them");
+check(!rows().includes(`等待 ${35 * Number(okId.slice(4))} ms`), "a second click closes them");
 tapRow(okId);  // (left open: the next run's reset closes it)
 a.el("done").onclick({target: {closest: () => null}});  // (a click outside a finished row does nothing)
 vm.runInContext(`handlers.request_finished({request_id: "req-x", finish_reason: "error", prompt_tokens: 10, cached_tokens: 10, completion_tokens: 0,
   queue_ms: 1, prefill_ms: 0, decode_ms: 0, tokens_per_second: 0, prefill_tokens_per_second: 0, error: "<b>bold</b> & <img src=x onerror=alert(1)>"}); draw()`, a.ctx);
-check(rows().includes("&lt;b&gt;bold&lt;/b&gt;") && !rows().includes("<b>bold") && !rows().includes("<img") && rows().includes("prompt read from the cache"),
+check(rows().includes("&lt;b&gt;bold&lt;/b&gt;") && !rows().includes("<b>bold") && !rows().includes("<img") && rows().includes("提示直接从缓存读取"),
       "an error text is escaped, and a prompt served from the cache says so");
 // the finished rows are written only when they change: a redraw every 500 ms would lose a click between press and
 // release and clear a selection of the error text
@@ -219,15 +219,15 @@ Object.defineProperty(a.el("done"), "innerHTML", {get: () => body, set: v => { w
 a.drawNow(); a.drawNow();
 check(writes === 0, `a redraw with no new finished request leaves the finished rows alone (${writes} writes)`);
 tapRow(okId);
-check(writes === 1 && !rows().includes(`waited ${35 * Number(okId.slice(4))} ms`), "closing a row writes them once");
+check(writes === 1 && !rows().includes(`等待 ${35 * Number(okId.slice(4))} ms`), "closing a row writes them once");
 tapRow(okId);  // (left open again: the next run's reset closes it)
 vm.runInContext(`handlers.request_finished({request_id: "req-y", finish_reason: "error", prompt_tokens: 12010, cached_tokens: 0, completion_tokens: 0,
   queue_ms: 0, prefill_ms: 0, decode_ms: 0, tokens_per_second: 0, prefill_tokens_per_second: 0, error: "prompt (12010 tokens) exceeds the context window (8192)"}); draw()`, a.ctx);
-check(rows().includes("12,010-token prompt not read") && !rows().includes("read 12,010 tokens"),
+check(rows().includes("12,010 个词元的提示没有被读取") && !rows().includes("读取 12,010 个词元"),
       "a request refused before its prompt was read says the prompt was not read (the real server's context error)");
 vm.runInContext(`handlers.request_finished({request_id: "req-z", finish_reason: "error", prompt_tokens: 7777, cached_tokens: 0, completion_tokens: 200,
   queue_ms: 0, prefill_ms: 0, decode_ms: 900, tokens_per_second: 0, prefill_tokens_per_second: 0, error: "the engine child died"}); draw()`, a.ctx);
-check(rows().includes("read 7,777 tokens") && !rows().includes("7,777-token prompt not read"),
+check(rows().includes("读取 7,777 个词元") && !rows().includes("7,777 个词元的提示没有被读取"),
       "an error that came after tokens were written still says the prompt was read (the Splash path leaves prefill_ms 0)");
 console.log("finished-request detail ok");
 
@@ -236,12 +236,12 @@ console.log("finished-request detail ok");
 await until(() => a.view().state === "ready" && !a.el("swgo").disabled, 10000, "Switch is ready");
 const model0 = a.view().model;
 await a.switchTo("nope");
-check(/^switch: no model nope/.test(a.view().msg) && a.view().model === model0 && a.el("swto").value === "nope",
+check(/^切换失败：no model nope/.test(a.view().msg) && a.view().model === model0 && a.el("swto").value === "nope",
       `a missing model: said so, kept in the box, nothing switched (${a.view().msg})`);
 const going = a.switchTo("qwen3.5-4b");
 a.drawNow();  // before any event of the switch: the click alone holds Switch
 check(a.view().state === "ready" && a.el("swgo").disabled, `Switch held from the click, before the server says switching (${a.view().state})`);
-await until(() => a.el("swgo").disabled && a.el("swgo").textContent === "Switching…", 3000, "Switch waits while it switches");
+await until(() => a.el("swgo").disabled && a.el("swgo").textContent === "切换中…", 3000, "Switch waits while it switches");
 await going;
 await until(() => a.view().model === "qwen3.5-4b" && a.view().state === "ready" && !a.el("swgo").disabled, 15000,
             "the switch: ready with the new model");
@@ -260,14 +260,14 @@ await until(() => a.el("swlist").innerHTML.includes("Qwen3.5-9B"), 5000, "the pi
 const list = a.el("swlist").innerHTML;
 check(!a.el("swlist").hidden && a.el("swpick")["aria-expanded"] === "true", "the picker opens");
 check(list.indexOf("Qwen3.5-4B") < list.indexOf("Qwen3.5-9B") && list.indexOf("Qwen3.5-9B") < list.indexOf("drex-v2.0-q8") &&
-      /Qwen3\.5-4B[\s\S]*?Loaded now/.test(list) && list.includes("4.57 GB") && list.includes("MTP head") && list.includes("gguf Q8_0"),
+      /Qwen3\.5-4B[\s\S]*?当前已加载/.test(list) && list.includes("4.57 GB") && list.includes("MTP head") && list.includes("gguf Q8_0"),
       "the picker: the loaded model first and marked, then by fit, with size, precision and what each holds");
 check(/class="opt" data-i="\d" disabled[^>]*title="\/Users\/me[^"]*drex[^"]*"/.test(list) &&
-      list.includes("Too big for this Mac") && list.includes("Fits without its drafter"),
+      list.includes("这台 Mac 放不下") && list.includes("不带草稿模型可运行"),
       "a model too big for this Mac is listed, marked, and cannot be picked");
 check(/data-i="0" disabled/.test(list), "the loaded model cannot be picked (it is loaded)");
-check(list.includes("fits planned for 38.6 GB"), "the picker says what the fits are planned for");
-check(/Qwen3\.5-9B[\s\S]*?Downloads an update first/.test(list) && !/Qwen3\.5-4B[\s\S]{0,400}Downloads an update first[\s\S]*Qwen3\.5-9B/.test(list),
+check(list.includes("适配按 38.6 GB"), "the picker says what the fits are planned for");
+check(/Qwen3\.5-9B[\s\S]*?切换时先下载更新/.test(list) && !/Qwen3\.5-4B[\s\S]{0,400}切换时先下载更新[\s\S]*Qwen3\.5-9B/.test(list),
       "a model whose files are out of date says a switch downloads first");
 a.key("Escape");
 check(a.el("swlist").hidden && a.el("swpick")["aria-expanded"] === "false", "Escape closes the picker");
@@ -281,7 +281,7 @@ await until(() => a.view().model === "qwen3.5-9b" && a.view().state === "ready" 
             "the picked model loads");
 check(JSON.parse(a.ctx.posts.at(-1).opts.body).model === "qwen3.5-9b:4bit", "Switch sends the picked name");
 a.tap("swpick");
-await until(() => /Qwen3\.5-9B[\s\S]*?Loaded now/.test(a.el("swlist").innerHTML), 5000, "the list follows the switch");
+await until(() => /Qwen3\.5-9B[\s\S]*?当前已加载/.test(a.el("swlist").innerHTML), 5000, "the list follows the switch");
 a.key("Escape");
 console.log("picker ok");
 
@@ -290,9 +290,9 @@ console.log("picker ok");
 await until(() => a.view().reqs && a.view().rates > 8, 20000, "a request runs, its rate traced");
 const run1 = a.view().run, posted = a.ctx.posts.length;
 a.tap("stop");
-check(a.el("stop").textContent === "Confirm stop" && a.ctx.posts.length === posted, "one click on Stop only asks again");
+check(a.el("stop").textContent === "确认停止" && a.ctx.posts.length === posted, "one click on Stop only asks again");
 await sleep(3300);
-check(a.el("stop").textContent === "Stop" && a.ctx.posts.length === posted && (await get(s, "/engine/status")).state !== "stopping",
+check(a.el("stop").textContent === "停止" && a.ctx.posts.length === posted && (await get(s, "/engine/status")).state !== "stopping",
       "an unconfirmed Stop lapses after 3 s and stops nothing");
 a.tap("stop");
 a.tap("stop");
@@ -318,7 +318,7 @@ console.log("stop and new run ok");
 await until(() => a.view().done.length, 20000, "a request of the new run finishes");
 const before = a.view().done;
 await hook(s, "/_standin/drop", {run_id: a.view().run});
-await until(() => a.view().link !== "live" && a.view().pill === "disconnected, retrying", 5000,
+await until(() => a.view().link !== "live" && a.view().pill === "已断开，正在重试", 5000,
             "a clean end of the stream reads disconnected, retrying");
 await until(() => a.view().link === "live" && a.view().run === fresh.run, 10000, "the view resumes the same run");
 await sleep(1000);
@@ -327,16 +327,16 @@ check(new Set(a.view().done).size === a.view().done.length && before.every(id =>
 
 // the server goes away: the same; back with another key: no access, said why
 await s.stop();
-await until(() => a.view().link !== "live" && a.view().pill === "disconnected, retrying", 8000,
+await until(() => a.view().link !== "live" && a.view().pill === "已断开，正在重试", 8000,
             "a server that went away reads disconnected, retrying");
 s = await standIn(port);
-await until(() => a.view().link === "refused" && /key/.test(a.view().msg), 15000,
+await until(() => a.view().link === "refused" && /密钥/.test(a.view().msg), 15000,
             "a server with another key: no access, and the page says to open the new link");
 console.log("disconnect and a new key ok");
 
 // 5. no key at all; and blocked site data with a key still works
 const b = page(s.base, "");
-await until(() => b.view().link === "refused" && /link kapitsa serve prints/.test(b.view().msg), 8000,
+await until(() => b.view().link === "refused" && /kapitsa serve 打印的链接/.test(b.view().msg), 8000,
             "no key: the page asks for the printed link");
 const asked = b.view().fetches;
 await sleep(4000);
@@ -349,7 +349,7 @@ console.log("no key and blocked storage ok");
 const d = page(s.base, "#t=" + s.token), d2 = page(s.base, "#t=" + s.token);
 await until(() => [c, d, d2].every(v => v.view().link === "live"), 10000, "three views stream");
 const e = page(s.base, "#t=" + s.token);
-await until(() => /too many engine views/.test(e.view().msg), 10000, "a fourth view: too many are open");
+await until(() => /引擎页面太多/.test(e.view().msg), 10000, "a fourth view: too many are open");
 const asks = e.view().fetches;
 await sleep(6000);
 check(e.view().fetches > asks && e.view().link !== "refused", "the fourth view keeps asking");
@@ -357,9 +357,9 @@ console.log("too many views ok");
 
 // 7. a stop no new run follows (no launchd): the view reads stopped, and stays so while nothing answers
 await hook(s, "/_standin/stop", {run_id: d.view().run, then: "exit"});
-await until(() => d.view().pill === "stopped", 10000, "a server that stopped reads stopped");
+await until(() => d.view().pill === "已停止", 10000, "a server that stopped reads stopped");
 const traced = d.view().rates; await sleep(5000);
-check(d.view().pill === "stopped" && d.view().rates <= traced, `still stopped, no new samples (${d.view().pill}, ${traced} -> ${d.view().rates})`);
+check(d.view().pill === "已停止" && d.view().rates <= traced, `still stopped, no new samples (${d.view().pill}, ${traced} -> ${d.view().rates})`);
 console.log("stopped ok");
 
 await s.stop();

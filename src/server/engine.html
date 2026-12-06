@@ -1,86 +1,94 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-Hans">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>Kapitsa engine</title>
+<title>Kapitsa 引擎</title>
 <style>
-:root{color-scheme:light;--bg:#fff;--fg:#1a1a1a;--muted:#6b6b6b;--line:#e3e3e3;--soft:#f4f4f4;--accent:#1f6feb;--err:#b42318;
---w:#1f6feb;--kv:#12a37f;--other:#a970ff;--free:#ececec;--ok:#12a37f;--warn:#c27c0e}
-:root[data-theme=dark]{color-scheme:dark;--bg:#111;--fg:#e8e8e8;--muted:#9a9a9a;--line:#2b2b2b;--soft:#1b1b1b;--accent:#58a6ff;--err:#f97066;
---w:#58a6ff;--kv:#3fd0a4;--other:#c29bff;--free:#262626;--ok:#3fd0a4;--warn:#e3a33b}
+:root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--fg:#1d1d1f;--muted:#5e5e63;--line:#d9d9de;--soft:#ececf0;--accent:#0066cc;--on-accent:#fff;--err:#b42318;
+--w:#0066cc;--kv:#1a7f37;--other:#8250df;--free:#e3e3e8;--ok:#1a7f37;--warn:#8a5300;--glass:rgba(246,246,248,.74);--glass-solid:#f2f2f5;--shadow:0 10px 30px rgba(0,0,0,.18);
+--font:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif}
+@media (prefers-color-scheme:dark){:root{--bg:#161618;--card:#1f1f22;--fg:#f5f5f7;--muted:#a1a1a6;--line:#3a3a3e;--soft:#2c2c2e;--accent:#4da3ff;--on-accent:#06223f;--err:#ff8a80;
+--w:#4da3ff;--kv:#5dd47a;--other:#c29bff;--free:#2f2f33;--ok:#5dd47a;--warn:#e3a33b;--glass:rgba(40,40,44,.74);--glass-solid:#262629;--shadow:0 10px 30px rgba(0,0,0,.55)}}
+@media (prefers-contrast:more){:root{--muted:#3c3c40;--line:#6e6e73}
+@media (prefers-color-scheme:dark){:root{--muted:#d0d0d5;--line:#98989d}}}
+@media (prefers-reduced-transparency:reduce){:root{--glass:var(--glass-solid)}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 var(--font);-webkit-font-smoothing:antialiased}
 .num,td.n,.mono{font-variant-numeric:tabular-nums}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
-header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-h1{font-size:16px;margin:0;font-weight:600}
+header{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:12px;padding:10px 22px;padding-top:calc(10px + env(safe-area-inset-top));border-bottom:1px solid var(--line);flex-wrap:wrap;
+background:var(--glass);-webkit-backdrop-filter:saturate(1.6) blur(22px);backdrop-filter:saturate(1.6) blur(22px)}
+h1{font-size:16px;margin:0;font-weight:650}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;background:var(--soft);font-size:12.5px;font-weight:600}
 .pill i{width:8px;height:8px;border-radius:50%;background:var(--muted)}
 .pill.ready i{background:var(--ok)}.pill.loading i,.pill.switching i,.pill.starting i{background:var(--warn);animation:p 1s infinite alternate}
 .pill.stopping i,.pill.gone i,.pill.disconnected i{background:var(--err)}.pill.released i{background:var(--muted)}
 @keyframes p{to{opacity:.3}}
+@media (prefers-reduced-motion:reduce){.pill i{animation:none!important}}
 .meta{color:var(--muted);font-size:12.5px}
 .sp{flex:1}
-button{font:inherit;font-size:13px;padding:5px 12px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
+button{font:inherit;font-size:13px;padding:5px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;min-height:28px}
 button:hover{background:var(--soft)}button:disabled{opacity:.5;cursor:default}
-main{display:grid;grid-template-columns:repeat(12,1fr);gap:16px;padding:18px 22px;max-width:1440px}
-section{border:1px solid var(--line);border-radius:10px;padding:14px 16px;min-width:0}
-section h2{margin:0 0 10px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;display:flex;gap:8px}
-section h2 span{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:500}
+main{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;padding:18px 22px;max-width:1440px;margin:0 auto}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}
+section h2{margin:0 0 10px;font-size:13px;font-weight:650;color:var(--muted);display:flex;gap:8px;align-items:center}
+section h2 span{margin-left:auto;font-weight:500}
 .c3{grid-column:span 3}.c4{grid-column:span 4}.c5{grid-column:span 5}.c7{grid-column:span 7}.c8{grid-column:span 8}.c12{grid-column:span 12}
-@media (max-width:1000px){.c3,.c4,.c5,.c7,.c8{grid-column:span 12}}
-.big{font-size:26px;font-weight:600;line-height:1.15}.big small{font-size:13px;font-weight:500;color:var(--muted)}
+@media (max-width:1000px){.c3,.c4,.c5,.c7,.c8{grid-column:span 12}main{padding:14px}header{padding-left:14px;padding-right:14px}}
+.big{font-size:28px;font-weight:650;line-height:1.15;letter-spacing:-.01em}.big small{font-size:13px;font-weight:500;color:var(--muted);letter-spacing:0}
 .row{display:flex;gap:22px;flex-wrap:wrap}
-.bar{display:flex;height:14px;border-radius:4px;overflow:hidden;background:var(--free);margin:10px 0 8px}
+.bar{display:flex;height:12px;border-radius:6px;overflow:hidden;background:var(--free);margin:10px 0 8px}
 .bar b{display:block;height:100%}
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 .slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
-.slot{border:1px solid var(--line);border-radius:8px;padding:8px 10px}
-.slot.busy{border-color:color-mix(in srgb,var(--accent) 55%,var(--line))}
+.slot{border:1px solid var(--line);border-radius:10px;padding:8px 10px}
+.slot.busy{border-color:color-mix(in srgb,var(--accent) 60%,var(--line));background:color-mix(in srgb,var(--accent) 7%,var(--card))}
 .slot .fill{height:5px;border-radius:3px;background:var(--free);margin-top:6px;overflow:hidden}
 .slot .fill b{display:block;height:100%;background:var(--accent)}
 table{width:100%;border-collapse:collapse;font-size:13px}
-th{text-align:left;font-weight:500;color:var(--muted);font-size:12px;padding:4px 8px;border-bottom:1px solid var(--line)}
+.tw{overflow-x:auto}
+th{text-align:left;font-weight:600;color:var(--muted);font-size:12px;padding:4px 8px;border-bottom:1px solid var(--line)}
 td{padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 td.n,th.n{text-align:right}
 tr.done td{color:var(--muted)}
 tr.fin{cursor:pointer}tr.fin:hover td{background:var(--soft)}
 tr.detail td{padding-top:0;font-size:12.5px;color:var(--muted)}tr.detail .err{color:var(--err);white-space:pre-wrap;word-break:break-word}
-.phase{font-size:12px;padding:1px 7px;border-radius:5px;background:var(--soft)}
+.phase{font-size:12px;padding:1px 8px;border-radius:6px;background:var(--soft)}
 .phase.writing{color:var(--ok)}.phase.prefill{color:var(--warn)}
 .prog{display:inline-block;width:90px;height:5px;border-radius:3px;background:var(--free);vertical-align:middle;overflow:hidden;margin-right:6px}
 .prog b{display:block;height:100%;background:var(--warn)}
 svg{display:block;width:100%;height:96px}
-button.mini{font-size:12px;padding:1px 8px;margin-left:10px;text-transform:none;letter-spacing:0;font-weight:500}
+button.mini{font-size:12px;padding:1px 8px;margin-left:10px;font-weight:500;min-height:24px}
 #logs{height:190px;overflow:auto;margin:0;white-space:pre-wrap;color:var(--fg)}
 #logs .t{color:var(--muted)}#logs .warn{color:var(--warn)}#logs .error{color:var(--err)}
 .empty{color:var(--muted);font-size:13px;padding:6px 0;grid-column:1/-1}
 .bar:empty{display:none}
 .cache{margin-top:12px;padding-top:10px;border-top:1px solid var(--line);display:grid;gap:8px}.cache:empty{display:none}
-.cache .ch{font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.cache .ch{font-size:12px;font-weight:650;color:var(--muted)}
 .cache .cr{display:grid;grid-template-columns:92px 1fr;gap:2px 10px;align-items:baseline}
 .cache .cr b{font-weight:600}.cache .cr .sub{grid-column:2}.cache .cr .fill{grid-column:2;height:5px;border-radius:3px;background:var(--free);overflow:hidden}
 .cache .cr .fill b{display:block;height:100%;background:var(--kv)}
 #msg{font-size:12.5px;color:var(--err)}
-#theme{min-width:64px;flex:none}.end{display:flex;align-items:center;gap:10px;flex:1 1 auto;justify-content:flex-end;text-align:right}
-#sw{display:flex;gap:6px;flex:0 1 auto;min-width:0}#sw input{font:inherit;font-size:13px;padding:5px 9px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--fg);width:220px;min-width:90px}
+.end{display:flex;align-items:center;gap:10px;flex:1 1 auto;justify-content:flex-end;text-align:right}
+#sw{display:flex;gap:6px;flex:0 1 auto;min-width:0}#sw input{font:inherit;font-size:13px;padding:5px 9px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);width:220px;min-width:90px}
 #sw{position:relative}
-#swlist{position:absolute;top:calc(100% + 8px);right:0;z-index:5;width:min(440px,92vw);max-height:62vh;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.22);padding:6px;text-align:left}
+#swlist{position:absolute;top:calc(100% + 8px);right:0;z-index:5;width:min(440px,92vw);max-height:62vh;overflow:auto;background:var(--glass-solid);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:6px;text-align:left}
 #swlist[hidden]{display:none}
-#swlist .opt{display:grid;grid-template-columns:1fr auto;gap:1px 14px;width:100%;text-align:left;border:0;border-radius:7px;padding:8px 10px;background:none}
+#swlist .opt{display:grid;grid-template-columns:1fr auto;gap:1px 14px;width:100%;text-align:left;border:0;border-radius:8px;padding:8px 10px;background:none}
 #swlist .opt:hover:not(:disabled),#swlist .opt:focus-visible{background:var(--soft)}
-#swlist .opt:disabled{opacity:.55;cursor:default}
+#swlist .opt:disabled{opacity:.6;cursor:default}
 .opt .nm{font-weight:600;min-width:0;overflow-wrap:anywhere}.opt .nm small{font-weight:400;color:var(--muted);margin-left:6px;font-size:12.5px}
 .opt .sz{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
 .opt .ft{grid-column:1/-1;font-size:12.5px;color:var(--muted)}.opt .ft.warn{color:var(--warn)}.opt .ft.bad{color:var(--err)}
 .opt .ft b{color:var(--accent);font-weight:600}.opt .ft .upd{color:var(--warn)}
 #swlist .foot{color:var(--muted);font-size:12px;padding:6px 10px 2px;border-top:1px solid var(--line);margin-top:4px}
 #swlist .empty{padding:10px}
-button.danger{color:var(--err);border-color:color-mix(in srgb,var(--err) 40%,var(--line));flex:none}button.danger.arm{background:var(--err);color:#fff}
+button.danger{color:var(--err);border-color:color-mix(in srgb,var(--err) 40%,var(--line));flex:none}button.danger.arm{background:var(--err);color:var(--card)}
 #msg{min-width:0}
 </style>
 <script>
@@ -90,56 +98,45 @@ const store = {
   get(k, area = "localStorage") { try { return globalThis[area].getItem(k); } catch { return null; } },
   set(k, v, area = "localStorage") { try { globalThis[area].setItem(k, v); } catch { /* not kept */ } },
 };
-// Theme: auto (the system's), light or dark, kept in this browser; set before the first paint
-const themes = ["auto", "light", "dark"], dark = matchMedia("(prefers-color-scheme: dark)");
-let theme = themes.includes(store.get("kapitsa.engine.theme")) ? store.get("kapitsa.engine.theme") : "auto";
-function applyTheme() {
-  document.documentElement.dataset.theme = theme === "auto" ? (dark.matches ? "dark" : "light") : theme;
-  const b = document.getElementById("theme");
-  if (b) b.textContent = theme[0].toUpperCase() + theme.slice(1);
-}
-dark.addEventListener("change", applyTheme);
-applyTheme();
 </script>
 </head>
 <body>
 <header>
   <h1 id="name">Kapitsa</h1>
-  <span id="state" class="pill"><i></i><span>connecting</span></span>
+  <span id="state" class="pill"><i></i><span>连接中</span></span>
   <span class="meta mono" id="model">—</span>
   <span class="meta" id="ident"></span>
   <span class="sp"></span>
   <span class="end"><span id="msg"></span>
   <form id="sw"><button type="button" id="swpick" disabled aria-haspopup="true" aria-expanded="false" aria-controls="swlist"
-    title="The models downloaded on this Mac">Downloaded ▾</button><input id="swto" placeholder="Model, folder or GGUF" title="A model name, folder or GGUF file" autocomplete="off" spellcheck="false"
-    aria-label="Model to switch to"><button id="swgo" disabled>Switch</button>
-    <div id="swlist" role="group" aria-label="Downloaded models" hidden></div></form>
-  <button id="stop" class="danger" disabled title="Stop kapitsa serve (it saves conversations first)">Stop</button>
-  <button id="theme" title="Theme: follow the system, light or dark">Auto</button></span>
+    title="这台 Mac 上已下载的模型">已下载 ▾</button><input id="swto" placeholder="模型、文件夹或 GGUF" title="模型名、文件夹或 GGUF 文件" autocomplete="off" spellcheck="false"
+    aria-label="要切换到的模型"><button id="swgo" disabled>切换</button>
+    <div id="swlist" role="group" aria-label="已下载的模型" hidden></div></form>
+  <button id="stop" class="danger" disabled title="停止 kapitsa serve（会先保存对话）">停止</button></span>
 </header>
 <main>
-  <section class="c5"><h2>Memory <span id="memnote"></span></h2>
+  <section class="c5"><h2>内存 <span id="memnote"></span></h2>
     <div class="row"><div class="big num" id="memused">—</div></div>
     <div class="bar" id="membar"></div>
     <div class="legend" id="memlegend"></div>
     <div class="cache" id="cache"></div>
   </section>
-  <section class="c4"><h2>Writing speed <span id="ratenote">tokens/s, all requests</span></h2>
+  <section class="c4"><h2>生成速度 <span id="ratenote">词元/秒，所有请求</span></h2>
     <div class="big num" id="rate">—</div>
     <svg id="chart" viewBox="0 0 300 96" preserveAspectRatio="none"></svg>
   </section>
-  <section class="c3"><h2>Drafts</h2>
+  <section class="c3"><h2>草稿</h2>
     <div class="big num" id="tpc">—</div>
-    <div class="meta" id="draftnote">tokens per verify cycle</div>
+    <div class="meta" id="draftnote">每轮验证接受的词元数</div>
     <div class="meta num" id="drafttot" style="margin-top:6px"></div>
   </section>
-  <section class="c12"><h2>Slots <span id="slotnote"></span></h2><div class="slots" id="slots"></div></section>
-  <section class="c12"><h2>Requests <span id="reqnote"></span></h2>
-    <table><thead><tr><th>Request</th><th>Client</th><th>Phase</th><th class="n">Prompt</th><th class="n">Cached</th>
-      <th class="n">Read</th><th class="n">Written</th><th class="n">tok/s</th><th class="n">Time</th></tr></thead>
-      <tbody id="reqs"></tbody><tbody id="done"></tbody></table>
+  <section class="c12"><h2>槽位 <span id="slotnote"></span></h2><div class="slots" id="slots"></div></section>
+  <section class="c12"><h2>请求 <span id="reqnote"></span></h2>
+    <div class="tw"><table><thead><tr><th>请求</th><th>客户端</th><th>阶段</th><th class="n">提示</th><th class="n">已缓存</th>
+      <th class="n">读取</th><th class="n">已写</th><th class="n">tok/s</th><th class="n">用时</th></tr></thead>
+      <tbody id="reqs"></tbody><tbody id="done"></tbody></table></div>
   </section>
-  <section class="c12"><h2>Log <button id="logf" class="mini" title="Show every line, or only warnings and errors"></button> <span id="lognote"></span></h2><pre id="logs" class="mono"></pre></section>
+  <section class="c12"><h2>日志 <button id="logf" class="mini" title="显示全部日志，或只显示警告和错误"></button> <span id="lognote"></span></h2><pre id="logs" class="mono"></pre></section>
 </main>
 <script>
 "use strict";
@@ -154,8 +151,8 @@ const GB = 1e9, RATE_MS = 60000, DRAFT_MS = 10000;
 const fmtB = b => b >= 10 * GB ? (b / GB).toFixed(1) + " GB" : b >= GB ? (b / GB).toFixed(2) + " GB" : (b / 1e6).toFixed(0) + " MB";
 const fmtN = n => Number(n).toLocaleString("en-US");
 const fmtCtx = n => n % 1024 === 0 ? n / 1024 + "K" : fmtN(n);  // 131072 -> 128K, as the config writes it
-const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-const fmtMs = ms => ms < 1000 ? ms + " ms" : ms < 60000 ? (ms / 1000).toFixed(1) + " s" : Math.floor(ms / 60000) + "m " + Math.round(ms % 60000 / 1000) + "s";
+const plural = (n, w) => `${n} ${w}`;
+const fmtMs = ms => ms < 1000 ? ms + " ms" : ms < 60000 ? (ms / 1000).toFixed(1) + " s" : Math.floor(ms / 60000) + " 分 " + Math.round(ms % 60000 / 1000) + " 秒";
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 
 const key = (() => {
@@ -211,12 +208,12 @@ const handlers = {
   log,
   reset(d) {
     apply(d.status, d.reason);
-    log({level: "info", message: d.reason === "run_changed" ? "a new run started" : "the view caught up from a fresh status"});
+    log({level: "info", message: d.reason === "run_changed" ? "已开始新的运行" : "页面已用最新状态重新同步"});
   },
 };
 
 function log(d, earlier) {  // a replayed line has no time: the bus does not stamp them
-  S.logs.push({t: earlier ? "earlier" : new Date().toLocaleTimeString([], {hour12: false}), ...d});
+  S.logs.push({t: earlier ? "earlier" : new Date().toLocaleTimeString("zh-CN", {hour12: false}), ...d});
   if (S.logs.length > 400) S.logs.splice(0, S.logs.length - 400);
 }
 
@@ -299,11 +296,11 @@ async function connect() {
 function refused(e) {
   if (!e || !e.status) { S.link = "down"; return; }
   if (e.status !== 401 && e.status !== 403) { S.link = "down"; S._retry = e.retry || 5;
-    $("msg").textContent = e.status === 503 ? "too many engine views are open: this one retries"
-      : `the server answered ${e.error.message || "HTTP " + e.status}: retrying`; return; }
+    $("msg").textContent = e.status === 503 ? "打开的引擎页面太多：这一页稍后重试"
+      : `服务器返回：${e.error.message || "HTTP " + e.status}，正在重试`; return; }
   S.link = "refused";
-  $("msg").textContent = key ? "this link's key is not this server's (it restarted?): open the link kapitsa serve printed"
-    : "open this page from the link kapitsa serve prints: it carries this run's key";
+  $("msg").textContent = key ? "此链接的密钥不属于这个服务器（它重启过？）：请打开 kapitsa serve 打印的链接"
+    : "请从 kapitsa serve 打印的链接打开此页：链接里带有本次运行的密钥";
 }
 
 // ---------------------------------------------------------------- drawing, every half second
@@ -313,14 +310,14 @@ function refused(e) {
 // cache block at all (an older one) shows nothing.
 function cacheHtml(c) {
   if (!c) return "";
-  const hits = (n, t) => n > 0 ? `${plural(n, "hit")}, ${fmtN(t)} tokens not read again` : "no hits yet";
+  const hits = (n, t) => n > 0 ? `${n} 次命中，${fmtN(t)} 个词元无需重读` : "暂无命中";
   const r = c.ram, d = c.ssd;
-  let h = `<div class="ch">Prefix cache</div><div class="cr"><span class="meta">In memory</span><span><b>${plural(r.entries, "conversation")}</b>
-    · ${fmtB(r.bytes)} <span class="meta">(of the memory above)</span></span><span class="meta num sub">${hits(r.hits, r.hit_tokens)}</span></div>`;
-  h += d ? `<div class="cr"><span class="meta">On the SSD</span><span><b>${plural(d.entries, "conversation")}</b> · ${fmtB(d.bytes)}
-    <span class="meta">of ${fmtB(d.limit_bytes)} it may hold</span></span><span class="fill"><b style="width:${d.limit_bytes ? Math.min(100, 100 * d.bytes / d.limit_bytes) : 0}%"></b></span>
-    <span class="meta num sub">${hits(d.hits, d.hit_tokens)} · ${fmtB(d.read_bytes)} read, ${fmtB(d.written_bytes)} written</span></div>`
-    : `<div class="cr"><span class="meta">On the SSD</span><span class="meta">off for this model or setting</span></div>`;
+  let h = `<div class="ch">前缀缓存</div><div class="cr"><span class="meta">内存中</span><span><b>${plural(r.entries, "个对话")}</b>
+    · ${fmtB(r.bytes)} <span class="meta">（已计入上面的内存）</span></span><span class="meta num sub">${hits(r.hits, r.hit_tokens)}</span></div>`;
+  h += d ? `<div class="cr"><span class="meta">SSD 上</span><span><b>${plural(d.entries, "个对话")}</b> · ${fmtB(d.bytes)}
+    <span class="meta">上限 ${fmtB(d.limit_bytes)}</span></span><span class="fill"><b style="width:${d.limit_bytes ? Math.min(100, 100 * d.bytes / d.limit_bytes) : 0}%"></b></span>
+    <span class="meta num sub">${hits(d.hits, d.hit_tokens)} · 已读 ${fmtB(d.read_bytes)}，已写 ${fmtB(d.written_bytes)}</span></div>`
+    : `<div class="cr"><span class="meta">SSD 上</span><span class="meta">此模型或设置下已关闭</span></div>`;
   return h;
 }
 
@@ -328,15 +325,15 @@ function draw() {
   const st = S.status;
   const pill = $("state");
   if (!st) { pill.className = "pill " + (S.link === "live" ? "starting" : "disconnected"); $("stop").disabled = $("swgo").disabled = true;
-    pill.lastElementChild.textContent = S.link === "refused" ? "no access" : "connecting"; return; }
+    pill.lastElementChild.textContent = S.link === "refused" ? "无权访问" : "连接中"; return; }
   const live = S.link === "live";
   const state = S.link === "gone" ? "gone" : live ? st.state : "disconnected";
   $("name").textContent = st.name;
   pill.className = "pill " + state;
-  pill.lastElementChild.textContent = {gone: "stopped", disconnected: S.link === "refused" ? "no access" : "disconnected, retrying",
-    stopping: "stopping…", loading: "loading…", switching: "switching…", starting: "starting…"}[state] || state;
-  $("model").textContent = st.model ? `${st.model.id} · ${fmtCtx(st.model.context_length)} context · ${plural(st.model.slots, "slot")}` : "no model loaded";
-  $("ident").textContent = `${st.lifecycle} · v${st.version} · run ${st.run_id.slice(0, 8)} · pid ${st.pid}`;
+  pill.lastElementChild.textContent = {gone: "已停止", disconnected: S.link === "refused" ? "无权访问" : "已断开，正在重试",
+    stopping: "停止中…", loading: "加载中…", switching: "切换中…", starting: "启动中…", ready: "就绪", released: "已释放"}[state] || state;
+  $("model").textContent = st.model ? `${st.model.id} · 上下文 ${fmtCtx(st.model.context_length)} · ${plural(st.model.slots, "个槽位")}` : "未加载模型";
+  $("ident").textContent = `${st.lifecycle} · v${st.version} · 运行 ${st.run_id.slice(0, 8)} · pid ${st.pid}`;
   $("stop").disabled = !live || state === "stopping";
   $("swpick").disabled = !live;
   $("swgo").disabled = !live || S.switching || (state !== "ready" && state !== "released");
@@ -344,30 +341,30 @@ function draw() {
   const e = live ? st.engine : null;
   if (e) {
     const m = e.memory, other = Math.max(0, m.allocated_bytes - m.weights_bytes - m.kv_bytes);
-    const parts = [["Model", m.weights_bytes, "--w"], ["KV caches", m.kv_bytes, "--kv"], ["Buffers and state", other, "--other"]];
-    $("memused").innerHTML = `${fmtB(m.allocated_bytes)} <small>of ${fmtB(m.budget_bytes)} budget</small>`;
+    const parts = [["模型", m.weights_bytes, "--w"], ["KV 缓存", m.kv_bytes, "--kv"], ["缓冲与状态", other, "--other"]];
+    $("memused").innerHTML = `${fmtB(m.allocated_bytes)} <small>预算 ${fmtB(m.budget_bytes)}</small>`;
     $("membar").innerHTML = parts.map(([, b, c]) => `<b style="width:${100 * b / m.budget_bytes}%;background:var(${c})"></b>`).join("");
     $("memlegend").innerHTML = parts.map(([n, b, c]) => `<span><i style="background:var(${c})"></i>${n} ${fmtB(b)}</span>`).join("") +
-      `<span><i style="background:var(--free)"></i>Free ${fmtB(Math.max(0, m.budget_bytes - m.allocated_bytes))}</span>`;
-    $("memnote").textContent = `${Math.round(100 * m.allocated_bytes / m.budget_bytes)}% used`;
+      `<span><i style="background:var(--free)"></i>空闲 ${fmtB(Math.max(0, m.budget_bytes - m.allocated_bytes))}</span>`;
+    $("memnote").textContent = `已用 ${Math.round(100 * m.allocated_bytes / m.budget_bytes)}%`;
     $("cache").innerHTML = cacheHtml(e.cache);
     const ctx = st.model ? st.model.context_length : 1;
-    $("slots").innerHTML = e.slots.map(s => `<div class="slot ${s.busy ? "busy" : ""}"><div><b>Slot ${Number(s.index)}</b>
-      <span class="meta">${s.busy ? esc(s.request_id) : "idle"}</span></div><div class="meta num">${fmtN(s.tokens)} tokens</div>
+    $("slots").innerHTML = e.slots.map(s => `<div class="slot ${s.busy ? "busy" : ""}"><div><b>槽位 ${Number(s.index)}</b>
+      <span class="meta">${s.busy ? esc(s.request_id) : "空闲"}</span></div><div class="meta num">${fmtN(s.tokens)} 个词元</div>
       <div class="fill"><b style="width:${Math.min(100, 100 * s.tokens / ctx)}%"></b></div></div>`).join("");
-    $("slotnote").textContent = `${e.slots.filter(s => s.busy).length} of ${e.slots.length} busy`;
+    $("slotnote").textContent = `${e.slots.filter(s => s.busy).length}/${e.slots.length} 忙碌`;
     if (e.drafts) {
       const span = S.drafts.length > 1 ? Math.round((S.drafts[S.drafts.length - 1].t - S.drafts[0].t) / 1000) : 0;
       $("tpc").textContent = S.tpc !== null ? S.tpc.toFixed(2) : "—";
-      $("draftnote").textContent = S.tpc !== null ? `tokens per verify cycle, last ${span} s · ${Math.round(100 * S.share)}% of tokens from accepted drafts` : "tokens per verify cycle (none in the last 10 s)";
-      $("drafttot").textContent = `${fmtN(e.drafts.cycles)} cycles, ${fmtN(e.drafts.tokens)} tokens since the model loaded`;
-    } else { $("tpc").textContent = "off"; $("draftnote").textContent = "this model decodes without drafts"; $("drafttot").textContent = ""; }
+      $("draftnote").textContent = S.tpc !== null ? `每轮验证接受的词元数，最近 ${span} 秒 · ${Math.round(100 * S.share)}% 的词元来自被接受的草稿` : "每轮验证接受的词元数（最近 10 秒没有数据）";
+      $("drafttot").textContent = `模型加载以来 ${fmtN(e.drafts.cycles)} 轮，${fmtN(e.drafts.tokens)} 个词元`;
+    } else { $("tpc").textContent = "关闭"; $("draftnote").textContent = "这个模型不使用草稿解码"; $("drafttot").textContent = ""; }
   } else {
     // no engine block: not connected, a state with no engine to sample, the first ticks after a load, or a Splash
     // engine (only once a few ticks in ready have brought none)
     const fresh = performance.now() - S.noEngineAt < 3 * st.tick_ms;
-    const why = !live ? "not connected" : state !== "ready" ? `nothing to sample while ${state}`
-      : fresh ? "reading the engine…" : "this engine does not report its memory, slots or drafts";
+    const why = !live ? "未连接" : state !== "ready" ? `引擎${pill.lastElementChild.textContent}，暂无可采样的数据`
+      : fresh ? "正在读取引擎…" : "这个引擎不报告内存、槽位和草稿";
     for (const id of ["membar", "memlegend", "slots"]) $(id).innerHTML = "";
     $("memused").innerHTML = `— <small>${esc(why)}</small>`;
     $("slots").innerHTML = `<div class="empty">${esc(why)}</div>`;
@@ -380,44 +377,44 @@ function draw() {
   const now = performance.now();
   if (live) S.rates.push({t: now, v: total});
   while (S.rates.length && now - S.rates[0].t > RATE_MS) S.rates.shift();
-  $("rate").innerHTML = live ? `${total.toFixed(1)} <small>${active.length} active</small>` : "—";
+  $("rate").innerHTML = live ? `${total.toFixed(1)} <small>${active.length} 个进行中</small>` : "—";
   const max = Math.max(10, ...S.rates.map(r => r.v)) * 1.15, n = S.rates.length;
   const pts = S.rates.map(r => `${(300 * (1 - (now - r.t) / RATE_MS)).toFixed(1)},${(96 - 96 * r.v / max).toFixed(1)}`);
   $("chart").innerHTML = n > 1 ? `<polyline points="${pts.join(" ")} ${pts[n - 1].split(",")[0]},96 ${pts[0].split(",")[0]},96" fill="color-mix(in srgb,var(--accent) 14%,transparent)" stroke="none"/>
     <polyline points="${pts.join(" ")}" fill="none" stroke="var(--accent)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>` : "";
-  $("ratenote").textContent = `tokens/s, last ${n > 1 ? Math.round((now - S.rates[0].t) / 1000) : 0} s`;
+  $("ratenote").textContent = `词元/秒，最近 ${n > 1 ? Math.round((now - S.rates[0].t) / 1000) : 0} 秒`;
 
   const row = (r, done) => {
     const need = Math.max(1, r.prompt_tokens - r.cached_tokens);
-    const read = done ? "done" : r.phase === "prefill" ? `<span class="prog"><b style="width:${100 * r.prefilled_tokens / need}%"></b></span>${fmtN(r.prefilled_tokens)}/${fmtN(need)}`
-      : r.phase === "waiting" ? "queued" : fmtN(need);
-    const phase = esc(done ? r.finish_reason : r.phase);
-    return `<tr class="${done ? "done fin" : ""}" data-id="${esc(r.request_id)}"${done ? ` title="Click for the times and the error"` : ""}><td class="mono">${esc(r.request_id)}</td><td>${esc(r.client || r.api || "")}</td>
-      <td><span class="phase ${esc(phase)}">${esc(phase)}</span></td><td class="n">${fmtN(r.prompt_tokens)}</td><td class="n">${fmtN(r.cached_tokens)}</td>
+    const read = done ? "完成" : r.phase === "prefill" ? `<span class="prog"><b style="width:${100 * r.prefilled_tokens / need}%"></b></span>${fmtN(r.prefilled_tokens)}/${fmtN(need)}`
+      : r.phase === "waiting" ? "排队中" : fmtN(need);
+    const phase = esc(done ? r.finish_reason : r.phase), phaseText = PHASE[phase] || phase;
+    return `<tr class="${done ? "done fin" : ""}" data-id="${esc(r.request_id)}"${done ? ` title="点击查看耗时和错误"` : ""}><td class="mono">${esc(r.request_id)}</td><td>${esc(r.client || r.api || "")}</td>
+      <td><span class="phase ${esc(phase)}">${esc(phaseText)}</span></td><td class="n">${fmtN(r.prompt_tokens)}</td><td class="n">${fmtN(r.cached_tokens)}</td>
       <td class="n">${read}</td><td class="n">${fmtN(r.completion_tokens)}</td><td class="n">${r.tokens_per_second ? r.tokens_per_second.toFixed(1) : "—"}</td>
       <td class="n">${fmtMs(r.elapsed_ms || 0)}</td></tr>${done && (S.open.has(r.request_id) || r.error) ? detail(r) : ""}`;
   };
   // A finished request's own numbers (request_finished): the waits, the prompt's rate, and what went wrong
   const detail = r => {
     const uncached = Math.max(r.prompt_tokens - r.cached_tokens, 0);
-    const read = !uncached ? "prompt read from the cache" : !r.prefill_ms && r.error && !r.completion_tokens ? `${fmtN(uncached)}-token prompt not read` : r.prefill_ms ? `read ${fmtN(uncached)} tokens in ${fmtMs(r.prefill_ms)}${r.prefill_tokens_per_second ? " (" + fmtN(Math.round(r.prefill_tokens_per_second)) + " tok/s)" : ""}` : `read ${fmtN(uncached)} tokens`;
-    return `<tr class="detail"><td></td><td colspan="8">waited ${fmtMs(r.queue_ms || 0)} · ${read} · wrote in ${fmtMs(r.decode_ms || 0)}${r.error ? `<div class="err">${esc(r.error)}</div>` : ""}</td></tr>`;
+    const read = !uncached ? "提示直接从缓存读取" : !r.prefill_ms && r.error && !r.completion_tokens ? `${fmtN(uncached)} 个词元的提示没有被读取` : r.prefill_ms ? `读取 ${fmtN(uncached)} 个词元，用时 ${fmtMs(r.prefill_ms)}${r.prefill_tokens_per_second ? " (" + fmtN(Math.round(r.prefill_tokens_per_second)) + " tok/s)" : ""}` : `读取 ${fmtN(uncached)} 个词元`;
+    return `<tr class="detail"><td></td><td colspan="8">等待 ${fmtMs(r.queue_ms || 0)} · ${read} · 生成用时 ${fmtMs(r.decode_ms || 0)}${r.error ? `<div class="err">${esc(r.error)}</div>` : ""}</td></tr>`;
   };
   $("reqs").innerHTML = active.map(r => row(r, false)).join("") || (S.done.length ? "" :
-    `<tr><td colspan="9" class="empty">No requests running</td></tr>`);
+    `<tr><td colspan="9" class="empty">没有正在运行的请求</td></tr>`);
   // The finished rows have their own body, written only when they change: a redraw every 500 ms would drop a click
   // between press and release and clear a selection of the error text
   const finished = S.done.map(r => row(r, true)).join("");
   if (finished !== S.doneHtml) $("done").innerHTML = S.doneHtml = finished;
-  $("reqnote").textContent = `${active.length} running` + (S.done.length ? ` · last ${S.done.length} finished` : "");
+  $("reqnote").textContent = `${active.length} 个运行中` + (S.done.length ? ` · 最近完成 ${S.done.length} 个` : "");
 
   const box = $("logs"), atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
   const shown = S.warnOnly ? S.logs.filter(l => l.level === "warn" || l.level === "error") : S.logs;
-  $("logf").textContent = S.warnOnly ? "Warnings and errors" : "All lines";
-  box.innerHTML = shown.length ? shown.slice(-200).map(l => `<span class="t">${esc(l.t)}</span> <span class="${esc(l.level)}">${esc(l.message)}</span>`).join("\n")
-    : `<span class="t">${S.logs.length ? "No warnings or errors." : "Nothing logged yet."}</span>`;
+  $("logf").textContent = S.warnOnly ? "仅警告和错误" : "全部日志";
+  box.innerHTML = shown.length ? shown.slice(-200).map(l => `<span class="t">${esc(l.t === "earlier" ? "之前" : l.t)}</span> <span class="${esc(l.level)}">${esc(l.message)}</span>`).join("\n")
+    : `<span class="t">${S.logs.length ? "没有警告或错误。" : "暂无日志。"}</span>`;
   if (atEnd) box.scrollTop = box.scrollHeight;
-  $("lognote").textContent = S.warnOnly ? `${shown.length} of ${plural(S.logs.length, "line")}` : plural(S.logs.length, "line");
+  $("lognote").textContent = S.warnOnly ? `${shown.length} / ${plural(S.logs.length, "行")}` : plural(S.logs.length, "行");
 }
 
 // ---------------------------------------------------------------- actions: the socket's own answers, with this run's key
@@ -431,42 +428,43 @@ async function post(path, body) {
 let armed = null;  // Stop asks once more for 3 s: a stray click does not end the server
 $("stop").onclick = async () => {
   const b = $("stop");
-  const disarm = () => { clearTimeout(armed); armed = null; b.classList.remove("arm"); b.textContent = "Stop"; };
-  if (!armed) { b.classList.add("arm"); b.textContent = "Confirm stop"; armed = setTimeout(disarm, 3000); return; }
+  const disarm = () => { clearTimeout(armed); armed = null; b.classList.remove("arm"); b.textContent = "停止"; };
+  if (!armed) { b.classList.add("arm"); b.textContent = "确认停止"; armed = setTimeout(disarm, 3000); return; }
   disarm();
-  try { await post("/engine/stop", {}); $("msg").textContent = ""; } catch (e) { $("msg").textContent = "stop: " + e.message; }
+  try { await post("/engine/stop", {}); $("msg").textContent = ""; } catch (e) { $("msg").textContent = "停止失败：" + e.message; }
 };
 // The downloaded models (GET /engine/models: the socket's /models): picking one fills the box, and Switch sends it as
 // ever. A model that does not fit this Mac is listed but cannot be picked; a folder or GGUF is still typed.
-const FIT = {fits: ["Fits this Mac", ""], no_drafter: ["Fits without its drafter (slower)", "warn"],
-             too_big: ["Too big for this Mac", "bad"], unknown: ["", ""]};
+const FIT = {fits: ["适合这台 Mac", ""], no_drafter: ["不带草稿模型可运行（较慢）", "warn"],
+             too_big: ["这台 Mac 放不下", "bad"], unknown: ["", ""]};
+const PHASE = {waiting: "排队", prefill: "预填充", writing: "生成中", stop: "完成", length: "已截断", cancelled: "已取消", error: "出错"};
 const FIT_RANK = {fits: 1, no_drafter: 2, unknown: 3, too_big: 4};
 let listed = [], listSeq = 0;
 const closeList = () => { listSeq++; $("swlist").hidden = true; $("swpick").setAttribute("aria-expanded", "false"); };
 function renderList(j) {
   listed = [...j.models].sort((a, b) => (b.current - a.current) || (FIT_RANK[a.fits] - FIT_RANK[b.fits]));
-  const budget = j.memory_budget_bytes ? ` · fits planned for ${fmtB(j.memory_budget_bytes)} of GPU memory` : "";
+  const budget = j.memory_budget_bytes ? ` · 适配按 ${fmtB(j.memory_budget_bytes)} GPU 内存估算` : "";
   $("swlist").innerHTML = (listed.length ? listed.map((m, i) => {
     const [fit, cls] = FIT[m.fits] || FIT.unknown;
     const what = (m.includes || []).join(" · ");
     return `<button type="button" class="opt" data-i="${i}" ${m.current || m.fits === "too_big" ? "disabled" : ""} title="${esc(m.name)}">
       <span class="nm">${esc(m.title || m.name)}${m.variant ? `<small>${esc(m.variant)}</small>` : ""}</span><span class="sz">${fmtB(m.bytes)}</span>
-      <span class="ft ${cls}">${m.current ? "<b>Loaded now</b>" + (fit ? " · " : "") : ""}${esc(fit)}${what ? `${fit || m.current ? " · " : ""}${esc(what)}` : ""}${m.up_to_date ? "" : ` · <span class="upd">Downloads an update first</span>`}</span></button>`;
-  }).join("") : `<div class="empty">No models downloaded yet.</div>`) +
-    `<div class="foot">${plural(listed.length, "model")} on this Mac${budget}</div>`;
+      <span class="ft ${cls}">${m.current ? "<b>当前已加载</b>" + (fit ? " · " : "") : ""}${esc(fit)}${what ? `${fit || m.current ? " · " : ""}${esc(what)}` : ""}${m.up_to_date ? "" : ` · <span class="upd">切换时先下载更新</span>`}</span></button>`;
+  }).join("") : `<div class="empty">还没有下载任何模型。</div>`) +
+    `<div class="foot">这台 Mac 上有 ${plural(listed.length, "个模型")}${budget}</div>`;
 }
 async function toggleList() {
   const box = $("swlist");
   if (!box.hidden) return closeList();
   const mine = ++listSeq;
   box.hidden = false; $("swpick").setAttribute("aria-expanded", "true");
-  box.innerHTML = `<div class="empty">Looking…</div>`;
+  box.innerHTML = `<div class="empty">查找中…</div>`;
   try {
     const r = await fetch("/engine/models", {headers: auth(), cache: "no-store"});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error((j.error && j.error.message) || "HTTP " + r.status);
     if (mine === listSeq) renderList(j);
-  } catch (e) { if (mine === listSeq) box.innerHTML = `<div class="empty">Cannot list the models: ${esc(e.message)}</div>`; }
+  } catch (e) { if (mine === listSeq) box.innerHTML = `<div class="empty">无法列出模型：${esc(e.message)}</div>`; }
 }
 $("swpick").onclick = toggleList;
 $("swlist").onclick = ev => {
@@ -483,10 +481,10 @@ $("sw").onsubmit = async ev => {
   closeList();
   const to = $("swto").value.trim();
   if (!to || S.switching) return;
-  S.switching = true; $("swgo").textContent = "Switching…"; $("msg").textContent = "";
+  S.switching = true; $("swgo").textContent = "切换中…"; $("msg").textContent = "";
   try { await post("/engine/model", {model: to}); $("swto").value = ""; }
-  catch (e) { $("msg").textContent = "switch: " + e.message; }
-  finally { S.switching = false; $("swgo").textContent = "Switch"; }
+  catch (e) { $("msg").textContent = "切换失败：" + e.message; }
+  finally { S.switching = false; $("swgo").textContent = "切换"; }
 };
 
 $("logf").onclick = () => { S.warnOnly = !S.warnOnly; store.set("kapitsa.engine.logs", S.warnOnly ? "warn" : "all"); draw(); };
@@ -500,12 +498,6 @@ $("done").onclick = ev => {  // a finished request's row opens and closes its de
 connect();
 draw();
 setInterval(draw, 500);
-applyTheme();
-$("theme").onclick = () => {
-  theme = themes[(themes.indexOf(theme) + 1) % themes.length];
-  store.set("kapitsa.engine.theme", theme);
-  applyTheme();
-};
 </script>
 </body>
 </html>

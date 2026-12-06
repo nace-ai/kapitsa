@@ -226,10 +226,11 @@ for them. The level is `info`, or `debug` when the server runs with `verbose`.
 A browser cannot open the socket, so `kapitsa serve` also serves a page of what the instance holds and does at
 `http://127.0.0.1:<port>/engine` (`src/server/engine.html`). The page reaches the socket's five endpoints over HTTP on
 the API port, with the same bodies and answers: `GET /engine/status`, `GET /engine/events`, `GET /engine/models`,
-`POST /engine/stop` and `POST /engine/model`. Its Stop button asks once more before it sends; its Switch box takes a
-model name, folder or GGUF file, as `POST /model` does, and the "Downloaded" list beside it offers the models from
+`POST /engine/stop` and `POST /engine/model`. The page is in Simplified Chinese and follows the system's light or dark
+appearance. Its Stop button (停止) asks once more (确认停止) before it sends; its Switch box (切换) takes a
+model name, folder or GGUF file, as `POST /model` does, and the "Downloaded" list (已下载) beside it offers the models from
 `GET /models` (size, precision, whether each fits this Mac): picking one fills the box, and Switch sends it. Its Memory
-card also shows the prefix caches (`engine.cache`): the conversations kept in memory and on the SSD, their size and
+card (内存) also shows the prefix caches (`engine.cache`): the conversations kept in memory and on the SSD, their size and
 what they saved.
 
 - **This run's key.** The socket admits its own user only, and the HTTP side keeps that. At start the server makes a
