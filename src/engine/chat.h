@@ -118,6 +118,8 @@ struct ChatResult {
   bool engine_down = false;   // "error" because the engine is unavailable: a 503, without Retry-After if permanently dead
   bool engine_restarting = false;  // a local cancellation deadline is replacing the child: a 503 with Retry-After
   int prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
+  bool cached_from_disk = false;
+  uint64_t cached_disk_bytes = 0;
   int reasoning_tokens = 0;   // completion tokens inside the think block
   int think_cap = -1;         // the reasoning's hard cap the request ran with (-1: none)
   bool think_forced = false;  // the cap was reached: the close was forced
