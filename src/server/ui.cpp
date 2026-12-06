@@ -379,7 +379,7 @@ void precisions(std::vector<std::string>& o, int W) {
 
 void list() {
   const int W = layout_width();
-  const auto v = hub::installed();
+  const auto v = hub::installed(true);
   std::vector<std::string> o;
   o.push_back("");
   if (v.empty()) {
@@ -409,6 +409,11 @@ void list() {
         r.mark = warn("◐");
         r.what = adopt ? dim("not checked yet: ") + "kapitsa pull " + r.alias + dim(" checks it")
                        : dim("incomplete: ") + "kapitsa pull " + (r.alias.empty() ? m.name : r.alias) + dim(" continues it");
+      }
+      if (m.reclaimable_bytes) {
+        if (m.repair_only) r.what.clear();
+        if (!r.what.empty()) r.what += "  ";
+        r.what += dim(hub::fmt_bytes(m.reclaimable_bytes) + " reclaimable from an interrupted repair");
       }
       aw = std::max(aw, width(r.alias)), nw = std::max(nw, width(r.name)), sw = std::max(sw, width(r.size));
       rows.push_back(r);

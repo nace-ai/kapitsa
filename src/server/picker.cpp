@@ -917,14 +917,14 @@ bool make_room(const hub::SpaceShort& s) {
   const std::string root = hub::models_dir() + "/";
   for (const Row& r : rows) {
     if (!r.sel || r.m.dir.compare(0, root.size(), root) != 0 || r.m.dir.size() <= root.size()) continue;
-    std::error_code ec;
-    std::filesystem::remove_all(r.m.dir, ec);
-    if (ec) {
-      line("  " + warn(kWarn) + " Can't delete " + hub::tilde(r.m.dir) + ": " + ec.message(), stderr);
-      continue;
+    try {
+      const auto removed = hub::remove_cached_model(r.m.dir);
+      if (!removed.removed) continue;
+      line("  " + accent(kOk) + " Deleted " + bold(r.m.name) + dim("  " + hub::fmt_bytes(removed.bytes) + " freed"), stderr);
+      any = true;
+    } catch (const hub::Error& e) {
+      line("  " + warn(kWarn) + " " + e.what(), stderr);
     }
-    line("  " + accent(kOk) + " Deleted " + bold(r.m.name) + dim("  " + hub::fmt_bytes(r.frees) + " freed"), stderr);
-    any = true;
   }
   return any;
 }

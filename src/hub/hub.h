@@ -118,6 +118,8 @@ struct ModelRef {
   std::string name;                     // for messages and `list`: "qwen3.5-4b:4bit", "org/name[@rev]" or the folder
   std::string id;                       // the API's model id: "qwen3.5-4b" (default variant), "qwen3.5-4b:8bit", ...
   std::string dir;                      // the model's folder
+  std::string canonical_pin_dir;        // if dir uses a legacy pin name, also lock the encoded slot
+  std::string legacy_pin_dir;           // candidate for matching marked scratch, even without a manifest
   bool variant_given = false;           // kCatalog: named by <name>:<variant> or by its repo (not the default)
 };
 // A catalog name or alias with an optional variant ("35b", "qwen3.6-35b", "27b:8bit" ...), a Hugging Face repo id
@@ -209,8 +211,17 @@ struct Installed {
   uint64_t bytes = 0;                // on disk (finished files + downloaded parts)
   uint64_t total = 0;                // when complete or known
   std::vector<std::string> extras;   // "MTP head", "DFlash2 drafter"
+  uint64_t reclaimable_bytes = 0;   // abandoned repair scratch, separate from model bytes
+  bool repair_only = false;         // an abandoned repair with no matching install
 };
-std::vector<Installed> installed();
+std::vector<Installed> installed(bool report_repairs = false);
+
+struct CacheRemoval {
+  bool removed = false;
+  uint64_t bytes = 0;
+};
+// Removes a direct model-store child plus its abandoned repair stages. An explicit pin also finds former legacy slots.
+CacheRemoval remove_cached_model(const std::string& dir, const ModelRef* pin = nullptr);
 // What deleting `dir` gives back to the disk: each file's data that no APFS clone shares (ATTR_CMNEXT_PRIVATESIZE),
 // else its allocated size. A model cloned from another copy (Nace Agent's, a --from folder, the Hugging Face cache)
 // frees little or nothing.

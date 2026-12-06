@@ -455,6 +455,9 @@ rm -rf -- "/absolute/path/to/models/.kapitsa-pin-repair.ABC123"
 deletes a variant (`kapitsa rm 35b`: the default one, or the only one downloaded). It says how much space it gave back: a
 model that is an APFS clone of
 another copy (Nace Agent's, a `--from` folder, the Hugging Face cache) frees nothing.
+If a repair of an installed `repo@revision` stops halfway, `kapitsa list` estimates the space its temporary files occupy
+without deleting them (`reclaimable_bytes` in JSON). Run `kapitsa pull repo@revision` again to clear those files and retry,
+or `kapitsa rm repo@revision` to remove them and the install. A first download still resumes from the bytes it saved.
 
 `kapitsa doctor` counts a model it planned as downloaded once its weights are on disk, not while only their headers are:
 one shard of a split model's weights written is enough.
