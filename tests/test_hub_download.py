@@ -42,9 +42,9 @@ def download_checks(kapitsa, check):
             if self.path in ("/api/models/test/resume/revision/main?blobs=true",
                              "/api/models/test/resume/revision/refs%2Fpr%2F123?blobs=true"):
                 data = json.dumps(listing).encode()
-            elif self.path.startswith("/test/resume/resolve/fixture-revision/"):
+            elif self.path.startswith(f"/test/resume/resolve/{listing['sha']}/"):
                 name = self.path.rsplit("/", 1)[1]
-                if name not in files:
+                if name not in files or name == self.server.missing:
                     self.send_error(404)
                     return
                 data = files[name]
@@ -71,6 +71,7 @@ def download_checks(kapitsa, check):
     server.requests = []
     server.unavailable = False
     server.corrupt = False
+    server.missing = None
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -94,6 +95,47 @@ def download_checks(kapitsa, check):
             check("pull: a revision with slashes is one URL segment",
                   result.returncode == 0 and len(downloaded) == 1
                   and downloaded[0].read_bytes() == files["model.safetensors"], result.stderr)
+
+            neighbor = revision_home / "models" / "test--resume"
+            result = pull(revision_home)
+            assert result.returncode == 0, result.stderr
+            pinned = downloaded[0].parent
+
+            def snapshot(model):
+                return {p.relative_to(model).as_posix(): p.read_bytes()
+                        for p in model.rglob("*") if p.is_file()}
+
+            neighbor_before = snapshot(neighbor)
+            (pinned / "README.md").unlink()
+            server.requests.clear()
+            repaired = pull(revision_home, "test/resume@refs/pr/123")
+            ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+            check("pull: same-revision pinned repair fetches only the missing file",
+                  repaired.returncode == 0 and ranges == {"README.md"}
+                  and all((pinned / name).read_bytes() == data for name, data in files.items()),
+                  f"ranged files={sorted(ranges)}\n{repaired.stderr}")
+
+            (pinned / "README.md").unlink()
+            before = snapshot(pinned)
+            listing["sha"] = "replacement-revision"
+            weight = next(e for e in listing["siblings"] if e["rfilename"] == "model.safetensors")
+            old_digest = weight["lfs"]["sha256"]
+            weight["lfs"]["sha256"] = hashlib.sha256(b"bad weights").hexdigest()
+            server.missing = "model.safetensors"
+            server.requests.clear()
+            failed = pull(revision_home, "test/resume@refs/pr/123")
+            requested = any(path.endswith("/replacement-revision/model.safetensors") and span
+                            for path, span in server.requests)
+            after = snapshot(pinned)
+            check("pull: failed explicit-pin repair preserves old manifest and surviving files",
+                  failed.returncode != 0 and requested and "404" in failed.stderr and after == before,
+                  f"exit={failed.returncode}; weight requested={requested}; deleted={sorted(before.keys() - after.keys())}\n"
+                  + failed.stderr)
+            check("pull: failed explicit-pin repair leaves adjacent unpinned bytes unchanged",
+                  snapshot(neighbor) == neighbor_before)
+            listing["sha"] = "fixture-revision"
+            weight["lfs"]["sha256"] = old_digest
+            server.missing = None
 
             home = root / "adopt"
             model = home / "models" / "test--resume"
