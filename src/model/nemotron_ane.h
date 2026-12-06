@@ -46,6 +46,7 @@ class NhAne {
   uint32_t gpu_in0() const { return cfg_.in_first ? ain_ : 0; }  // the first of them
   uint32_t gpu_out() const { return gout_; }  // out_proj rows the GPU computes
   bool ffn() const { return cfg_.ffn; }
+  bool ffn_a16() const { return cfg_.ffn_a16; }
   // Starts a chunk of T rows and stages the first layers' weights.
   void begin_chunk(Encoder& e, int T);
   // Mamba layer li: xh = its normed rows (half [T][hidden]); zx = in_proj's fp32 rows [T][in_proj] (the ANE's rows go

@@ -41,8 +41,11 @@
 
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1642,6 +1645,153 @@ void disk_retry_wiring_unit() {
   const std::vector<int> unsized = run(0);
   check(unsized[0] == 13, "retry wiring: without sized entries the failing slot is copied at every quiet spell (13 in 60 s)");
   check(unsized[1] == 0 && unsized[2] == 0, "retry wiring: without sized entries the failing slot starves the others");
+}
+
+void disk_producer_and_mode_unit() {
+  // 1. Producer tag transitions (checkpoint with ANE ready but no split executed -> GPU tag 1; tail vs fallback -> 255)
+  check(merge_producer_tag(kProdUnset, false, 3, false) == kProdGpu,
+        "producer tag: GPU chunk with ANE ready before any split records GPU tag 1");
+  check(merge_producer_tag(kProdUnset, true, 3, false) == 3,
+        "producer tag: split chunk records active ANE fp16 tag 3");
+  check(merge_producer_tag(3, false, 3, false) == 3,
+        "producer tag: ordinary GPU tail while ANE stays active keeps ANE tag 3");
+  check(merge_producer_tag(3, false, 1, true) == kProdMixed,
+        "producer tag: split failure fallback after earlier ANE chunk marks mixed");
+  check(merge_producer_tag(3, false, 1, false) == kProdMixed,
+        "producer tag: GPU continuation after ane_release marks mixed");
+  check(merge_producer_tag(kProdUnset, false, 1, true) == kProdGpu,
+        "producer tag: split failure on very first chunk reruns cleanly as GPU");
+  check(merge_producer_tag(kProdUnset, true, 4, false) == 4 &&
+            merge_producer_tag(3, true, 4, false) == kProdMixed,
+        "producer tag: NI_ANE_FFN_A16=0 tag 4 is distinct from fp16 tag 3");
+
+  // 2. Tag isolation across restart + reservation/read mode transitions on a real Store
+  const char* base = getenv("TMPDIR");
+  std::string tmpl = std::string(base && *base ? base : "/tmp");
+  if (tmpl.back() != '/') tmpl += '/';
+  tmpl += "kapitsa-nh-mode-XXXXXX";
+  std::vector<char> dir_buf(tmpl.begin(), tmpl.end());
+  dir_buf.push_back(0);
+  if (!mkdtemp(dir_buf.data())) return check(false, "producer mode: mkdtemp");
+  struct Cleanup {
+    std::string p;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{dir_buf.data()};
+
+  pcache::Store::Options o;
+  o.root = cleanup.p;
+  o.ns = pcache::Hasher().str("nh-mode-test").done().hex();
+  o.about = "test namespace\n";
+  o.quota = uint64_t(16) << 20;
+  o.test_avail = uint64_t(100) << 30;
+  o.test_volume = uint64_t(200) << 30;
+
+  std::vector<int> keys;
+  for (int i = 0; i < 64; ++i) keys.push_back(1000 + i);
+  auto put_tagged = [&](pcache::Store& st, uint32_t tag, uint8_t seed) {
+    pcache::Entry e;
+    e.block_rows = 16;
+    e.tokens.assign(keys.begin(), keys.end());
+    e.fills = {{64, seed}};
+    e.tag = tag;
+    for (int b = 0; b < 4; ++b) e.blocks.push_back(pcache::Hasher().u64(tag).u64(b).done());
+    const pcache::Key sk = pcache::Hasher().u64(tag).u64(99).done();
+    e.snaps.push_back({64, 0, 0, 0, sk});
+    std::vector<std::pair<pcache::Kind, pcache::Key>> list{{pcache::kState, sk}};
+    for (const auto& k : e.blocks) list.push_back({pcache::kKv, k});
+    auto job = st.begin(list);
+    std::vector<uint8_t> buf(4096, seed);
+    for (const auto& [k, key] : list)
+      check(st.write(*job, k, key, "m", buf.size(),
+                     [&](uint64_t off, uint8_t* dst, size_t n) {
+                       memcpy(dst, buf.data() + off, n);
+                       return true;
+                     }),
+            "producer mode: write piece");
+    check(st.put(*job, e), "producer mode: put tagged entry");
+  };
+
+  {
+    pcache::Store st;
+    std::string why;
+    check(st.open(o, &why), "producer mode: open store 1", why);
+    put_tagged(st, 3, 0x11);  // ANE ffn_a16=1
+  }
+  {
+    pcache::Store st;
+    std::string why;
+    check(st.open(o, &why), "producer mode: reopen store", why);
+    check(bool(st.lookup(keys.data(), 64, 65, 3)), "producer mode: restart hits with matching ANE ffn_a16 tag 3");
+    check(!st.lookup(keys.data(), 64, 65, 4), "producer mode: restart misses when NI_ANE_FFN_A16 tag flips to 4");
+
+    put_tagged(st, kProdGpu, 0x22);  // GPU-only entry (also represents checkpoint saved before split)
+    check(bool(st.lookup(keys.data(), 64, 65, kProdGpu)), "producer mode: GPU tag 1 hits on GPU restart");
+
+    auto make_restore = [&](std::function<void()> on_read, uint32_t& tag_ref, std::vector<uint32_t>& seen_tags) {
+      return [&st, on_read = std::move(on_read), &tag_ref, &seen_tags](const pcache::Hit& h, bool* mismatch) {
+        pcache::Entry e;
+        if (!st.pin(h.entry, &e)) return false;
+        if (on_read) on_read();  // simulate concurrent unlock while reading pieces
+        const bool ok = e.tag == tag_ref;
+        st.unpin(h.entry, ok);
+        if (!ok) {
+          *mismatch = true;
+          return false;
+        }
+        seen_tags.push_back(e.tag);
+        return true;
+      };
+    };
+
+    // Case A: mode changes during reservation (3 -> 1) before restore begins
+    uint32_t tag = 3;
+    const pcache::Hit pre_hit = st.lookup(keys.data(), 64, 65, tag);
+    tag = kProdGpu;  // ane_release during reservation
+    std::vector<uint32_t> restored_a;
+    const DiskRestoreOutcome out_a = disk_resolve_restore(
+        pre_hit, true, 3, 0, [&] { return tag; },
+        [&](int, uint32_t t) { return st.lookup(keys.data(), 64, 65, t); },
+        make_restore(nullptr, tag, restored_a));
+    check(out_a.restored && restored_a.size() == 1 && restored_a[0] == kProdGpu,
+          "producer mode: mode release during reservation re-selects GPU entry");
+
+    // Case B: mode changes during reservation to uncached tag (3 -> 4) -> prefill from 0
+    tag = 4;
+    std::vector<uint32_t> restored_b;
+    const DiskRestoreOutcome out_b = disk_resolve_restore(
+        pre_hit, true, 3, 0, [&] { return tag; },
+        [&](int, uint32_t t) { return st.lookup(keys.data(), 64, 65, t); },
+        make_restore(nullptr, tag, restored_b));
+    check(!out_b.restored && !out_b.failed && restored_b.empty(),
+          "producer mode: mode switch to uncached tag during reservation falls back to prefill 0");
+
+    // Case C: mode changes during SSD read (1 -> 3 after async startup completes while unlocked)
+    tag = kProdGpu;
+    const pcache::Hit read_hit = st.lookup(keys.data(), 64, 65, tag);
+    std::vector<uint32_t> restored_c;
+    const DiskRestoreOutcome out_c = disk_resolve_restore(
+        read_hit, true, kProdGpu, 0, [&] { return tag; },
+        [&](int, uint32_t t) { return st.lookup(keys.data(), 64, 65, t); },
+        make_restore([&] { if (tag == kProdGpu) tag = 3; }, tag, restored_c));
+    check(out_c.restored && restored_c.size() == 1 && restored_c[0] == 3,
+          "producer mode: async ANE enabling during SSD read rejects tag 1 and restores tag 3");
+
+    // Case D: mode changes during SSD read to uncached tag (3 -> 4) -> discards and prefills from 0
+    tag = 3;
+    const pcache::Hit read_hit_d = st.lookup(keys.data(), 64, 65, tag);
+    std::vector<uint32_t> restored_d;
+    const DiskRestoreOutcome out_d = disk_resolve_restore(
+        read_hit_d, true, 3, 0, [&] { return tag; },
+        [&](int, uint32_t t) { return st.lookup(keys.data(), 64, 65, t); },
+        make_restore([&] { tag = 4; }, tag, restored_d));
+    check(!out_d.restored && !out_d.failed && restored_d.empty(),
+          "producer mode: mode change during SSD read to uncached tag falls back to prefill 0");
+
+    st.clear();
+  }
 }
 
 void history_gate_unit() {
@@ -4150,6 +4300,7 @@ int main(int argc, char** argv) {
   disk_saved_unit();
   chat_template_format_unit();
   disk_retry_wiring_unit();
+  disk_producer_and_mode_unit();
   history_gate_unit();
   kflash_lookup_unit();
   unsupported_model_unit();

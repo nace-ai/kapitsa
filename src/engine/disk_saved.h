@@ -1,7 +1,49 @@
 #pragma once
+#include "engine/prefix_cache.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+constexpr uint8_t kProdUnset = 0, kProdGpu = 1, kProdMixed = 255;
+
+// Combines a slot's accumulated producer tag `cur` with a prefill chunk (`split_ok`: executed via ANE split;
+// `ane_tag`: active producer tag 1=GPU or >=2 ANE precision mode; `split_failed`: attempted split reran on GPU).
+inline uint8_t merge_producer_tag(uint8_t cur, bool split_ok, uint8_t ane_tag, bool split_failed = false) {
+  if (cur == kProdMixed) return kProdMixed;
+  if (split_ok) {
+    const uint8_t step = ane_tag >= 2 ? ane_tag : 2;
+    return !cur || cur == step ? step : kProdMixed;
+  }
+  if (!split_failed && cur >= 2 && ane_tag == cur) return cur;
+  return !cur || cur == kProdGpu ? kProdGpu : kProdMixed;
+}
+
+struct DiskRestoreOutcome {
+  bool restored = false, failed = false;
+};
+
+// Re-selects against `tag_now()` when producer mode changed before commit and retries once on a post-read mismatch.
+template <class TagFn, class LookupFn, class RestoreFn>
+DiskRestoreOutcome disk_resolve_restore(ni::pcache::Hit hit, bool check_resv, uint32_t init_tag, int post_ram,
+                                        TagFn&& tag_now, LookupFn&& lookup, RestoreFn&& restore) {
+  auto lookup_cur = [&](int ram) -> ni::pcache::Hit {
+    for (int i = 0; i < 2; ++i) {
+      const uint32_t t = tag_now();
+      ni::pcache::Hit h = lookup(ram, t);
+      if (!h || tag_now() == t) return h;
+    }
+    return {};
+  };
+  if (check_resv && tag_now() != init_tag) hit = lookup_cur(post_ram);
+  for (int i = 0; i < 2 && hit; ++i) {
+    bool mismatch = false;
+    if (restore(hit, &mismatch)) return {true, false};
+    if (!mismatch) return {false, true};
+    hit = lookup_cur(0);
+  }
+  return {false, false};
+}
 
 // What a save attempt did, and what that means for Slot::disk_version. A slot's version is the one the SSD holds only
 // when the write of it landed, or when the SSD takes nothing from it; a save refused for lack of room, or one that

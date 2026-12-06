@@ -442,7 +442,7 @@ std::unique_ptr<Engine::DiskPlan> Engine::disk_plan(const Slot& slot) const {
     uint8_t prod;
   };
   std::vector<C> cs;
-  auto prod_ok = [&](uint8_t p) { return !nh_ || p == 1 || p == 2; };
+  auto prod_ok = [&](uint8_t p) { return !nh_ || (p != kProdUnset && p != kProdMixed); };
   if (slot.live_ok && live >= d.min_pos && prod_ok(slot.prod)) cs.push_back({live, -1, pcache::Snap::kLive, slot.prod});
   for (bool want_prefix : {false, true}) {
     for (size_t i = 0; i < slot.ckpts.size(); ++i) {
@@ -964,10 +964,17 @@ pcache::Hit Engine::disk_lookup(const std::vector<int>& keys, int n, int ram, ui
   return h && h.pos > ram ? h : pcache::Hit{};
 }
 
-bool Engine::disk_restore(Slot& slot, const pcache::Hit& hit) {
+bool Engine::disk_restore(Slot& slot, const pcache::Hit& hit, const std::function<uint32_t()>& tag_now,
+                          bool* tag_mismatch) {
+  if (tag_mismatch) *tag_mismatch = false;
   Disk& d = *disk_;
   pcache::Entry e;
   if (!d.store.pin(hit.entry, &e)) return false;
+  if (tag_now && e.tag != tag_now()) {
+    if (tag_mismatch) *tag_mismatch = true;
+    d.store.unpin(hit.entry, false);
+    return false;
+  }
   if (hit.snap >= int(e.snaps.size())) {
     d.store.unpin(hit.entry, false);
     return false;
@@ -1041,10 +1048,14 @@ bool Engine::disk_restore(Slot& slot, const pcache::Hit& hit) {
   }
   turn_.lock();
   check_healthy();
-  d.store.unpin(hit.entry, ok);
+  const bool mode_ok = !tag_now || e.tag == tag_now();
+  d.store.unpin(hit.entry, ok && mode_ok);
   const int idx = int(&slot - slots_.data());
-  if (!ok) {
-    logi("SSD cache: a stored conversation could not be read into slot %d; its prompt is read from the start", idx);
+  if (!ok || !mode_ok) {
+    if (ok && !mode_ok && tag_mismatch) *tag_mismatch = true;
+    logi(ok ? "SSD cache: producer mode changed while reading slot %d; discarding restored entry"
+            : "SSD cache: a stored conversation could not be read into slot %d; its prompt is read from the start",
+         idx);
     return false;
   }
   slot.tokens.assign(e.tokens.begin(), e.tokens.begin() + P);

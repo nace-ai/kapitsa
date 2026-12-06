@@ -144,6 +144,7 @@ class NemotronH : public Model {
   // GPU + Neural Engine prefill split (NI_ANE; nemotron_ane.h)
   bool ane_splits(int T) const override;
   bool ane_split_on() const override;
+  uint8_t ane_producer_tag() const override;
   bool ane_finish_chunk() override;
   void ane_abort(const std::string& why) override;
   bool grouped_passes() const override { return group_; }

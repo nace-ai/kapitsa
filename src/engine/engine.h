@@ -617,8 +617,11 @@ class Engine {
   pcache::Hit disk_lookup(const std::vector<int>& keys, int n, int ram, uint32_t tag, const vision::Prompt* mm);
   void disk_note_prefill(int rows, double ms);  // the prefill speed a request's wait for an SSD copy is weighed against
   // Reads a stored state into slot (KV rows, recurrent state, drafter ring) and makes it the slot's live state; false
-  // (the slot then holds nothing) when it cannot. With the GPU turn held (given up while reading).
-  bool disk_restore(Slot& slot, const pcache::Hit& hit);
+  // (the slot then holds nothing) when it cannot. With the GPU turn held (given up while reading). When `tag_now` is
+  // given, validates e.tag against tag_now() before reading and again after reacquiring the turn (setting *tag_mismatch
+  // on a mode switch so callers can re-lookup for the new mode).
+  bool disk_restore(Slot& slot, const pcache::Hit& hit, const std::function<uint32_t()>& tag_now = nullptr,
+                    bool* tag_mismatch = nullptr);
   // rows [start, end) of slot were computed now (by a request or a history prefill, which is done)
   void disk_filled(Slot& slot, int start, int end);
   // rows [0, n) of dst were copied from src (prefix reuse), so dst inherits src's compute attribution up to n

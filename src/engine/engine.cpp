@@ -1,4 +1,5 @@
 #include "engine/history_gate.h"
+#include "engine/disk_saved.h"
 #include "model/sampler.h"
 #include "engine/engine.h"
 #include "engine/slot_policy.h"
@@ -42,11 +43,6 @@
 #include <typeinfo>
 
 namespace ni {
-
-static uint8_t merge_prod(uint8_t cur, bool split_ok, bool ane_on) {
-  const uint8_t mode = split_ok ? 2 : (ane_on ? (cur ? cur : 2) : 1);
-  return !cur ? mode : cur == mode ? cur : 3;
-}
 
 static std::string read_file(const std::string& p) {
   std::ifstream f(p);
@@ -3157,11 +3153,23 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         if (c.prefix && c.pos >= 64 && c.pos <= int(l) && c.pos < n && c.pos <= o.seq->cap && c.pos > donor_pos)
           donor_pos = c.pos;
     }
-  auto disk_tag = [&] { return dory_ ? uint32_t(loops) : nh_ ? uint32_t(model_->ane_split_on() ? 2 : 1) : 0u; };
+  auto disk_tag = [&]() -> uint32_t {
+    return dory_ ? uint32_t(loops) : nh_ ? uint32_t(model_->ane_producer_tag()) : 0u;
+  };
+  auto lookup_current = [&](int ram_floor) -> pcache::Hit {
+    for (int tries = 0; tries < 2; ++tries) {
+      const uint32_t t = disk_tag();
+      pcache::Hit h = disk_lookup(keys, n, ram_floor, t, mmp);
+      if (!h || disk_tag() == t) return h;
+    }
+    return {};
+  };
   const int disk_ram = reuse_start(slot, common, n);
+  uint32_t init_tag = disk_tag();
   pcache::Hit disk_hit;
   if (disk_) {
-    disk_hit = disk_lookup(keys, n, std::max(disk_ram, donor_pos), disk_tag(), mmp);
+    disk_hit = lookup_current(std::max(disk_ram, donor_pos));
+    init_tag = disk_tag();
     const bool replaced = by_key && !disk_hit;
     if (replaced) disk_replaced(slot);
     disk_leaving(slot, disk_hit ? 0 : disk_ram, false, replaced);
@@ -3253,12 +3261,12 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
          fit, used / 1e9, budget_ / 1e9, res.prompt_limit);
     return res;
   }
-  auto apply_disk_hit = [&](const pcache::Hit& hit) {
+  auto apply_disk_hit = [&](const pcache::Hit& hit, bool* tag_mismatch) {
     common = 0;
     slot.tokens.clear();
     slot.fills.clear();
     for (auto& c : slot.ckpts) c.pos = -1;
-    if (disk_restore(slot, hit)) {
+    if (disk_restore(slot, hit, disk_tag, tag_mismatch)) {
       common = slot.tokens.size();
       return true;
     }
@@ -3268,23 +3276,29 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   };
   double disk_ms = 0;  // (the SSD read: its own log line, not the template's time)
   bool from_disk = false;
-  if (!disk_hit && disk_ && donor_pos > disk_ram && !live_cont) {
-    // KV reservation may have evicted the candidate donor or left another shallower than donor_pos.
-    int survivor_pos = 0;
-    for (const auto& o : slots_) {
-      if (&o == &slot || o.busy || o.seq->cap == 0) continue;
-      const size_t l = common_rows(o, keys, nullptr);
-      for (const auto& c : o.ckpts)
-        if (c.prefix && c.pos >= 64 && c.pos <= int(l) && c.pos < n && c.pos <= o.seq->cap && c.pos <= s.cap &&
-            c.pos > survivor_pos)
-          survivor_pos = c.pos;
+  if (disk_) {
+    int post_ram = common > 0 ? disk_ram : 0;
+    if (!live_cont) {
+      int survivor_pos = 0;
+      for (const auto& o : slots_) {
+        if (&o == &slot || o.busy || o.seq->cap == 0) continue;
+        const size_t l = common_rows(o, keys, nullptr);
+        for (const auto& c : o.ckpts)
+          if (c.prefix && c.pos >= 64 && c.pos <= int(l) && c.pos < n && c.pos <= o.seq->cap && c.pos <= s.cap &&
+              c.pos > survivor_pos)
+            survivor_pos = c.pos;
+      }
+      post_ram = std::max(post_ram, survivor_pos);
+      if (!disk_hit && donor_pos > disk_ram && survivor_pos < donor_pos) {
+        disk_hit = lookup_current(post_ram);
+        init_tag = disk_tag();
+      }
     }
-    if (survivor_pos < donor_pos)
-      disk_hit = disk_lookup(keys, n, std::max(disk_ram, survivor_pos), disk_tag(), mmp);
-  }
-  if (disk_hit) {
     const double t_disk = now_ms();
-    from_disk = apply_disk_hit(disk_hit);
+    const DiskRestoreOutcome out = disk_resolve_restore(
+        disk_hit, !live_cont, init_tag, post_ram, disk_tag,
+        [&](int ram_floor, uint32_t tag) { return disk_lookup(keys, n, ram_floor, tag, mmp); }, apply_disk_hit);
+    from_disk = out.restored;
     disk_ms = now_ms() - t_disk;
   }
   int start = 0;
@@ -3340,19 +3354,20 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       if (donor_ck && disk_ && donor_pos > disk_ram) {
         // copy_prefix returned false (e.g. a model without an override): retry SSD lookup without donor suppression.
         e.reset();
-        const pcache::Hit retry = disk_lookup(keys, n, disk_ram, disk_tag(), mmp);
-        if (retry) {
-          const double t_disk = now_ms();
-          if (apply_disk_hit(retry)) {
-            from_disk = true;
-            start = int(common);
-            best = nullptr;
-          } else {
-            ssd_failed = true;
-            best = nullptr;
-          }
-          disk_ms += now_ms() - t_disk;
+        const double t_disk = now_ms();
+        const uint32_t retry_tag = disk_tag();
+        const DiskRestoreOutcome out = disk_resolve_restore(
+            lookup_current(disk_ram), true, retry_tag, disk_ram, disk_tag,
+            [&](int ram_floor, uint32_t tag) { return disk_lookup(keys, n, ram_floor, tag, mmp); }, apply_disk_hit);
+        if (out.restored) {
+          from_disk = true;
+          start = int(common);
+          best = nullptr;
+        } else if (out.failed) {
+          ssd_failed = true;
+          best = nullptr;
         }
+        disk_ms += now_ms() - t_disk;
         e = g.begin();
       }
       if (from_disk) {
@@ -3850,7 +3865,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         TurnCheckpoint* vc = victim();
         model_->save(*e, s, *vc, boundary);
         if (nh_) {
-          slot.prod = merge_prod(slot.prod, false, model_->ane_split_on());
+          slot.prod = merge_producer_tag(slot.prod, false, model_->ane_producer_tag(), false);
           vc->prod = slot.prod;
         }
       }
@@ -3879,7 +3894,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       }
       e = g.begin();
     }
-    if (nh_) slot.prod = merge_prod(slot.prod, chunk_ane, model_->ane_split_on());
+    if (nh_) slot.prod = merge_producer_tag(slot.prod, chunk_ane, model_->ane_producer_tag(), split && !chunk_ane);
     last_chunk_row = n - 1 - p;
     p += T;
     // A client may trim the last message before it sends the next turn. Keep an already computed
@@ -5364,7 +5379,10 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
     slot.busy = true;
     ++active_;
     Hold hold{*this, slot};
-    const pcache::Hit hit = disk_lookup(k2, n, 0, nh_ ? uint32_t(model_->ane_split_on() ? 2 : 1) : 0u, nullptr);
+    auto hist_tag = [&]() -> uint32_t { return nh_ ? uint32_t(model_->ane_producer_tag()) : 0u; };
+    const uint32_t ht = hist_tag();
+    pcache::Hit hit = disk_lookup(k2, n, 0, ht, nullptr);
+    if (hit && hist_tag() != ht) hit = disk_lookup(k2, n, 0, hist_tag(), nullptr);
     if (!hit || hit.pos < 64 || hit.pos >= n || slot.gen != want_gen)
       return logd("history: no restore point to start from (n %d, common %zu, slot %zu tokens; points:%s; SSD: %s)", n,
                   common, slot.tokens.size(), have.c_str(), hit ? "too early or the slot changed" : "none");
@@ -5379,7 +5397,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
     slot.fills.clear();
     for (auto& c : slot.ckpts) c.pos = -1;
     ++slot.version;
-    if (!disk_restore(slot, hit)) {
+    if (!disk_restore(slot, hit, hist_tag)) {
       model_->reset(s);
       slot.tokens.clear();
       slot.prod = 0;
@@ -5462,7 +5480,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
       }
       e = g.begin();
     }
-    if (nh_) slot.prod = merge_prod(slot.prod, chunk_ane, model_->ane_split_on());
+    if (nh_) slot.prod = merge_producer_tag(slot.prod, chunk_ane, model_->ane_producer_tag(), split && !chunk_ane);
     p += T;
     if (lili_ && p == n) {
       lili_->end_prefill();
@@ -5698,7 +5716,7 @@ DraftResult Engine::draft(const std::string& key, const std::string& after, cons
       }
       e = g.begin();
     }
-    if (nh_) slot.prod = merge_prod(slot.prod, chunk_ane, model_->ane_split_on());
+    if (nh_) slot.prod = merge_producer_tag(slot.prod, chunk_ane, model_->ane_producer_tag(), split && !chunk_ane);
     p += T;
     if (dfl_) {
       dfl_->end_prefill();

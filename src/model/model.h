@@ -197,6 +197,8 @@ class Model {
   // Chunks of this model's prefill go to a GPU + Neural Engine split, which runs chunks of at most FfnSplit::kMaxRows
   // rows and is calibrated per chunk: its chunking is left as it was (no tail room, no even split)
   virtual bool ane_split_on() const { return false; }
+  // Effective producer mode stored in the SSD prefix cache tag (1 = GPU-only, >= 2 = active ANE split mode).
+  virtual uint8_t ane_producer_tag() const { return ane_split_on() ? 2 : 1; }
   virtual bool ane_finish_chunk() { return true; }
   // Gives up on the split of a chunk still running (a Neural Engine job that never reports): releases the GPU's
   // waits; ane_finish_chunk() then fails and the chunk reruns on the GPU alone

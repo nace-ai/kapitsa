@@ -728,6 +728,12 @@ bool NemotronH::ane_splits(int T) const { return ane_ && T > kMaxRows && ane_->s
 
 bool NemotronH::ane_split_on() const { return ane_ && !ane_->retired(); }
 
+uint8_t NemotronH::ane_producer_tag() const {
+  if (!ane_split_on()) return 1;
+  if (!ane_->ffn()) return 2;
+  return ane_->ffn_a16() ? 3 : 4;
+}
+
 bool NemotronH::iq2_experts() const {
   for (const NhLayer& L : layers_)
     if (L.kind == 'E' && L.up_e.fmt == NhFmt::IQ2) return true;
