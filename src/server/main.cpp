@@ -2445,11 +2445,17 @@ static int rm(int argc, char** argv) {
         return fail("Several variants of " + ref.model->name + " are downloaded: " + names + ". Name one.", 2);
       }
     }
-    if (ref.kind == hub::ModelRef::kLocal && ref.dir.rfind(hub::models_dir() + "/", 0) != 0)
-      return fail(ref.dir + " is a folder of yours, not a downloaded model: kapitsa rm leaves it alone.", 2);
-    const std::string root = hub::models_dir() + "/";
-    if (ref.dir.compare(0, root.size(), root) != 0 || ref.dir.size() <= root.size())
-      return fail("refusing to delete " + ref.dir + " (not in " + root + ")");
+    std::string stage;
+    try {
+      stage = hub::refresh_stage(ref.dir);
+    } catch (const hub::Error& e) {
+      return fail(e.what());
+    }
+    if (stage.empty()) {
+      if (ref.kind == hub::ModelRef::kLocal)
+        return fail(ref.dir + " is a folder of yours, not a downloaded model: kapitsa rm leaves it alone.", 2);
+      return fail("refusing to delete " + ref.dir + " (not in " + hub::models_dir() + "/)");
+    }
     std::optional<uint64_t> bytes;
     try {
       bytes = hub::remove_download(ref);

@@ -374,11 +374,27 @@ def refresh_checks(root, server, pull, config, check):
     check("pull: an embedded chat template can replace a standalone template",
           result.returncode == 0 and has_revision(model, "commit-v2", embedded), result.stderr)
 
-    def interrupted_swap(name):
-        home, model = start("recover-stage-" + name)
+    def refresh_meta(model):
+        return model.parent / ".kapitsa-hub"
+
+    def refresh_stage(model):
+        return refresh_meta(model) / "stages" / model.name
+
+    def refresh_lock(model):
+        return refresh_meta(model) / "locks" / model.name
+
+    def interrupted_swap(name, home=None):
+        if home is None:
+            home, model = start("recover-stage-" + name)
+        else:
+            model = home / "models" / "test--resume"
+            server.unavailable, server.corrupt = False, False
+            server.commit, server.files = "commit-v1", v1
+            first = pull(home)
+            assert first.returncode == 0 and has_revision(model, "commit-v1", v1), first.stderr
         offer()
         result = pull(home, DYLD_INSERT_LIBRARIES=str(shim), TEST_HUB_SWAP_INTERRUPT="after")
-        stage = model.with_name(".kapitsa-refresh-" + model.name)
+        stage = refresh_stage(model)
         assert result.returncode == -signal.SIGKILL and has_revision(stage, "commit-v1", v1), result.stderr
         return home, model, stage
 
@@ -386,17 +402,40 @@ def refresh_checks(root, server, pull, config, check):
     check("pull: offline reuse reclaims the exchanged old weights",
           offline(home, model, "commit-v2", v2) and not stage.exists())
 
-    def refresh_lock(home, model):
-        lock = home / ".kapitsa-refresh-locks" / model.name
-        if not lock.exists():
-            # Run the same regressions against the old placement as well.
-            lock = model.parent / ".kapitsa-refresh-locks" / model.name
-        return lock
+    # Lock selection before the first install and across an atomic directory exchange.
+    home = root / "lock-lifecycle"
+    model = home / "models" / "test--resume"
+    lock = refresh_lock(model)
+    lock.parent.mkdir(parents=True)
+    server.unavailable, server.corrupt = False, False
+    server.commit, server.files = "commit-v1", v1
+    with lock.open("a+") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked_first = pull(home)
+        pre_lock_stat = os.fstat(fd.fileno())
+    check("pull: pre-install lock blocks first download without creating model folder",
+          blocked_first.returncode != 0 and "Another kapitsa" in blocked_first.stderr and not model.exists(),
+          blocked_first.stderr)
+    first_ok = pull(home)
+    v1_ino = model.stat().st_ino
+    same_after_first = lock.exists() and os.path.samestat(pre_lock_stat, lock.stat())
+    offer()
+    swap_ok = pull(home)
+    v2_ino = model.stat().st_ino
+    same_after_swap = lock.exists() and os.path.samestat(pre_lock_stat, lock.stat())
+    with lock.open("r+") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked_after_swap = pull(home, command="rm")
+    check("pull: slot lock survives first install and directory exchange despite model inode change",
+          first_ok.returncode == 0 and swap_ok.returncode == 0 and has_revision(model, "commit-v2", v2)
+          and v1_ino != v2_ino and same_after_first and same_after_swap
+          and blocked_after_swap.returncode != 0 and "Another kapitsa" in blocked_after_swap.stderr,
+          first_ok.stderr + swap_ok.stderr + blocked_after_swap.stderr)
 
     for form, name in (("repo", lambda m: "test/resume"), ("folder name", lambda m: m.name),
                        ("absolute folder", str)):
         home, model, stage = interrupted_swap(form)
-        lock = refresh_lock(home, model)
+        lock = refresh_lock(model)
         with lock.open("r+") as fd:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             blocked = pull(home, name(model), command="rm")
@@ -414,22 +453,33 @@ def refresh_checks(root, server, pull, config, check):
         check(f"rm: {form} cleans up even if only the hidden weights remain",
               removed.returncode == 0 and not stage.exists(), removed.stderr)
 
-    for label in ("locks", "LOCKS", "absolute lock directory", "unrelated folder", "local locks folder",
-                  "stage alias of lock directory"):
+    for label in ("locks", "LOCKS", "absolute metadata directory", "absolute lock directory",
+                  "absolute stages directory", "model alias of lock directory", "unrelated folder",
+                  "local locks folder", "stage alias of lock directory"):
         home, model, stage = interrupted_swap("isolated-" + label)
-        lock = refresh_lock(home, model)
+        lock = refresh_lock(model)
         name, expected = label, 2
         other = alias = None
-        if label == "absolute lock directory":
-            name = str(lock.parent)
-        if label in ("unrelated folder", "local locks folder", "stage alias of lock directory"):
+        if label == "absolute metadata directory":
+            name, expected = str(refresh_meta(model)), 1
+        elif label == "absolute lock directory":
+            name, expected = str(lock.parent), 1
+        elif label == "absolute stages directory":
+            name, expected = str(stage.parent), 1
+        elif label == "model alias of lock directory":
+            name = "lock-alias"
+            alias = model.parent / name
+            alias.symlink_to(lock.parent, target_is_directory=True)
+            expected = 1
+        elif label in ("unrelated folder", "local locks folder", "stage alias of lock directory"):
             name = "locks" if label == "local locks folder" else "unrelated"
             other = model.parent / name
             other.mkdir()
             (other / "notes.txt").write_text("local notes")
             expected = 0
         if label == "stage alias of lock directory":
-            alias = model.parent / (".kapitsa-refresh-" + name)
+            alias = refresh_stage(other)
+            alias.parent.mkdir(parents=True, exist_ok=True)
             alias.symlink_to(lock.parent, target_is_directory=True)
             expected = 1
         with lock.open("r+") as fd:
@@ -438,12 +488,62 @@ def refresh_checks(root, server, pull, config, check):
             attempted = pull(home, name, command="rm")
             blocked = pull(home, command="rm")
             same_lock = lock.exists() and os.path.samestat(os.fstat(fd.fileno()), lock.stat())
-            check(f"rm: {label} cannot disturb another model's lock outside the store",
-                  attempted.returncode == expected and same_lock and model.parent not in lock.parents
+            check(f"rm: {label} cannot disturb another model's lock in store metadata",
+                  attempted.returncode == expected and same_lock and lock.parent == refresh_meta(model) / "locks"
                   and blocked.returncode != 0 and "Another kapitsa" in blocked.stderr
                   and has_revision(model, "commit-v2", v2) and has_revision(stage, "commit-v1", v1)
                   and (other is None or other.exists() == (expected != 0))
                   and (alias is None or alias.is_symlink()), attempted.stderr + blocked.stderr)
+
+    # Mixed-volume APFS check (#1499): KAPITSA_HOME on case-sensitive APFS with models/ symlinked to
+    # case-insensitive APFS so model-store lock names follow the model volume's case rules.
+    if insensitive:
+        cs_dmg = root / "case-sensitive.sparseimage"
+        cs_mnt = root / "case-sensitive-mnt"
+        cs_mnt.mkdir()
+        attached = False
+        try:
+            mk = subprocess.run(["hdiutil", "create", "-size", "8m", "-type", "SPARSE", "-fs",
+                                 "Case-sensitive APFS", "-volname", "KapitsaHubTestCS", str(cs_dmg)],
+                                capture_output=True, text=True, timeout=30)
+            if mk.returncode == 0:
+                at = subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", str(cs_mnt), str(cs_dmg)],
+                                    capture_output=True, text=True, timeout=30)
+                attached = at.returncode == 0
+            if attached:
+                mixed_home = cs_mnt / "home"
+                mixed_home.mkdir()
+                real_models = root / "mixed-ci-models"
+                real_models.mkdir()
+                (mixed_home / "models").symlink_to(real_models, target_is_directory=True)
+                (mixed_home / "CaseProbe").write_text("cs")
+                assert not (mixed_home / "caseprobe").exists(), "expected case-sensitive KAPITSA_HOME"
+                mixed_home, mixed_model, mixed_stage = interrupted_swap("mixed-volume", home=mixed_home)
+                mixed_lock = refresh_lock(mixed_model)
+                other_lock = mixed_lock.with_name("other--model")
+                with mixed_lock.open("r+") as fd, other_lock.open("a+") as other_fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(other_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    other_stat = os.fstat(other_fd.fileno())
+                    for label, arg in (("repo", "test/resume"), ("lower folder", "test--resume"),
+                                       ("upper folder", "TEST--RESUME"),
+                                       ("home absolute upper", str(mixed_home / "models" / "TEST--RESUME")),
+                                       ("real absolute upper", str(real_models / "TEST--RESUME"))):
+                        blocked = pull(mixed_home, arg, command="rm")
+                        check(f"rm (mixed-volume): {label} refuses deletion while refresh lock is held",
+                              blocked.returncode != 0 and "Another kapitsa" in blocked.stderr
+                              and has_revision(mixed_model, "commit-v2", v2)
+                              and has_revision(mixed_stage, "commit-v1", v1), blocked.stderr)
+                with other_lock.open("r+") as other_fd:
+                    fcntl.flock(other_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    removed = pull(mixed_home, "TEST--RESUME", command="rm")
+                    other_intact = other_lock.exists() and os.path.samestat(other_stat, other_lock.stat())
+                    check("rm (mixed-volume): uppercase folder cleans live and staged copy without disturbing other locks",
+                          removed.returncode == 0 and not mixed_model.exists() and not mixed_stage.exists()
+                          and other_intact, removed.stderr)
+        finally:
+            if attached:
+                subprocess.run(["hdiutil", "detach", str(cs_mnt)], capture_output=True, text=True, timeout=30)
 
     hard_v1 = dict(v1, **{"tokenizer.backup.json": v1["tokenizer.json"]})
     hard_v2 = dict(hard_v1, **{"tokenizer.backup.json": b"new-token"})

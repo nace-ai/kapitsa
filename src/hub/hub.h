@@ -124,8 +124,12 @@ struct ModelRef {
 // A catalog name or alias with an optional variant ("35b", "qwen3.6-35b", "27b:8bit" ...), a Hugging Face repo id
 // "org/name[@revision]", or a local folder. Throws Error with the choices when `arg` is none of them.
 ModelRef resolve(const std::string& arg, bool for_removal = false);
+// Reserved per-store metadata under models_dir() (.kapitsa-hub/{locks,stages}), kept on the model volume so lock
+// names inherit the store's filesystem rules. Reserved paths and aliases are errors.
+std::string refresh_meta_dir();
 std::string refresh_lock_dir();
-// Hidden sibling for a model-store folder, or empty if the path has no refresh state. Reserved paths are errors.
+std::string refresh_stages_dir();
+std::string refresh_lock_path(const std::string& dir);
 std::string refresh_stage(const std::string& dir);
 
 // A download that does not fit the disk: what it needs and what is free beyond the 1 GB ensure() keeps spare

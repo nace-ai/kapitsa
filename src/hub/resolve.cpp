@@ -222,25 +222,88 @@ static const Variant* combined_variant(std::string s, const CatalogModel** model
   return v;
 }
 
-std::string refresh_lock_dir() { return home_dir() + "/.kapitsa-refresh-locks"; }
+std::string refresh_meta_dir() { return models_dir() + "/.kapitsa-hub"; }
+std::string refresh_lock_dir() { return refresh_meta_dir() + "/locks"; }
+std::string refresh_stages_dir() { return refresh_meta_dir() + "/stages"; }
+
+static bool same_path_or_entry(const std::filesystem::path& a, const std::filesystem::path& b) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (fs::equivalent(a, b, ec)) return true;
+  std::error_code ec1, ec2;
+  const fs::path ca = fs::weakly_canonical(a, ec1);
+  const fs::path cb = fs::weakly_canonical(b, ec2);
+  return !ec1 && !ec2 && !ca.empty() && ca == cb;
+}
+
+static bool is_under_path(const std::filesystem::path& candidate, const std::filesystem::path& dir) {
+  namespace fs = std::filesystem;
+  for (fs::path cur = candidate; !cur.empty(); cur = cur.parent_path()) {
+    if (same_path_or_entry(cur, dir)) return true;
+    if (cur == cur.parent_path()) break;
+  }
+  return false;
+}
+
+static void refuse_reserved_path(const std::filesystem::path& candidate, bool allow_stage_child,
+                                 bool allow_lock_child) {
+  namespace fs = std::filesystem;
+  const fs::path home(home_dir()), store(models_dir()), meta(refresh_meta_dir()),
+                 locks(refresh_lock_dir()), stages(refresh_stages_dir());
+  auto reject = [&]() -> void {
+    throw Error("Refusing to use reserved Kapitsa path " + tilde(candidate.string()) +
+                " as a model or refresh stage.");
+  };
+  auto check_target = [&](const fs::path& target) {
+    if (same_path_or_entry(target, home) || same_path_or_entry(target, store) ||
+        same_path_or_entry(target, meta) || same_path_or_entry(target, locks) ||
+        same_path_or_entry(target, stages))
+      reject();
+    if (!allow_lock_child && is_under_path(target, locks)) reject();
+    if (!allow_stage_child && is_under_path(target, stages)) reject();
+    if (!allow_stage_child && !allow_lock_child && is_under_path(target, meta)) reject();
+  };
+  if (allow_stage_child || allow_lock_child) {
+    std::error_code sym_ec;
+    if (fs::is_symlink(fs::symlink_status(candidate, sym_ec))) reject();
+    if (same_path_or_entry(locks, stages) || same_path_or_entry(locks, meta) ||
+        same_path_or_entry(stages, meta) || same_path_or_entry(meta, store) ||
+        same_path_or_entry(meta, home))
+      reject();
+  }
+  check_target(candidate);
+  std::error_code ec;
+  const fs::path resolved = fs::weakly_canonical(candidate, ec);
+  if (!ec) check_target(resolved);
+}
+
+static std::string store_slot_name(const std::string& dir) {
+  namespace fs = std::filesystem;
+  std::string trimmed = dir;
+  while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+  const fs::path p(trimmed);
+  refuse_reserved_path(p, /*allow_stage_child=*/false, /*allow_lock_child=*/false);
+  const std::string name = p.filename().string();
+  if (name.empty() || name == "." || name == ".." || name.front() == '.') return "";
+  const fs::path parent = p.parent_path();
+  const fs::path store(models_dir());
+  if (!same_path_or_entry(parent, store)) return "";
+  return name;
+}
+
+std::string refresh_lock_path(const std::string& dir) {
+  const std::string name = store_slot_name(dir);
+  if (name.empty()) return "";
+  const std::filesystem::path lock = std::filesystem::path(refresh_lock_dir()) / name;
+  refuse_reserved_path(lock, /*allow_stage_child=*/false, /*allow_lock_child=*/true);
+  return lock.string();
+}
 
 std::string refresh_stage(const std::string& dir) {
-  namespace fs = std::filesystem;
-  const fs::path p(dir);
-  const std::string name = p.filename().string();
-  const std::string store = models_dir();
-  const auto refuse_reserved = [&](const fs::path& candidate) {
-    for (const auto& reserved : {home_dir(), store, refresh_lock_dir()}) {
-      std::error_code ec;
-      if (fs::equivalent(candidate, reserved, ec))
-        throw Error("Refusing to use reserved Kapitsa path " + tilde(candidate.string()) + " as a model or refresh stage.");
-    }
-  };
-  refuse_reserved(p);
-  std::error_code ec;
-  if (name.empty() || name.front() == '.' || !fs::equivalent(p.parent_path(), store, ec)) return "";
-  const fs::path stage = p.parent_path() / (".kapitsa-refresh-" + name);
-  refuse_reserved(stage);
+  const std::string name = store_slot_name(dir);
+  if (name.empty()) return "";
+  const std::filesystem::path stage = std::filesystem::path(refresh_stages_dir()) / name;
+  refuse_reserved_path(stage, /*allow_stage_child=*/true, /*allow_lock_child=*/false);
   return stage.string();
 }
 

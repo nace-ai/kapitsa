@@ -853,14 +853,17 @@ struct SignalGuard {
   }
 };
 
-// One download at a time per model folder.
+// One download at a time per model folder. Model-store slots lock under the
+// store's own reserved lock directory so locks survive directory exchanges,
+// exist before the first install, and inherit the model volume's name rules.
 struct FolderLock {
   int fd = -1;
   explicit FolderLock(const std::string& dir, bool swappable = false) {
-    const std::string path = swappable ? refresh_lock_dir() + "/" + std::filesystem::path(dir).filename().string()
-                                       : dir + "/.kapitsa/lock";
+    const std::string slot_lock = swappable ? refresh_lock_path(dir) : "";
+    const std::string path = !slot_lock.empty() ? slot_lock : dir + "/.kapitsa/lock";
     mkdirs(dirname_of(path));
-    fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (!slot_lock.empty()) (void)refresh_lock_path(dir);
+    fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd < 0) throw Error(disk_error(errno, path));
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
       close(fd);
@@ -1424,7 +1427,8 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
   // that differ are fetched.
   const bool adopt = is_dir(ref.dir) && !is_dir(ref.dir + "/.kapitsa");
   const bool unpinned = ref.kind == ModelRef::kRepo && ref.revision.empty();
-  FolderLock lock(ref.dir, unpinned);
+  const std::string slot_lock = refresh_lock_path(ref.dir);
+  FolderLock lock(ref.dir, !slot_lock.empty());
   const bool current = is_current(ref);
   if (current && !unpinned) return ref.dir;  // another kapitsa just finished it
   if (!current) mkdirs(ref.dir + "/.kapitsa");
