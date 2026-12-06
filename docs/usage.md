@@ -724,8 +724,9 @@ and thinks only when the request asks for it.
 | Messages | by default, or `"thinking": {"type": "disabled"}` | `"thinking": {"type": "enabled"}` or `"adaptive"` | `output_config.effort` |
 
 Effort levels: `none` and `minimal` turn thinking off; `low` and `medium` go to the chat template, where Qwen3.8 uses
-them; `high`, `xhigh` and `max` keep the template's default, Qwen3.8's highest level. The other models think the same at
-every level. In Messages, `"thinking": {..., "display": "omitted"}` returns thinking blocks without their text.
+them; `high`, `xhigh` and `max` keep the template's default, Qwen3.8's highest level. Qwen 4's template has `xhigh`,
+`high` (its default), `low` and `off`, and refuses any other: there `medium` renders as its `high`, and `xhigh` and
+`max` as its `xhigh`. The other models think the same at every level. In Messages, `"thinking": {..., "display": "omitted"}` returns thinking blocks without their text.
 
 A chat template with a `preserve_thinking` switch (Qwen3.6's) drops earlier turns' reasoning from the prompt once a new
 user message arrives, so the prompt no longer matches what was cached and the conversation since is read again. Kapitsa
@@ -1265,9 +1266,10 @@ The terminal, Markdown and JSON reports record the requested size; the model may
 Custom-chunk runs are labelled `prefill` or `prefill-quick` and cannot be submitted as standard community results.
 
 `--dflash auto|none|DIR` goes to the benchmark server as `kapitsa serve --dflash` does, because the server starts
-without `NI_*` variables: `NI_DFLASH=none kapitsa bench` measures the drafter in both arms. With `none` (or a folder)
-the run stops if the server reports other decoding, so an A/B cannot quietly become the same run twice. The result
-records the decoding it measured (`decoding`, `decoding_detail`).
+without `NI_*` variables: `NI_DFLASH=none kapitsa bench` measures the drafter in both arms. `--dflash none` also passes
+`--spec 0` so models with an MTP head or prompt lookup decode plainly (Clover has no plain decoding path, so `--dflash
+none` is refused for Clover). With `none` (or a folder) the run stops if the server reports other decoding, so an A/B
+cannot quietly become the same run twice. The result records the decoding it measured (`decoding`, `decoding_detail`).
 
 It runs the protocol of [bench/harness](../bench/harness/README.md) (`bench.py`), request for request, as a client
 of the local API: it starts the model's server (`kapitsa serve` with one conversation slot and a 32K context, `NI_*`

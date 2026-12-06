@@ -274,7 +274,7 @@ struct AttnRowsParams {
 // ---- per-row MoE (R tokens, each with its own k experts) ----
 // gate/up grid: (row tiles over max(I,SI), k+1 slots, R rows). xn: [R, D] normalized inputs.
 // h: [R, k+1, Imax]. idx: [R, k].
-template <int GS, int SBITS>
+template <int GS, int SBITS, bool FUSE>
 NI_INLINE void moe_gu_rows_impl(const device uint32_t* gw, const device bfloat* gsc, const device bfloat* gbi,
                                 const device uint32_t* uw, const device bfloat* usc, const device bfloat* ubi,
                                 const device uint32_t* sgw, const device bfloat* sgs, const device bfloat* sgb,
@@ -301,7 +301,12 @@ NI_INLINE void moe_gu_rows_impl(const device uint32_t* gw, const device bfloat* 
     Gs += e * N * gpr; Gb += e * N * gpr; Us += e * N * gpr; Ub += e * N * gpr;
   }
   float ag[ROWS], au[ROWS];
-  if (shared) {
+  if (FUSE && !shared) {
+    // the routed experts' gate and up share x: one pass over K for both (qmv2_rows2), which is the same operations
+    // in the same order as the two calls below. Only the routed path: the shared expert has its own bit width
+    // (SBITS), and FUSE is instantiated where both are 4-bit group 64 anyway.
+    qmv2_rows2<4, 16, ROWS, GS>(G, Gs, Gb, U, Us, Ub, xs, N, K, row0, lane, ag, au);
+  } else if (shared) {
     qmv2_rows<SBITS, 16, ROWS, 64>(G, Gs, Gb, xs, N, K, row0, lane, ag);
     qmv2_rows<SBITS, 16, ROWS, 64>(U, Us, Ub, xs, N, K, row0, lane, au);
   } else {
@@ -314,7 +319,7 @@ NI_INLINE void moe_gu_rows_impl(const device uint32_t* gw, const device bfloat* 
       if (row0 + q < N) h[(r * (p.k + 1) + slot) * Imax + row0 + q] = silu(ag[q]) * au[q];
 }
 
-#define NI_MOE_GU_ROWS(NAME, GS, SBITS)                                                                           \
+#define NI_MOE_GU_ROWS(NAME, GS, SBITS, FUSE)                                                                      \
   [[kernel]] void NAME(const device uint32_t* gw [[buffer(0)]], const device bfloat* gsc [[buffer(1)]],      \
                        const device bfloat* gbi [[buffer(2)]], const device uint32_t* uw [[buffer(3)]],      \
                        const device bfloat* usc [[buffer(4)]], const device bfloat* ubi [[buffer(5)]],       \
@@ -327,11 +332,11 @@ NI_INLINE void moe_gu_rows_impl(const device uint32_t* gw, const device bfloat* 
                        uint3 ntg3 [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],   \
                        uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {    \
     threadgroup float xs[4096];                                                                             \
-    moe_gu_rows_impl<GS, SBITS>(gw, gsc, gbi, uw, usc, ubi, sgw, sgs, sgb, suw, sus, sub, xn, h, p, idx, tgp, tid,  \
+    moe_gu_rows_impl<GS, SBITS, FUSE>(gw, gsc, gbi, uw, usc, ubi, sgw, sgs, sgb, suw, sus, sub, xn, h, p, idx, tgp, tid, \
                          ntg3.x, sg, nsg, lane, xs);                                                        \
   }
-NI_MOE_GU_ROWS(moe_gate_up_rows_g64, 64, 4)
-NI_MOE_GU_ROWS(moe_gate_up_rows_g32_s8, 32, 8)
+NI_MOE_GU_ROWS(moe_gate_up_rows_g64, 64, 4, true)
+NI_MOE_GU_ROWS(moe_gate_up_rows_g32_s8, 32, 8, false)
 
 // down grid: (row tiles over D, R). x[r, row] += sum_slot wts[r, slot] * (down_slot[row] . h[r, slot]).
 // The shared expert's down projection may use a different quantization (sbits/sgs below).
