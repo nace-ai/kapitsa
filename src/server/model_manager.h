@@ -76,7 +76,8 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
   }
 
   void init(const EngineOptions& opt, const hub::ModelRef& ref, int context_req,
-            size_t budget, bool tui, time_t started, const std::string& started_at) {
+            size_t budget, bool tui, time_t started, const std::string& started_at, hub::RevisionLock revision) {
+    revision_ = std::move(revision);
     base_opt_ = opt;
     opt_ = opt;
     ref_ = ref;
@@ -297,7 +298,7 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
       return nullptr;
     }
     if (tui_) ui::loading_end(new_ref.name);
-    rev_lock.release();
+    revision_ = std::move(rev_lock);
 
     ref_ = new_ref;
     opt_ = new_opt;
@@ -565,14 +566,11 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
   friend class RequestGuard;
 
   static std::shared_ptr<Engine> load_engine(const EngineOptions& opt) {
-    // Hold a shared slot lock while weights, tokenizer, and chat template are read from opt.model_dir.
-    const hub::RevisionLock rev = hub::lock_revision(opt.model_dir);
-    // Like the SDK, keep one allocation scope around the entire engine lifetime, including failed construction.
-    // Member order destroys the engine (joining its workers) before draining and releasing its Metal buffers.
     struct LoadedEngine {
+      hub::RevisionLock revision;  // engine handles can outlive the manager's selection
       Gpu::AllocationScope allocations;
       Engine engine;
-      explicit LoadedEngine(const EngineOptions& opt) : engine(opt) {}
+      explicit LoadedEngine(const EngineOptions& opt) : revision(hub::lock_revision(opt.model_dir)), engine(opt) {}
     };
     auto loaded = std::make_shared<LoadedEngine>(opt);
     return {loaded, &loaded->engine};
@@ -778,6 +776,7 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
   }
 
   mutable std::shared_mutex rw_mu_;
+  hub::RevisionLock revision_;  // holds the selection, even while the engine is idle-unloaded
   std::shared_ptr<Engine> engine_;
   hub::ModelRef ref_;
   EngineOptions opt_;

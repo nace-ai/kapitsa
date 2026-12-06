@@ -115,7 +115,7 @@ def download_checks(kapitsa, check):
             server.unavailable = True
             failed = pull(home)
             check("pull: failed adoption keeps old files and leaves no complete manifest",
-                  failed.returncode != 0 and not manifest.exists() and (model / ".kapitsa").is_dir()
+                  failed.returncode != 0 and not (model / ".kapitsa").exists()
                   and all((model / name).read_bytes() == data for name, data in old.items()), failed.stderr)
             server.unavailable = False
             server.requests.clear()
@@ -286,6 +286,31 @@ def refresh_checks(root, server, pull, config, check):
         return (dry.returncode == 0 and json.loads(dry.stdout)["downloaded"] and dry_offline
                 and result.returncode == 0 and not ranges() and has_revision(model, revision, files))
 
+    for foreign in (True, False):
+        home, model = start(f"incomplete-{foreign}")
+        manifest = model / ".kapitsa/manifest.json"
+        if foreign:
+            imported = json.loads(manifest.read_bytes())
+            imported.update(repo="", revision="", commit="", variant="gguf", gguf={})
+            manifest.write_text(json.dumps(imported))
+        (model / "old.txt").unlink()
+        paths = [manifest, *(model / name for name in v1 if name != "old.txt")]
+        before = {p: p.read_bytes() for p in paths}
+        offer()
+        server.missing_files = {"model.safetensors"}
+        result = pull(home)
+        server.missing_files.clear()
+        changed = [p.name for p, data in before.items() if not p.exists() or p.read_bytes() != data]
+        check(f"pull: failed transfer preserves incomplete {'GGUF import' if foreign else 'Hub install'}",
+              result.returncode != 0 and not changed and (not foreign or not server.requests), f"changed={changed}")
+
+    home, model = start("missing-shard")
+    index = {"weight_map": {"a": "model.safetensors", "b": "model-00002-of-00002.safetensors"}}
+    offer(dict(v2, **{"model.safetensors.index.json": json.dumps(index).encode()}))
+    result = pull(home)
+    check("pull: an incomplete weight index leaves v1 intact",
+          result.returncode != 0 and "missing or invalid weight shard" in result.stderr and has_revision(model, "commit-v1", v1), result.stderr)
+
     home, model = start("refresh")
     insensitive = (model / "README.MD").exists()
     offer()
@@ -348,6 +373,17 @@ def refresh_checks(root, server, pull, config, check):
     offer(embedded); result = pull(home)
     check("pull: an embedded chat template can replace a standalone template", result.returncode == 0 and has_revision(model, "commit-v2", embedded), result.stderr)
     refresh_meta, refresh_stage, refresh_lock = (lambda m: m.parent / ".kapitsa-hub"), (lambda m: m.parent / ".kapitsa-hub/stages" / m.name), (lambda m: m.parent / ".kapitsa-hub/locks" / m.name)
+    for redirect in ("stages", "stages/test--resume/.kapitsa", "stages/test--resume/.kapitsa/parts"):
+        home, model = start("redirect-" + redirect.replace("/", "-"))
+        target, decoy = refresh_meta(model) / redirect, home / "local"
+        target.parent.mkdir(parents=True, exist_ok=True); decoy.mkdir()
+        (decoy / "weights").write_bytes(b"local weights")
+        target.symlink_to(decoy, target_is_directory=True)
+        offer(); result = pull(home)
+        check(f"pull: redirected {redirect} is rejected before any Hub request or cleanup",
+              result.returncode != 0 and not server.requests and target.is_symlink()
+              and (decoy / "weights").read_bytes() == b"local weights" and has_revision(model, "commit-v1", v1), result.stderr)
+
     def interrupted_swap(name, home=None):
         home, model = start("recover-stage-" + name, home=home)
         offer()
@@ -577,6 +613,20 @@ def auth_checks(kapitsa, check):
         thread.join()
 
 
+def reader_lock_checks(check):
+    # Check the producer-to-reader ownership boundary without starting Metal or loading a model.
+    server = Path(__file__).resolve().parents[1] / "src/server"
+    serve = (server / "main.cpp").read_text()
+    manager = (server / "model_manager.h").read_text()
+    stage = (server / "stage_cmd.cpp").read_text()
+    check("serve: shared revision lock survives init and model switches",
+          "startup_rev.release()" not in serve and "std::move(startup_rev)" in serve
+          and "revision_ = std::move(revision)" in manager and "revision_ = std::move(rev_lock)" in manager)
+    check("stage: shared revision lock survives entry to the handshake loop",
+          "po.revision_lock = &startup_rev" in stage and "startup_rev.release()" not in stage
+          and "cluster::run_stage(o, std::move(startup_rev));" in stage)
+
+
 if __name__ == "__main__":
     failures = []
 
@@ -588,6 +638,7 @@ if __name__ == "__main__":
                 print(detail)
 
     kapitsa = str(Path(sys.argv[1] if len(sys.argv) > 1 else "build/kapitsa").resolve())
+    reader_lock_checks(report)
     download_checks(kapitsa, report)
     auth_checks(kapitsa, report)
     sys.exit(bool(failures))

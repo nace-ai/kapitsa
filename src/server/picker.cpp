@@ -913,18 +913,21 @@ bool make_room(const hub::SpaceShort& s) {
   status("");
   raw.restore();
   if (!go) return false;
-  std::vector<MakeRoomTarget> targets;
-  targets.reserve(rows.size());
-  for (const Row& r : rows) targets.push_back({r.m.name, r.m.dir, r.frees, r.sel});
-  return remove_make_room_targets(
-      targets, hub::models_dir(), s.dir,
-      [](const hub::ModelRef& ref) { return hub::remove_download(ref); },
-      [](const MakeRoomTarget& r, const std::string& err) {
-        line("  " + warn(kWarn) + " Can't delete " + hub::tilde(r.dir) + ": " + err, stderr);
-      },
-      [](const MakeRoomTarget& r, uint64_t freed) {
-        line("  " + accent(kOk) + " Deleted " + bold(r.name) + dim("  " + hub::fmt_bytes(freed) + " freed"), stderr);
-      });
+  bool any = false;
+  for (const Row& r : rows) {
+    if (!r.sel) continue;
+    try {
+      hub::ModelRef ref;
+      ref.dir = r.m.dir;
+      if (const auto freed = hub::remove_download(ref)) {
+        line("  " + accent(kOk) + " Deleted " + bold(r.m.name) + dim("  " + hub::fmt_bytes(*freed) + " freed"), stderr);
+        any = true;
+      }
+    } catch (const hub::Error& e) {
+      line("  " + warn(kWarn) + " Can't delete " + hub::tilde(r.m.dir) + ": " + e.what(), stderr);
+    }
+  }
+  return any;
 }
 
 }  // namespace ni::ui

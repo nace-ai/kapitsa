@@ -149,8 +149,7 @@ int run_stage(int argc, char** argv, int first) {
          o.gbs > 0 ? (", " + std::to_string(int(o.gbs)) + " GB/s").c_str() : "", model.c_str(), o.name.c_str(),
          port == cluster::kStagePort ? "" : (":" + std::to_string(port)).c_str());
   fflush(stdout);
-  startup_rev.release();
-  cluster::run_stage(o);
+  cluster::run_stage(o, std::move(startup_rev));
 }
 
 }  // namespace ni

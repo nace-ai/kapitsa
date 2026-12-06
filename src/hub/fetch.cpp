@@ -861,9 +861,8 @@ int open_lock_fd(const std::string& dir, bool swappable, int op, bool* shared_sl
   if (op == LOCK_SH && !use_slot) return -1;
   const std::string path = use_slot ? slot_lock : dir + "/.kapitsa/lock";
   mkdirs(dirname_of(path));
-  const std::string verified = use_slot ? refresh_lock_path(dir) : path;
-  const int fd = open(verified.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
-  if (fd < 0) throw Error(disk_error(errno, verified));
+  const int fd = open((use_slot ? refresh_lock_path(dir) : path).c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+  if (fd < 0) throw Error(disk_error(errno, path));
   if (flock(fd, op | LOCK_NB) != 0) {
     close(fd);
     throw Error("Another kapitsa is using or downloading " + tilde(dir) + ". Wait for it to finish, or stop it first.");
@@ -1300,7 +1299,7 @@ bool plan_has_model(const std::string& dir) {
   return false;
 }
 
-bool manifest_matches_unpinned_repo(const std::string& manifest_json, const std::string& expected_repo) {
+static bool manifest_matches_unpinned_repo(const std::string& manifest_json, const std::string& expected_repo) {
   if (expected_repo.empty()) return false;
   const json m = json::parse(manifest_json, nullptr, false);
   if (m.is_discarded() || !m.is_object() || m.contains("gguf") || m.contains("variant")) return false;
@@ -1341,32 +1340,6 @@ bool is_current(const ModelRef& ref) {
 
 namespace {
 
-// After a failed first attempt: drop a model folder that holds nothing yet (a mistyped repo leaves no trace).
-void remove_if_empty(const std::string& dir) {
-  bool content = false;
-  std::vector<std::string> stack{dir};
-  while (!stack.empty() && !content) {
-    const std::string d = stack.back();
-    stack.pop_back();
-    if (DIR* dd = opendir(d.c_str())) {
-      while (dirent* e = readdir(dd)) {
-        const std::string n = e->d_name;
-        if (n == "." || n == "..") continue;
-        const std::string p = d + "/" + n;
-        if (is_dir(p)) stack.push_back(p);
-        else if (!(d == dir + "/.kapitsa" && n == "lock")) content = true;
-      }
-      closedir(dd);
-    }
-  }
-  if (!content) {
-    unlink((dir + "/.kapitsa/lock").c_str());
-    rmdir((dir + "/.kapitsa/parts").c_str());
-    rmdir((dir + "/.kapitsa").c_str());
-    rmdir(dir.c_str());
-  }
-}
-
 // Hub repo pulls only install top-level files; probe names on the target volume to catch case/Unicode aliases.
 void check_refresh_names(const Listing& listing, const std::string& probe) {
   mkdirs(probe + "/.kapitsa");
@@ -1382,12 +1355,14 @@ void check_refresh_names(const Listing& listing, const std::string& probe) {
   }
 }
 
+bool trunk_weight(const RemoteFile& f) {
+  return f.size && keep_file(f.path) && f.path.ends_with(".safetensors") && !f.path.starts_with(".") &&
+         f.path != "ple.safetensors" && f.path != "mtp.safetensors";
+}
+
 void check_refresh_required(const Listing& listing, const json& config) {
   auto has = [&](const char* name) { const auto* f = listing.find(name); return f && f->size; };
-  const bool weights = std::any_of(listing.files.begin(), listing.files.end(), [](const RemoteFile& f) {
-    return f.size && keep_file(f.path) && f.path.ends_with(".safetensors") && !f.path.starts_with(".") &&
-           f.path != "ple.safetensors" && f.path != "mtp.safetensors";
-  });
+  const bool weights = std::any_of(listing.files.begin(), listing.files.end(), trunk_weight);
   const auto& text = config.contains("text_config") ? config["text_config"] : config;
   const auto layers = text.value("ple_layer_ids", json::array());
   const bool needs_ple = qwen_layout(config) == QwenLayout::qwen4exp && layers.is_array() && !layers.empty() &&
@@ -1396,6 +1371,18 @@ void check_refresh_required(const Listing& listing, const json& config) {
       : needs_ple && !has("ple.safetensors") && !has("ngram_table.bin") && !has("ple.gguf")
             ? "n-gram table (ple.safetensors, ngram_table.bin, or ple.gguf)" : nullptr;
   if (missing) throw Error(listing.repo + " at " + listing.commit + " has no " + missing + ".");
+}
+
+void check_refresh_index(const Listing& listing, const std::string& stage) {
+  const char* name = "model.safetensors.index.json";
+  if (!listing.find(name)) return;
+  const auto index = json::parse(read_text(stage + "/" + name), nullptr, false);
+  const auto weights = index.is_object() ? index.find("weight_map") : index.end();
+  if (weights == index.end() || !weights->is_object() || weights->empty()) throw Error(std::string("Invalid ") + name);
+  for (const auto& file : *weights) {
+    const auto* f = file.is_string() ? listing.find(file.get_ref<const std::string&>()) : nullptr;
+    if (!f || !trunk_weight(*f)) throw Error(std::string(name) + " references a missing or invalid weight shard: " + file.dump());
+  }
 }
 
 void clear_stage(const std::string& path) {
@@ -1437,29 +1424,31 @@ void warn_reuse(const ModelRef& ref, const char* why) {
   else fprintf(stderr, "Using the copy of %s already here (it could not be updated: %s)\n", ref.name.c_str(), why);
 }
 
-std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refreshing) {
+std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   for (const auto& d : opt.from) {
     uint64_t sz;
     if (!is_dir(d) && !file_size(d, sz)) throw Error("--from " + d + ": no such folder or file.");
   }
   SignalGuard sig;
-  const bool adopt = is_dir(ref.dir) && !is_dir(ref.dir + "/.kapitsa");
   const bool unpinned = ref.kind == ModelRef::kRepo && ref.revision.empty();
-  const std::string slot_lock = refresh_lock_path(ref.dir);
-  FolderLock lock(ref.dir, !slot_lock.empty());
-  const bool complete = is_complete(ref.dir), current = is_current(ref);
-  if (current && !unpinned) { lock.handoff(opt.revision_lock); return ref.dir; }
+  FolderLock lock(ref.dir, true);
+  struct stat model_stat;
+  const bool exists = lstat(ref.dir.c_str(), &model_stat) == 0;
+  if (unpinned && exists && !S_ISDIR(model_stat.st_mode)) throw Error("Not a model directory: " + tilde(ref.dir));
+  const bool adopt = exists && !is_dir(ref.dir + "/.kapitsa");
+  const bool complete = is_complete(ref.dir);
+  if (!unpinned && is_current(ref)) { lock.handoff(opt.revision_lock); return ref.dir; }
   json old_manifest;
-  if (unpinned && complete) {
+  struct stat manifest_stat;
+  if (unpinned && (lstat(manifest_path(ref.dir).c_str(), &manifest_stat) == 0 || errno != ENOENT)) {
     const std::string text = read_text(manifest_path(ref.dir));
     if (!manifest_matches_unpinned_repo(text, ref.repo))
       throw Error("Refusing to replace " + tilde(ref.dir) + ": its manifest does not identify an unpinned download of " + ref.repo + ".");
     old_manifest = json::parse(text);
   }
-  const std::string stage = refresh_stage(ref.dir), marker = stage + "/.kapitsa/refresh-commit";
+  const std::string stage = unpinned ? refresh_stage(ref.dir) : "", marker = stage + "/.kapitsa/refresh-commit";
   if (unpinned && read_text(marker).empty()) clear_stage(stage);  // verified owned stage; may hold exchanged old copy
-  const bool can_fallback = complete && (!unpinned || !old_manifest.is_null());
-  if (!complete) mkdirs(ref.dir + "/.kapitsa");
+  bool refreshing = false;
   try {
   HubAuth auth;
   HttpClient api(30);
@@ -1474,8 +1463,8 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
   else if (opt.progress && !gguf) fprintf(stderr, "Fetching the file list of %s from %s...\n", ref.name.c_str(), endpoint_host().c_str());
 
   const Listing main = gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
-  refreshing = complete && unpinned;
-  if (refreshing && old_manifest.value("commit", json()) == main.commit) {
+  refreshing = unpinned && exists;
+  if (refreshing && complete && old_manifest.value("commit", json()) == main.commit) {
     clear_stage(stage); lock.handoff(opt.revision_lock); return ref.dir;
   }
   const std::string& dir = refreshing ? stage : ref.dir;
@@ -1483,10 +1472,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
     const json config = check_supported(api, auth, main);
     if (refreshing) {
       check_refresh_required(main, config);
-      struct stat st;
-      if (lstat(ref.dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
-        throw Error("Can't refresh " + tilde(ref.dir) + ": it is not a model directory on this volume.");
-      if (lstat(stage.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || read_text(marker) != main.commit) {
+      if (read_text(marker) != main.commit) {
         clear_stage(stage);
         write_atomic(marker, main.commit);
       }
@@ -1617,7 +1603,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
     for (size_t i = 0; i < targets.size(); ++i) {
       const Target& t = *targets[i];
       uint64_t sz;
-      if (t.sha256.empty() && t.blob.empty()) continue;
+      if ((t.sha256.empty() && t.blob.empty()) && (!refreshing || !old_manifest.is_null())) continue;
       sources[i] = t.final_path;
       if (refreshing && !file_size(t.final_path, sz)) sources[i] = ref.dir + "/" + t.label;
       if (file_size(sources[i], sz) && sz == t.size) {
@@ -1676,6 +1662,18 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
       (hf ? n_hf : n_from)++;
       if (device_of(src) != dest_dev) need += t->size;
       continue;
+    }
+    if (refreshing && old_manifest.is_null() && !part_bytes(*t)) {
+      Target legacy;
+      legacy.part_path = ref.dir + "/.kapitsa/parts/" + t->label + ".part";
+      legacy.state_path = legacy.part_path + ".json";
+      legacy.id = t->id; legacy.size = t->size;
+      // Resume a pre-staging download without opening its installed part for writing.
+      if (part_bytes(legacy)) {
+        mkdirs(dirname_of(t->part_path));
+        if (clonefile(legacy.part_path.c_str(), t->part_path.c_str(), CLONE_NOFOLLOW) == 0)
+          write_atomic(t->state_path, read_text(legacy.state_path));
+      }
     }
     const uint64_t part = part_bytes(*t);
     have += part;
@@ -1763,6 +1761,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
       fprintf(stderr, "Downloaded %s in %s (%.0f MB/s).\n", fmt_bytes(prog.total).c_str(), fmt_duration(prog.secs()).c_str(),
               double(prog.total) / 1e6 / std::max(0.001, prog.secs()));
   }
+  if (refreshing) check_refresh_index(main, stage);
   ojson m{{"name", ref.name}, {"repo", main.repo}, {"revision", main.revision}, {"commit", main.commit}};
   if (ref.variant) {
     m["variant"] = ref.variant->name;
@@ -1810,7 +1809,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
     if (!is_complete(stage)) throw Error(ref.name + ": staged revision is incomplete; keeping the installed copy.");
     if (unlink(marker.c_str()) != 0) throw Error(disk_error(errno, marker));
     // From here the stage contains local files too. Do not resume it as a Hub-only transfer after an interruption.
-    preserve_local_files(ref.dir, stage, old_manifest);
+    preserve_local_files(ref.dir, stage, old_manifest.is_null() ? json(m) : old_manifest);
     if (has_chat_template(ref.dir) && !has_chat_template(stage))
       throw Error(ref.repo + " at " + main.commit + " would remove its only chat template.");
     if (g_stop) throw Stopped("Download stopped. Run the same command again to continue where it stopped.");
@@ -1831,7 +1830,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, bool& refre
   } catch (const Stopped&) {
     throw;
   } catch (const Error& e) {
-    if (!can_fallback || (refreshing && opt.fail_on_refresh_transfer) || !is_complete(ref.dir)) throw;
+    if (!complete || (refreshing && opt.fail_on_refresh_transfer) || !is_complete(ref.dir)) throw;
     warn_reuse(ref, e.what());
     lock.handoff(opt.revision_lock);
     return ref.dir;
@@ -1850,14 +1849,17 @@ RevisionLock& RevisionLock::operator=(RevisionLock&& o) noexcept {
 void RevisionLock::release() noexcept { if (fd_ >= 0) { close(fd_); fd_ = -1; } }
 
 void FolderLock::handoff(RevisionLock* out) {
-  if (!out || !shared_slot || fd < 0) return;
+  if (!out || !shared_slot) return;
   if (flock(fd, LOCK_SH) != 0) throw Error(disk_error(errno, "revision lock"));
   *out = adopt_revision_lock(fd);
   fd = -1;
 }
 
 RevisionLock lock_revision(const std::string& dir) {
-  const int fd = open_lock_fd(dir, true, LOCK_SH);
+  std::error_code ec;
+  const auto path = std::filesystem::weakly_canonical(dir, ec);
+  if (ec) throw Error("Can't resolve " + tilde(dir) + ": " + ec.message());
+  const int fd = open_lock_fd(path.string(), true, LOCK_SH);
   return fd >= 0 ? adopt_revision_lock(fd) : RevisionLock{};
 }
 
@@ -1868,8 +1870,14 @@ void stop_downloads() {
 
 std::string ensure(const ModelRef& ref, const PullOptions& opt) {
   if (ref.kind == ModelRef::kLocal) {
-    if (opt.revision_lock) *opt.revision_lock = lock_revision(ref.dir);
-    return ref.dir;
+    if (!opt.revision_lock) return ref.dir;
+    std::error_code ec;
+    const auto dir = std::filesystem::canonical(ref.dir, ec);
+    if (ec) throw Error("Can't resolve " + tilde(ref.dir) + ": " + ec.message());
+    auto rev = lock_revision(dir.string());
+    if (!is_dir(dir.string())) throw Error("Model folder disappeared: " + tilde(ref.dir));
+    *opt.revision_lock = std::move(rev);
+    return dir.string();
   }
   if (!(ref.kind == ModelRef::kRepo && ref.revision.empty()) && is_current(ref)) {
     if (!opt.revision_lock) return ref.dir;
@@ -1879,16 +1887,13 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
       return ref.dir;
     }
   }
-  const bool existed = is_dir(ref.dir);
-  bool refreshing = false;
-  try {
-    return ensure_impl(ref, opt, refreshing);
-  } catch (const Stopped&) {
-    throw;
-  } catch (...) {
-    if (!existed) remove_if_empty(ref.dir);
-    throw;
+  const std::string dir = ensure_impl(ref, opt);
+  // flock may release the exclusive lock before granting the shared one.
+  if (opt.revision_lock && opt.revision_lock->locked() && !is_current(ref)) {
+    opt.revision_lock->release();
+    throw Error("Model changed while opening " + tilde(dir) + ". Try again.");
   }
+  return dir;
 }
 
 std::optional<uint64_t> remove_download(const ModelRef& ref) {

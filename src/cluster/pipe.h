@@ -12,6 +12,7 @@
 // weights (hc fp32): 51 KB a row for Flash-Next. A prefill's way back carries the streams alone, the injection already
 // applied: 40 KB a row.
 #pragma once
+#include "hub/hub.h"
 #include "model/remote.h"
 
 #include <functional>
@@ -113,7 +114,7 @@ struct StageOptions {
 constexpr const char* kStageStartsAgain = "starts again to load";
 // Serves heads, one at a time, until the process is stopped, holding the layers it was started with or, without them,
 // the layers each head gives it (loaded when they change).
-[[noreturn]] void run_stage(const StageOptions& o);
+[[noreturn]] void run_stage(const StageOptions& o, hub::RevisionLock revision);
 
 // The model's identity for the handshake: config.json's bytes and the names and sizes of its trunk's safetensors files
 // (not ple.safetensors or mtp.safetensors: the n-gram table and the MTP head stay with the head)

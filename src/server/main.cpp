@@ -928,7 +928,7 @@ static void print_network(const ui::Network& n) {
 static int serve_routed(std::shared_ptr<cluster::Browser> browser, const cluster::MacInfo& route, const std::string& key,
                         const std::string& host, int port, const std::string& api_key, const std::string& timing,
                         bool visible, bool tui, const std::string& log_path, size_t budget,
-                        const PairStage* stage = nullptr) {
+                        const PairStage* stage = nullptr, hub::RevisionLock revision = {}) {
   int stage_port = 0;
   const std::string head_id = stage ? stage->head_id : "";
   if (stage) {
@@ -944,7 +944,7 @@ static int serve_routed(std::shared_ptr<cluster::Browser> browser, const cluster
     so.chunk = stage->chunk;
     so.status = [](const std::string& s) { logi("stage: %s", s.c_str()); };
     so.fresh = [] { restart_server(); };  // other layers: loaded in a fresh process (it pairs again at its start)
-    std::thread([so] { cluster::run_stage(so); }).detach();
+    std::thread([so, revision = std::move(revision)]() mutable { cluster::run_stage(so, std::move(revision)); }).detach();
   }
   auto router = std::make_shared<Router>(browser, key, head_id);
   router->peer();
@@ -1368,8 +1368,10 @@ int ni::server::run_service(Options o) {
   if (route && stop_when_routed()) return stop_asked();
   if (route) return serve_routed(browser, *route, model_key(ref), host, port, api_key, timing, visible, tui, log_path, budget);
   if (pair_head) {  // the stage of its split: the model's files here too, the layers it gives loaded when it does
+    hub::RevisionLock revision;
     try {
       hub::PullOptions po;
+      po.revision_lock = &revision;
       if (ui::can_prompt(yes)) po.make_room = ui::make_room;
       if (g_stop_requested) return stop_asked();
       opt.model_dir = hub::ensure(ref, po);
@@ -1385,7 +1387,7 @@ int ni::server::run_service(Options o) {
     st.gbs = bandwidth_gbs(Gpu::get().name(), Gpu::get().core_count());
     st.chunk = prefill_chunk_room(stage_chunk);
     return serve_routed(browser, *pair_head, model_key(ref), host, port, api_key, timing, visible, tui, log_path, budget,
-                        &st);
+                        &st, std::move(revision));
   }
   if ((tui || pairing) && visible && !browser) browser = std::make_shared<cluster::Browser>();  // the ready card; pairs
   if (!tui && !pairing) browser.reset();
@@ -1507,7 +1509,7 @@ int ni::server::run_service(Options o) {
   server::publish_state("loading", nullptr);
   set_load_stop_action(end_first_load_stop);
   try {
-    model_mgr->init(opt, ref, context_req, budget, tui, started, started_at);
+    model_mgr->init(opt, ref, context_req, budget, tui, started, started_at, std::move(startup_rev));
   } catch (const std::exception& e) {
     set_load_stop_action(nullptr);
     if (tui) term::status("");
@@ -1515,7 +1517,6 @@ int ni::server::run_service(Options o) {
     return fail(e.what());
   }
   set_load_stop_action(nullptr);  // (a later load, a switch, is the stop thread's: it saves first)
-  startup_rev.release();
   if (!engine_splash && idle_unload_min != 0)
     model_mgr->set_idle_unload(idle_unload_min < 0 ? idle_unload_auto_s() : int(idle_unload_min * 60 + 0.5), idle_unload_min < 0,
                                [] { return split_now(); });

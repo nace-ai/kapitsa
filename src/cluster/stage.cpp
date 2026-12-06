@@ -272,7 +272,7 @@ void serve_head(Share& sh, const std::string& digest, int up, const std::string&
 
 }  // namespace
 
-void run_stage(const StageOptions& o) {
+void run_stage(const StageOptions& o, hub::RevisionLock) {
   std::string why;
   Share sh;
   if (o.lo >= 0 && !load_share(sh, o, o.lo, o.hi, &why)) fatal("kapitsa stage: %s", why.c_str());

@@ -45,25 +45,6 @@ std::optional<Pick> pick_model(const EngineOptions& opt, size_t budget, const st
 // (Enter, once the selection frees enough). True when it deleted some; false when cancelled or nobody could answer.
 bool make_room(const hub::SpaceShort& s);
 
-struct MakeRoomTarget { std::string name, dir; uint64_t frees = 0; bool sel = false; };
-// Remove selected direct-child store models through a locked remover (production passes hub::remove_download).
-template <class RemoveFn, class OnError, class OnDeleted>
-inline bool remove_make_room_targets(const std::vector<MakeRoomTarget>& rows, const std::string& store_dir,
-                                     const std::string& exclude_dir, RemoveFn&& remove_fn, OnError&& on_error,
-                                     OnDeleted&& on_deleted) {
-  bool any = false;
-  const std::string root = store_dir + "/";
-  for (const auto& r : rows) {
-    if (!r.sel || r.dir == exclude_dir || r.dir.compare(0, root.size(), root) != 0 || r.dir.size() <= root.size() ||
-        r.dir.find('/', root.size()) != std::string::npos) continue;
-    hub::ModelRef ref; ref.kind = hub::ModelRef::kLocal; ref.dir = r.dir; ref.name = r.name;
-    try {
-      if (const auto freed = remove_fn(ref)) { on_deleted(r, *freed); any = true; }
-    } catch (const std::exception& e) { on_error(r, e.what()); }
-  }
-  return any;
-}
-
 // Keeps a catalog model named with --model (or picked) as the next picker's first choice, when a person runs the
 // command in a terminal (the app's and scripts' runs leave it alone); other models are not kept
 void remember(const hub::ModelRef& r);

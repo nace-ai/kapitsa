@@ -126,14 +126,8 @@ struct ModelRef {
 ModelRef resolve(const std::string& arg, bool for_removal = false);
 // Reserved per-store metadata under models_dir() (.kapitsa-hub/{locks,stages}), kept on the model volume so lock
 // names inherit the store's filesystem rules. Reserved paths and redirected metadata parents are errors.
-std::string refresh_meta_dir();
-std::string refresh_lock_dir();
-std::string refresh_stages_dir();
 std::string refresh_lock_path(const std::string& dir);
 std::string refresh_stage(const std::string& dir);
-// True only when `manifest_json` proves an unpinned Hub download of `repo` (never a GGUF import, catalog variant,
-// pinned revision, or different repo).
-bool manifest_matches_unpinned_repo(const std::string& manifest_json, const std::string& repo);
 
 // Shared per-slot revision lock (LOCK_SH): concurrent readers coexist while refreshes and removals (LOCK_EX) wait off.
 class RevisionLock {

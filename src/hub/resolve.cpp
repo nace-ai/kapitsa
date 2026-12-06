@@ -223,10 +223,6 @@ static const Variant* combined_variant(std::string s, const CatalogModel** model
   return v;
 }
 
-std::string refresh_meta_dir() { return models_dir() + "/.kapitsa-hub"; }
-std::string refresh_lock_dir() { return refresh_meta_dir() + "/locks"; }
-std::string refresh_stages_dir() { return refresh_meta_dir() + "/stages"; }
-
 static bool same_path_or_entry(const std::filesystem::path& a, const std::filesystem::path& b) {
   std::error_code ec, ec1, ec2;
   if (std::filesystem::equivalent(a, b, ec)) return true;
@@ -242,64 +238,33 @@ static bool is_under_path(const std::filesystem::path& candidate, const std::fil
   return false;
 }
 
-// Resolve models_dir() once (preserving a symlinked models/ root) and verify .kapitsa-hub/{locks,stages} are real dirs.
-static std::filesystem::path resolved_store_dir(dev_t* dev_out, bool* have_dev) {
-  namespace fs = std::filesystem;
-  const fs::path store(models_dir());
-  struct stat lst {}, st {};
-  std::error_code ec;
-  if (lstat(store.c_str(), &lst) == 0) {
-    if (stat(store.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
-      throw Error("Refusing to use non-directory model store " + tilde(store.string()) + ".");
-    const fs::path real = fs::canonical(store, ec);
-    if (ec || real.empty()) throw Error("Can't resolve model store " + tilde(store.string()) + ": " + ec.message() + ".");
-    *dev_out = st.st_dev; *have_dev = true;
-    return real;
-  }
-  if (errno != ENOENT) throw Error("Can't inspect model store " + tilde(store.string()) + ": " + strerror(errno) + ".");
-  *have_dev = false;
-  const fs::path real = fs::weakly_canonical(store, ec);
-  if (ec || real.empty()) throw Error("Can't resolve model store " + tilde(store.string()) + ": " + ec.message() + ".");
-  return real;
-}
-
 static void require_owned_metadata_dir(const std::filesystem::path& dir, dev_t store_dev, bool have_store_dev) {
   struct stat st {};
   if (lstat(dir.c_str(), &st) != 0) {
     if (errno == ENOENT) return;
     throw Error("Refusing to use Kapitsa metadata path " + tilde(dir.string()) + ": " + strerror(errno) + ".");
   }
-  std::error_code ec;
-  if (!S_ISDIR(st.st_mode) || (have_store_dev && st.st_dev != store_dev) || std::filesystem::canonical(dir, ec) != dir || ec)
+  if (!S_ISDIR(st.st_mode) || (have_store_dev && st.st_dev != store_dev))
     throw Error("Refusing to use redirected or foreign Kapitsa metadata path " + tilde(dir.string()) + ".");
 }
 
-static void refuse_reserved_path(const std::filesystem::path& candidate, bool allow_stage_child, bool allow_lock_child) {
+static void refuse_reserved_path(const std::filesystem::path& candidate) {
   namespace fs = std::filesystem;
-  const fs::path home(home_dir()), store(models_dir()), meta(refresh_meta_dir()), locks(refresh_lock_dir()), stages(refresh_stages_dir());
-  auto reject = [&]() -> void {
-    throw Error("Refusing to use reserved Kapitsa path " + tilde(candidate.string()) + " as a model or refresh stage.");
+  const fs::path home(home_dir()), store(models_dir()), meta = store / ".kapitsa-hub";
+  auto check_target = [&](const fs::path& p) {
+    if (same_path_or_entry(p, home) || same_path_or_entry(p, store) || is_under_path(p, meta))
+      throw Error("Refusing to use reserved Kapitsa path " + tilde(candidate.string()) + " as a model.");
   };
-  auto check_target = [&](const fs::path& t) {
-    if (same_path_or_entry(t, home) || same_path_or_entry(t, store) || same_path_or_entry(t, meta) ||
-        same_path_or_entry(t, locks) || same_path_or_entry(t, stages)) reject();
-    if ((!allow_lock_child && is_under_path(t, locks)) || (!allow_stage_child && is_under_path(t, stages)) ||
-        (!allow_stage_child && !allow_lock_child && is_under_path(t, meta))) reject();
-  };
-  std::error_code ec;
-  if ((allow_stage_child || allow_lock_child) &&
-      (fs::is_symlink(fs::symlink_status(candidate, ec)) || same_path_or_entry(locks, stages) ||
-       same_path_or_entry(locks, meta) || same_path_or_entry(stages, meta) || same_path_or_entry(meta, store) ||
-       same_path_or_entry(meta, home))) reject();
   check_target(candidate);
-  if (const fs::path resolved = fs::weakly_canonical(candidate, ec); !ec) check_target(resolved);
+  std::error_code ec;
+  if (const auto resolved = fs::weakly_canonical(candidate, ec); !ec) check_target(resolved);
 }
 
 static std::string store_slot_name(const std::string& dir) {
   std::string trimmed = dir;
   while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
   const std::filesystem::path p(trimmed);
-  refuse_reserved_path(p, false, false);
+  refuse_reserved_path(p);
   const std::string name = p.filename().string();
   if (name.empty() || name == "." || name == ".." || name.front() == '.') return "";
   return same_path_or_entry(p.parent_path(), std::filesystem::path(models_dir())) ? name : "";
@@ -308,20 +273,25 @@ static std::string store_slot_name(const std::string& dir) {
 static std::filesystem::path verified_metadata_entry(const std::string& dir, const char* kind, bool expect_file) {
   const std::string name = store_slot_name(dir);
   if (name.empty()) return {};
-  dev_t store_dev = 0; bool have_dev = false;
-  const auto meta = resolved_store_dir(&store_dev, &have_dev) / ".kapitsa-hub";
-  require_owned_metadata_dir(meta, store_dev, have_dev);
-  require_owned_metadata_dir(meta / "locks", store_dev, have_dev);
-  require_owned_metadata_dir(meta / "stages", store_dev, have_dev);
+  std::error_code ec;
+  const auto store = std::filesystem::weakly_canonical(models_dir(), ec);
+  if (ec) throw Error("Can't resolve model store: " + ec.message());
+  struct stat st {}, store_stat {};
+  const bool have_dev = stat(store.c_str(), &store_stat) == 0;
+  if (have_dev ? !S_ISDIR(store_stat.st_mode) : errno != ENOENT)
+    throw Error("Can't use model store " + tilde(store.string()) + ".");
+  const auto meta = store / ".kapitsa-hub";
+  require_owned_metadata_dir(meta, store_stat.st_dev, have_dev);
+  require_owned_metadata_dir(meta / "locks", store_stat.st_dev, have_dev);
+  require_owned_metadata_dir(meta / "stages", store_stat.st_dev, have_dev);
   const auto entry = meta / kind / name;
-  struct stat st {};
-  if (lstat(entry.c_str(), &st) == 0) {
-    if ((expect_file ? !S_ISREG(st.st_mode) : S_ISLNK(st.st_mode)) || (have_dev && st.st_dev != store_dev))
-      throw Error("Refusing to use redirected Kapitsa metadata entry " + tilde(entry.string()) + ".");
-  } else if (errno != ENOENT) {
-    throw Error("Refusing to use Kapitsa metadata entry " + tilde(entry.string()) + ": " + strerror(errno) + ".");
+  if (expect_file) {
+    if (lstat(entry.c_str(), &st) == 0 ? !S_ISREG(st.st_mode) || st.st_dev != store_stat.st_dev : errno != ENOENT)
+      throw Error("Refusing to use Kapitsa lock path " + tilde(entry.string()) + ".");
+  } else {
+    for (const auto& path : {entry, entry / ".kapitsa", entry / ".kapitsa/parts"})
+      require_owned_metadata_dir(path, store_stat.st_dev, have_dev);
   }
-  refuse_reserved_path(entry, !expect_file, expect_file);
   return entry;
 }
 
