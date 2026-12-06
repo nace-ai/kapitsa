@@ -111,7 +111,8 @@ static bool is_dir(const std::string& p) {
 }
 
 // Older folders flattened a slash to a dash. Use one only when its manifest identifies this revision.
-static std::string repo_cache_dir(const std::string& folder, const std::string& repo, const std::string& rev) {
+static std::string repo_cache_dir(const std::string& folder, const std::string& repo, const std::string& rev,
+                                  std::string& canonical) {
   if (rev.empty()) return folder;
   if (rev.find_first_of("/-") == std::string::npos) return folder + "@" + rev;
   std::string dir = folder + "@";
@@ -125,8 +126,10 @@ static std::string repo_cache_dir(const std::string& folder, const std::string& 
   std::replace(flat.begin(), flat.end(), '/', '-');
   const std::string old = folder + "@" + flat;
   const auto m = json_file(old + "/.kapitsa/manifest.json");
-  if (m && m->contains("repo") && m->at("repo") == repo && m->contains("revision") && m->at("revision") == rev)
+  if (m && m->contains("repo") && m->at("repo") == repo && m->contains("revision") && m->at("revision") == rev) {
+    canonical = dir;
     return old;
+  }
   return dir;
 }
 
@@ -280,7 +283,7 @@ ModelRef resolve(const std::string& arg0) {
     r.name = rev.empty() ? repo : repo + "@" + rev;
     r.id = repo;
     std::string folder = repo.substr(0, repo.find('/')) + "--" + repo.substr(repo.find('/') + 1);
-    r.dir = repo_cache_dir(models_dir() + "/" + folder, repo, rev);
+    r.dir = repo_cache_dir(models_dir() + "/" + folder, repo, rev, r.canonical_pin_dir);
     return r;
   }
   // a folder of the models dir by its name (kapitsa import's conversions)

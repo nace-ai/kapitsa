@@ -2366,12 +2366,16 @@ static int list(int argc, char** argv) {
     ui::list();
     return 0;
   }
-  const auto v = hub::installed();
+  const auto v = hub::installed(true);
   if (as_json) {
     json a = json::array();
-    for (const auto& m : v)
-      a.push_back(json{{"name", m.name}, {"variant", m.variant}, {"dir", m.dir}, {"repo", m.repo}, {"commit", m.commit},
-                       {"complete", m.complete}, {"bytes", m.bytes}, {"includes", m.extras}});
+    for (const auto& m : v) {
+      json row{{"name", m.name}, {"variant", m.variant}, {"dir", m.dir}, {"repo", m.repo}, {"commit", m.commit},
+               {"complete", m.complete}, {"bytes", m.bytes}, {"includes", m.extras}};
+      if (m.reclaimable_bytes) row["reclaimable_bytes"] = m.reclaimable_bytes;
+      if (m.repair_only) row["repair_only"] = true;
+      a.push_back(std::move(row));
+    }
     printf("%s\n", a.dump(2).c_str());
     return 0;
   }
@@ -2392,6 +2396,11 @@ static int list(int argc, char** argv) {
               if (m.name == c.name + "-" + var.name || m.name == hub::legacy_dir_name(c, var)) cat = hub::short_name(c, var);
         what = !cat.empty() ? "not checked yet: `kapitsa pull " + cat + "` checks it against the pinned checksums"
                             : "incomplete: `kapitsa pull " + m.name + "` continues it";
+      }
+      if (m.reclaimable_bytes) {
+        if (m.repair_only) what.clear();
+        if (!what.empty()) what += "; ";
+        what += hub::fmt_bytes(m.reclaimable_bytes) + " reclaimable from an interrupted repair";
       }
       printf("  %-18s %9s  %s\n", m.name.c_str(), hub::fmt_bytes(m.bytes).c_str(), what.c_str());
     }
@@ -2442,21 +2451,19 @@ static int rm(int argc, char** argv) {
     }
     if (ref.kind == hub::ModelRef::kLocal && ref.dir.rfind(hub::models_dir() + "/", 0) != 0)
       return fail(ref.dir + " is a folder of yours, not a downloaded model: kapitsa rm leaves it alone.", 2);
-    if (stat(ref.dir.c_str(), &st) != 0) {
+    hub::CacheRemoval result;
+    try {
+      result = hub::remove_cached_model(ref.dir, ref.kind == hub::ModelRef::kRepo && !ref.revision.empty() ? &ref : nullptr);
+    } catch (const hub::Error& e) {
+      return fail(e.what());
+    }
+    if (!result.removed) {
       if (term::fancy()) ui::note(term::bold(ref.name) + " is not downloaded.", true);
       else printf("%s is not downloaded.\n", ref.name.c_str());
       continue;
     }
-    const std::string root = hub::models_dir() + "/";
-    if (ref.dir.compare(0, root.size(), root) != 0 || ref.dir.size() <= root.size())
-      return fail("refusing to delete " + ref.dir + " (not in " + root + ")");
-    // what it gives back: files cloned from another copy (Nace Agent's, the Hugging Face cache) free nothing
-    const uint64_t bytes = hub::freeable_bytes(ref.dir);
-    std::error_code ec;
-    std::filesystem::remove_all(ref.dir, ec);
-    if (ec) return fail("Can't delete " + hub::tilde(ref.dir) + ": " + ec.message());
-    const std::string freed = bytes < (1u << 20) ? "nothing freed: its files are shared with another copy"
-                                                 : hub::fmt_bytes(bytes) + " freed";
+    const std::string freed = result.bytes < (1u << 20) ? "nothing freed: its files are shared with another copy"
+                                                        : hub::fmt_bytes(result.bytes) + " freed";
     if (term::fancy()) ui::ok("Deleted " + term::bold(ref.name) + term::dim("  " + freed), true);
     else printf("Deleted %s (%s).\n", ref.name.c_str(), freed.c_str());
   }

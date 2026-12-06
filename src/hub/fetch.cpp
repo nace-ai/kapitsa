@@ -13,6 +13,7 @@
 #include "hub/hub.h"
 #include "hub/http.h"
 #include "model/qwen4_config.h"
+#include "util/fd.h"
 #include "util/term.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -28,6 +29,7 @@
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -46,6 +48,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -1331,10 +1334,141 @@ void remove_if_empty(const std::string& dir) {
   }
 }
 
+constexpr std::string_view kRepairPrefix = ".kapitsa-pin-repair.";
+constexpr char kRepairOwner[] = "com.naceai.kapitsa.pin-repair.v1";
+
+bool pinned_ref(const ModelRef& ref) { return ref.kind == ModelRef::kRepo && !ref.revision.empty(); }
+
+bool store_slot(const std::string& dir) {
+  const auto leaf = std::filesystem::path(dir).filename().native();
+  return dirname_of(dir) == models_dir() && !leaf.empty() && leaf.front() != '.';
+}
+
+struct SlotLock {
+  static std::string path(const std::string& dir) {
+    return models_dir() + "/.model-locks/" + std::filesystem::path(dir).filename().native();
+  }
+
+  static Fd open_lock(const std::string& dir, bool inspect) {
+    const auto p = path(dir);
+    if (!inspect) mkdirs(dirname_of(p));
+    Fd parent(open(dirname_of(p).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    Fd f(parent.get() < 0 ? -1 : openat(parent.get(), std::filesystem::path(p).filename().c_str(),
+                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (inspect ? 0 : O_CREAT), 0600));
+    struct stat st;
+    int err = 0;
+    if (f.get() < 0 || fstat(f.get(), &st) != 0) err = errno;
+    else if (!S_ISREG(st.st_mode) || st.st_nlink != 1) err = EINVAL;
+    else if (flock(f.get(), (inspect ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) err = errno;
+    if (!err) return f;
+    if (inspect) return Fd();
+    if (err == EWOULDBLOCK) throw Error("Another kapitsa is using " + tilde(dir) + ". Try again when it finishes.");
+    throw Error("Can't lock " + tilde(dir) + ": " + strerror(err) + ".");
+  }
+
+  // The guard is outside both model trees. Keep it even after rm so everyone flocks the same inode.
+  explicit SlotLock(const std::string& dir, bool inspect = false) : fd(open_lock(dir, inspect)) {}
+
+  bool owns(const std::string& dir) const {
+    struct stat a, b;
+    return fstat(fd.get(), &a) == 0 && lstat(path(dir).c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+  }
+  Fd fd;
+};
+
+struct PinLocks {
+  PinLocks(const std::string& dir, const ModelRef* pin)
+      : canonical(pin && !pin->canonical_pin_dir.empty()
+                      ? std::optional<SlotLock>(std::in_place, pin->canonical_pin_dir) : std::nullopt),
+        physical(dir) {}
+
+  bool owns(const std::string& dir) const { return physical.owns(dir) || (canonical && canonical->owns(dir)); }
+
+  // Losing a legacy manifest changes resolution, not which explicit pin rm and pull must exclude.
+  std::optional<SlotLock> canonical;
+  SlotLock physical;
+};
+
+struct RepairOwner {
+  std::string dir, pin;
+  uint64_t original = 0, replacement = 0;
+  dev_t device = 0;  // read from scratch, not saved across remounts
+
+  static json identity(const struct stat& st) {
+    return {uint64_t(st.st_ino), st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec};
+  }
+
+  void mark(const std::string& scratch) const {
+    struct stat st;
+    if (lstat(scratch.c_str(), &st) != 0) throw Error(disk_error(errno, scratch));
+    const auto data = json{{"slot", std::filesystem::path(dir).filename().native()}, {"pin", pin},
+                           {"scratch", identity(st)}, {"original", original}, {"replacement", replacement}}.dump();
+    if (setxattr(scratch.c_str(), kRepairOwner, data.data(), data.size(), 0, XATTR_NOFOLLOW) != 0)
+      throw Error("Can't mark " + tilde(scratch) + ": " + strerror(errno) + ".");
+  }
+
+  static RepairOwner read(const std::string& scratch) {
+    struct stat st;
+    if (lstat(scratch.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return {};
+    char data[4096];
+    const auto n = getxattr(scratch.c_str(), kRepairOwner, data, sizeof(data), 0, XATTR_NOFOLLOW);
+    if (n <= 0) return {};
+    try {
+      const auto j = json::parse(data, data + n);
+      const auto slot = j.at("slot").get<std::string>();
+      if (slot.empty() || slot.front() == '.' || slot.find('/') != slot.npos || slot.find('\0') != slot.npos ||
+          j.at("scratch") != identity(st)) return {};
+      return {models_dir() + "/" + slot, j.at("pin").get<std::string>(), j.at("original").get<uint64_t>(),
+              j.at("replacement").get<uint64_t>(), st.st_dev};
+    } catch (const json::exception&) {
+      return {};
+    }
+  }
+};
+
+std::vector<std::string> repair_stages() {
+  std::vector<std::string> stages;
+  if (DIR* d = opendir(models_dir().c_str())) {
+    while (dirent* e = readdir(d))
+      if (std::string_view(e->d_name).starts_with(kRepairPrefix)) stages.push_back(models_dir() + "/" + e->d_name);
+    closedir(d);
+  }
+  return stages;
+}
+
+void remove_tree(const std::string& path) {
+  std::error_code ec;
+  std::filesystem::remove_all(path, ec);
+  if (ec) throw Error("Can't delete " + tilde(path) + ": " + ec.message() + ".");
+}
+
+CacheRemoval reclaim_repairs(const PinLocks& lock, const std::string& pin, bool measure = false) {
+  CacheRemoval result;
+  for (const auto& scratch : repair_stages()) {
+    const auto owner = RepairOwner::read(scratch);
+    if (owner.dir.empty()) continue;
+    const bool same_slot = lock.owns(owner.dir);
+    if (!same_slot && (pin.empty() || owner.pin != pin)) continue;
+    // A legacy slot whose manifest was lost may no longer be the slot resolve() selects for this pin.
+    std::optional<SlotLock> legacy;
+    if (!same_slot) {
+      legacy.emplace(owner.dir);
+      const auto current = RepairOwner::read(scratch);
+      if (current.pin != pin || !legacy->owns(current.dir)) continue;
+    }
+    if (measure) result.bytes += freeable_bytes(scratch);
+    remove_tree(scratch);
+    result.removed = true;
+  }
+  return result;
+}
+
 struct PinnedRepair {
   std::string scratch;
+  RepairOwner owner;
 
-  std::string stage(const std::string& dir) {
+  std::string stage(const ModelRef& ref) {
+    const auto& dir = ref.dir;
     namespace fs = std::filesystem;
     const auto meta = dir + "/.kapitsa";
     const auto parts = meta + "/parts";
@@ -1354,6 +1488,9 @@ struct PinnedRepair {
     std::string tmp = dirname_of(dir) + "/.kapitsa-pin-repair.XXXXXX";
     if (!mkdtemp(tmp.data())) throw Error(disk_error(errno, tmp));
     scratch = std::move(tmp);
+    owner = {dir, ref.name, uint64_t(root.st_ino)};
+    // Mark the scratch root before any payload exists. Its xattr survives partial deletion of the tree.
+    owner.mark(scratch);
     const auto dst = scratch + "/model";
     if (copyfile(dir.c_str(), dst.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ACL | COPYFILE_RECURSIVE) != 0)
       throw Error(disk_error(errno, dst));
@@ -1364,15 +1501,25 @@ struct PinnedRepair {
     return dst;
   }
 
+  void before_swap(const std::string& staged) {
+    struct stat st;
+    if (lstat(staged.c_str(), &st) != 0) throw Error(disk_error(errno, staged));
+    // The inode in the installed slot tells which side of RENAME_SWAP won, even after an immediate kill.
+    owner.replacement = st.st_ino;
+    owner.mark(scratch);
+  }
+
   ~PinnedRepair() {
     if (scratch.empty()) return;
-    std::error_code ec;
-    std::filesystem::remove_all(scratch, ec);
-    if (ec) fprintf(stderr, "Can't remove %s: %s.\n", tilde(scratch).c_str(), ec.message().c_str());
+    try {
+      remove_tree(scratch);
+    } catch (const Error& e) {
+      fprintf(stderr, "%s\n", e.what());
+    }
   }
 };
 
-std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
+void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repair) {
   for (const auto& d : opt.from) {
     uint64_t sz;
     if (!is_dir(d) && !file_size(d, sz)) throw Error("--from " + d + ": no such folder or file.");
@@ -1384,7 +1531,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   const bool adopt = is_dir(ref.dir) && !is_dir(ref.dir + "/.kapitsa");
   mkdirs(ref.dir);
   FolderLock lock(ref.dir);
-  if (is_current(ref)) return ref.dir;  // another kapitsa just finished it
+  if (is_current(ref)) return;  // another kapitsa just finished it
   HubAuth auth;
   HttpClient api(30);
   // a GGUF variant: its pinned file, then the import (no file list to fetch)
@@ -1400,10 +1547,8 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   const Listing main = gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
   if (ref.kind == ModelRef::kRepo) check_supported(api, auth, main);
 
-  PinnedRepair repair;
-  const bool repair_pin = ref.kind == ModelRef::kRepo && !ref.revision.empty() &&
-                          std::filesystem::exists(std::filesystem::symlink_status(manifest_path(ref.dir)));
-  const std::string dir = repair_pin ? repair.stage(ref.dir) : ref.dir;
+  const bool repair_pin = pinned_ref(ref) && std::filesystem::exists(std::filesystem::symlink_status(manifest_path(ref.dir)));
+  const std::string dir = repair_pin ? repair.stage(ref) : ref.dir;
   std::vector<std::unique_ptr<Target>> targets;
   ojson mfiles = ojson::array(), mcomp = ojson::array();
   uint64_t weights_bytes = 0;
@@ -1709,9 +1854,9 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   if (repair_pin) {
     if (!is_complete(dir)) throw Error(ref.name + ": staged repair is incomplete; keeping the installed copy.");
     if (g_stop) throw Stopped("Repair stopped. The installed copy is unchanged; run the same command again to retry.");
+    repair.before_swap(dir);
     if (renamex_np(dir.c_str(), ref.dir.c_str(), RENAME_SWAP) != 0) throw Error(disk_error(errno, ref.dir));
   }
-  return ref.dir;
 }
 
 }  // namespace
@@ -1722,10 +1867,17 @@ void stop_downloads() {
 }
 
 std::string ensure(const ModelRef& ref, const PullOptions& opt) {
-  if (ref.kind == ModelRef::kLocal || is_current(ref)) return ref.dir;
+  if (ref.kind == ModelRef::kLocal) return ref.dir;
+  std::optional<PinLocks> lock;
+  if (pinned_ref(ref)) {
+    lock.emplace(ref.dir, &ref);
+    reclaim_repairs(*lock, ref.name);
+  }
+  if (is_current(ref)) return ref.dir;
   const bool existed = is_dir(ref.dir);
+  PinnedRepair repair;
   try {
-    return ensure_impl(ref, opt);
+    ensure_impl(ref, opt, repair);
   } catch (const Stopped&) {
     throw;
   } catch (const Error& e) {
@@ -1745,6 +1897,11 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
     if (!existed) remove_if_empty(ref.dir);
     throw;
   }
+  if (!repair.scratch.empty()) {
+    remove_tree(repair.scratch);
+    repair.scratch.clear();
+  }
+  return ref.dir;
 }
 
 void build_mtp_sidecar(const std::string& src, const std::string& revision, const std::string& out,
@@ -2059,7 +2216,30 @@ uint64_t freeable_bytes(const std::string& dir) {
   return total;
 }
 
-std::vector<Installed> installed() {
+CacheRemoval remove_cached_model(const std::string& dir, const ModelRef* pin) {
+  if (!store_slot(dir)) throw Error("Refusing to delete " + tilde(dir) + ": not a model folder in " + tilde(models_dir()) + ".");
+  std::optional<PinLocks> lock;
+  CacheRemoval result;
+  if (std::filesystem::path(dir).filename().native().find('@') != std::string::npos) {
+    lock.emplace(dir, pin);
+    result = reclaim_repairs(*lock, pin ? pin->name : "", true);
+  }
+  struct stat st;
+  if (lstat(dir.c_str(), &st) != 0) {
+    if (errno == ENOENT) return result;
+    throw Error(disk_error(errno, dir));
+  }
+  if (S_ISLNK(st.st_mode)) {
+    if (stat(dir.c_str(), &st) != 0) return result;
+  } else if (S_ISDIR(st.st_mode)) {
+    result.bytes += freeable_bytes(dir);
+  }
+  remove_tree(dir);
+  result.removed = true;
+  return result;
+}
+
+std::vector<Installed> installed(bool report_repairs) {
   std::vector<Installed> out;
   DIR* d = opendir(models_dir().c_str());
   if (!d) return out;
@@ -2145,6 +2325,33 @@ std::vector<Installed> installed() {
       m.extras.push_back(c.find("\"dspark_fixup_head_type\"") != std::string::npos ? "DSpark drafter" : "LiLiCorr drafter");
     }
     out.push_back(m);
+  }
+  if (report_repairs) {
+    for (const auto& scratch : repair_stages()) {
+      auto owner = RepairOwner::read(scratch);
+      if (owner.dir.empty()) continue;
+      SlotLock guard(owner.dir, true);
+      if (guard.fd.get() < 0) continue;
+      owner = RepairOwner::read(scratch);
+      if (owner.dir.empty() || !guard.owns(owner.dir)) continue;
+      const uint64_t bytes = freeable_bytes(scratch);
+      if (!bytes) continue;
+      auto row = std::find_if(out.begin(), out.end(), [&](const Installed& m) {
+        if (m.repair_only) return m.dir == owner.dir;
+        struct stat st;
+        return lstat(m.dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_dev == owner.device &&
+               (st.st_ino == owner.original || st.st_ino == owner.replacement);
+      });
+      if (row != out.end()) row->reclaimable_bytes += bytes;
+      else {
+        Installed repair;
+        repair.name = owner.pin;
+        repair.dir = owner.dir;
+        repair.reclaimable_bytes = bytes;
+        repair.repair_only = true;
+        out.push_back(std::move(repair));
+      }
+    }
   }
   return out;
 }
