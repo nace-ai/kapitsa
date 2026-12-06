@@ -70,6 +70,13 @@ class ThinkControl {
   // Whether one of the next `rows` samples (reasoning positions count() .. count() + rows - 1) can reach the cap:
   // a loop sampling `rows` tokens without masks must hand over before that (or mask its rows).
   bool near(int rows) const { return armed() && st_.think + rows > at_; }
+  // A loop that feeds the forced tokens itself instead of masking its rows (the MTP loop, NI_TC_INLINE): the unmasked
+  // samples it may still take before the first forced position (INT_MAX once the control is over), the forced tokens
+  // still to write once it is there (up to the one that ends the control, as fill() forces no row past it), and the
+  // j-th of them from the next sample's position.
+  int free_rows() const { return armed() ? (at_ > st_.think ? at_ - st_.think : 0) : 0x7fffffff; }
+  int forced_left() const;
+  int forced_ahead(int j) const { return forced_at(st_.think + j); }
 
   // Masks for a verify's rows (uint32 words, W per row; bit t set: token t allowed), row r sampling the token after
   // row r's path: row 0 after the handled tokens, row r > 0 after tokens[P + r] under its parent (parent[r]: a tree's,

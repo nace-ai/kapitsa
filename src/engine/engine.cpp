@@ -4102,8 +4102,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
                          tree ? dfl_->tree_desc() : nullptr);
   };
   // Thinking budget: DFlash2 cycles (KFlash trees and chains) and the constrained loop mask their rows near the cap.
-  // The other loops (LiLiCorr, Dory, n-gram, MTP, plain steps) hand over to the constrained loop in time: the rest of
-  // the reply is plain steps there, slower but exact.
+  // The MTP loop feeds the forced tokens itself and keeps its drafts for the reply (NI_TC_INLINE, below). The other loops
+  // (LiLiCorr, Dory, n-gram, plain steps, MTP with NI_TC_INLINE=0) hand over to the constrained loop in time: the rest
+  // of the reply is plain steps there, slower but exact.
   const bool dfl_loop = !clover_own && !g_direct && !lili_ && dfl_ && !full_steps;
   if (tc.on() && !g_direct && !dfl_loop) tc_rows = think_handover_rows(spec_loop);
   // (a cap that close: the constrained loop from the first token, as the hand-over could come too late)
@@ -4809,16 +4810,64 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       hsrc = slot.park_h;
       h_row0 = 0;
     };
+    // NI_TC_INLINE (default on; 0: the hand-over to masked plain steps): a thinking budget without a grammar stays in
+    // this loop. A cycle near the cap keeps only the samples before the first forced position; at it, the forced tokens
+    // (the closing text, </think>) are written by the host and fed as a verify's rows, whose last row samples the first
+    // token of the reply. A masked row could only sample its forced token, so the reply is the one the hand-over
+    // writes, and the rest of it keeps the MTP drafts.
+    static const bool tc_inline_on = [] {
+      const char* v = getenv("NI_TC_INLINE");
+      return !(v && *v && atoi(v) == 0);
+    }();
+    const bool tc_inline = tc_rows > 0 && !gm && tc_inline_on;
+    if (tc_inline) tc_rows = 0;
+    constexpr int kForcedRows = 4;  // the most rows of a forced cycle (the small-batch verify of an MoE model)
     bool go = handle(s.tokens()[n]);
     while (go) {
-      if (P + depth + 2 >= s.cap) {
+      const int fr = tc_inline ? tc.free_rows() : 0x7fffffff;  // unmasked samples this cycle may keep
+      const int nf = fr == 0 ? tc.forced_left() : 0;            // a forced cycle: the forced tokens still to write
+      const int R = std::min(nf + 1, kForcedRows);              // its rows: tokens[P] and R - 1 forced tokens
+      const int rows = nf > 0 ? R - 1 : depth;                  // the cycle's rows after tokens[P]
+      if (P + rows + 2 >= s.cap) {
         // the KV cache grows between cycles; only the prompt's deferred MTP history can still be in flight
         if (mtp_e) mtp_e->wait();
-        if (P + depth + 2 >= s.limit || !grow_kv(std::min(s.limit, P + depth + 3), park)) {
+        if (P + rows + 2 >= s.limit || !grow_kv(std::min(s.limit, P + rows + 3), park)) {
           finish = "length";
           res.context_full = true;
           break;
         }
+      }
+      if (nf > 0) {
+        if (mtp_e) mtp_e->wait();
+        int* tw = s.tokens();
+        for (int j = 1; j < R; ++j) tw[P + j] = tc.forced_ahead(j - 1);
+        auto ef = g.begin();
+        q35_->encode_mtp(*ef, s, P - c, c, P - c + 1, hsrc, h_row0, -1);
+        q35_->encode_verify(*ef, s, P, R, sp, uint32_t(P));
+        ef->commit_and_wait();
+        // the token after the last row: the reply's first when every forced token was fed, else the next forced one
+        tw = s.tokens();
+        tw[P + R] = R - 1 == nf ? q35_->samples()[R - 1] : tc.forced_ahead(R - 1);
+        int m = 0;
+        while (m < R) {
+          ++m;
+          if (!handle(tw[P + m])) {
+            go = false;
+            break;
+          }
+        }
+        ++spec_cycles_;
+        cycle_done(m);
+        q35_->commit_rows(s, m);
+        c = m;
+        h_row0 = 0;
+        hsrc = q35_->hidden_rows();
+        P += m;
+        if (go && contended()) {
+          park();
+          yield_turn(res);
+        }
+        continue;
       }
       auto e2 = g.begin();
       q35_->encode_mtp(*e2, s, P - c, c, P - c + 1, hsrc, h_row0, P + 1);
@@ -4830,6 +4879,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       int* tk = s.tokens();
       int a = 0;
       while (a < depth && tk[P + 1 + a] == y[a]) ++a;
+      if (fr > 0 && a + 1 > fr) a = fr - 1;  // (NI_TC_INLINE: the samples from the first forced position on are not taken)
       tk[P + a + 1] = y[a];
       // emit up to a+1 tokens; m = how many were consumed before stopping
       int m = 0;
