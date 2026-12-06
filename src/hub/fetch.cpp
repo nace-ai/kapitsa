@@ -36,6 +36,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -118,9 +119,9 @@ void mkdirs(const std::string& d) {
     throw Error("Can't create the folder " + tilde(d) + ": " + strerror(errno) + ".");
 }
 
-void write_atomic(const std::string& path, const std::string& data) {
+void write_atomic(const std::string& path, const std::string& data, const std::string& scratch = "") {
   mkdirs(dirname_of(path));
-  const std::string tmp = path + ".tmp";
+  const std::string tmp = scratch.empty() ? path + ".tmp" : scratch + "/write.tmp";
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     f << data;
@@ -1330,6 +1331,47 @@ void remove_if_empty(const std::string& dir) {
   }
 }
 
+struct PinnedRepair {
+  std::string scratch;
+
+  std::string stage(const std::string& dir) {
+    namespace fs = std::filesystem;
+    const auto meta = dir + "/.kapitsa";
+    const auto parts = meta + "/parts";
+    const auto lock = meta + "/lock";
+    struct stat root;
+    if (lstat(dir.c_str(), &root) != 0 || !S_ISDIR(root.st_mode) ||
+        !fs::is_directory(fs::symlink_status(meta)) || !fs::is_regular_file(fs::symlink_status(lock)))
+      throw Error("Can't stage a pinned repair for " + tilde(dir) + ".");
+    for (const auto& entry : fs::recursive_directory_iterator(dir)) {
+      const auto& p = entry.path().native();
+      struct stat st;
+      if (lstat(p.c_str(), &st) != 0 || st.st_dev != root.st_dev ||
+          (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) &&
+           (!S_ISLNK(st.st_mode) || p == parts || p.starts_with(parts + "/"))))
+        throw Error("Can't stage a pinned repair with " + tilde(p) + ".");
+    }
+    std::string tmp = dirname_of(dir) + "/.kapitsa-pin-repair.XXXXXX";
+    if (!mkdtemp(tmp.data())) throw Error(disk_error(errno, tmp));
+    scratch = std::move(tmp);
+    const auto dst = scratch + "/model";
+    if (copyfile(dir.c_str(), dst.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ACL | COPYFILE_RECURSIVE) != 0)
+      throw Error(disk_error(errno, dst));
+    const auto staged_lock = dst + "/.kapitsa/lock";
+    // The existing download lock must still name the same inode after the exchange.
+    if (unlink(staged_lock.c_str()) != 0 || link(lock.c_str(), staged_lock.c_str()) != 0)
+      throw Error(disk_error(errno, staged_lock));
+    return dst;
+  }
+
+  ~PinnedRepair() {
+    if (scratch.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove_all(scratch, ec);
+    if (ec) fprintf(stderr, "Can't remove %s: %s.\n", tilde(scratch).c_str(), ec.message().c_str());
+  }
+};
+
 std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   for (const auto& d : opt.from) {
     uint64_t sz;
@@ -1358,6 +1400,10 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   const Listing main = gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
   if (ref.kind == ModelRef::kRepo) check_supported(api, auth, main);
 
+  PinnedRepair repair;
+  const bool repair_pin = ref.kind == ModelRef::kRepo && !ref.revision.empty() &&
+                          std::filesystem::exists(std::filesystem::symlink_status(manifest_path(ref.dir)));
+  const std::string dir = repair_pin ? repair.stage(ref.dir) : ref.dir;
   std::vector<std::unique_ptr<Target>> targets;
   ojson mfiles = ojson::array(), mcomp = ojson::array();
   uint64_t weights_bytes = 0;
@@ -1369,8 +1415,13 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
     t->sha256 = f.sha256;
     t->blob = f.sha256.empty() ? f.blob : "";
     t->id = !f.sha256.empty() ? f.sha256 : f.blob;
-    t->final_path = ref.dir + "/" + rel;
-    t->part_path = ref.dir + "/.kapitsa/parts/" + rel + ".part";
+    if (repair_pin && (rel.empty() || rel == "." || rel == ".." || rel.find('\0') != std::string::npos))
+      throw Error(ref.repo + " lists an invalid filename.");
+    t->final_path = dir + "/" + rel;
+    // A relative link can refer to a different file in the stage than in the installed folder.
+    if (repair_pin && std::filesystem::is_symlink(std::filesystem::symlink_status(t->final_path)))
+      throw Error("Can't stage a pinned repair with the linked file " + tilde(ref.dir + "/" + rel) + ".");
+    t->part_path = dir + "/.kapitsa/parts/" + rel + ".part";
     t->state_path = t->part_path + ".json";
     t->pieces.push_back(Piece{file_url(L.repo, L.commit, f.path), 0, 0, f.size, false, L.repo});
     std::string cache_repo = L.repo;
@@ -1469,7 +1520,8 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   // A manifest that is no longer current is replaced once the files match the new listing. Check existing
   // files on every incomplete pull: a failed adoption or update can leave .kapitsa/ without a manifest, so neither
   // its presence nor a matching length proves the content. Checks run in parallel (8 files at a time).
-  const bool recheck = unlink(manifest_path(ref.dir).c_str()) == 0;
+  const bool recheck = unlink(manifest_path(dir).c_str()) == 0;
+  if (repair_pin && !recheck) throw Error(disk_error(errno, manifest_path(dir)));
   std::vector<char> matches(targets.size(), 1);
   {
     std::vector<size_t> check;
@@ -1517,7 +1569,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
       ++n_differ;
     }
     if (t->size == 0) {
-      write_atomic(t->final_path, "");
+      write_atomic(t->final_path, "", repair.scratch);
       continue;
     }
     bool hf = false;
@@ -1650,10 +1702,15 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   m["total_bytes"] = total;
   m["completed_at"] = now_iso();
   m["kapitsa"] = KAPITSA_VERSION;
-  write_atomic(manifest_path(ref.dir), m.dump(2) + "\n");
+  write_atomic(manifest_path(dir), m.dump(2) + "\n", repair.scratch);
   for (const auto& t : targets)  // the companions' part folders (dflash/ ...), then the parts folder: empty now
-    for (std::string d = dirname_of(t->part_path); d.size() > ref.dir.size() + 15 && rmdir(d.c_str()) == 0;) d = dirname_of(d);
-  rmdir((ref.dir + "/.kapitsa/parts").c_str());  // (fails harmlessly if something is left)
+    for (std::string d = dirname_of(t->part_path); d.size() > dir.size() + 15 && rmdir(d.c_str()) == 0;) d = dirname_of(d);
+  rmdir((dir + "/.kapitsa/parts").c_str());  // (fails harmlessly if something is left)
+  if (repair_pin) {
+    if (!is_complete(dir)) throw Error(ref.name + ": staged repair is incomplete; keeping the installed copy.");
+    if (g_stop) throw Stopped("Repair stopped. The installed copy is unchanged; run the same command again to retry.");
+    if (renamex_np(dir.c_str(), ref.dir.c_str(), RENAME_SWAP) != 0) throw Error(disk_error(errno, ref.dir));
+  }
   return ref.dir;
 }
 
