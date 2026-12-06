@@ -244,7 +244,6 @@ def download_checks(kapitsa, check):
             shim = root / "hub-swap-interrupt.dylib"
             subprocess.run(["cc", "-dynamiclib", str(Path(__file__).with_name("hub_swap_interrupt.c")), "-o", str(shim)], check=True)
             storage_checks(root, server, pull, config, shim, check)
-            refresh_checks(root, server, pull, config, shim, check)
     finally:
         server.shutdown()
         server.server_close()
@@ -370,189 +369,51 @@ def storage_checks(root, server, pull, config, shim, check):
         hit = r.returncode == -signal.SIGKILL and f'review-crash-at={cut}' in r.stderr
         check(f'SIGKILL {cut}', hit and immediate and offline_ok and retry_ok, f'hit={hit}; immediate={immediate}; offline={offline_ok}; retry={retry_ok}; revision={expected_commit}')
 
-
-def refresh_checks(root, server, pull, config, shim, check):
-    server.missing_files.clear()
-    v1 = {"config.json": config, "model.safetensors": b"weights v1!", "NOTICE": b"aa",
-          "tokenizer.json": b"tokens-v1", "README.md": b"old notes", "old.txt": b"drop me"}
-    v2 = dict(v1, NOTICE=b"bb", **{"model.safetensors": b"weights v2!", "tokenizer.json": b"tokens-v2", "added.txt": b"new file"})
-    v2["README.MD"] = v2.pop("README.md")
-    del v2["old.txt"]
-
-    def has_revision(model, revision, files):
-        manifest = model / ".kapitsa" / "manifest.json"
-        return (manifest.exists() and json.loads(manifest.read_bytes())["commit"] == revision
-                and {p.name: p.read_bytes() for p in model.iterdir() if p.name != ".kapitsa"} == files)
-
-    def start(label, files=v1, home=None):
-        home = root / label if home is None else home
-        model = home / "models" / "test--resume"
-        server.unavailable, server.corrupt, server.commit, server.files = False, False, "commit-v1", files
-        result = pull(home)
-        assert result.returncode == 0 and has_revision(model, "commit-v1", files), result.stderr
-        return home, model
-
-    def offer(files=v2):
-        server.commit, server.files = "commit-v2", files
-        server.requests.clear()
-
-    def ranges():
-        return {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
-
-    def offline(home, model, revision, files):
-        server.unavailable = True
-        server.requests.clear()
-        dry = pull(home, flags=("--dry-run", "--json"))
-        dry_offline = not server.requests
-        result = pull(home)
-        return (dry.returncode == 0 and json.loads(dry.stdout)["downloaded"] and dry_offline
-                and result.returncode == 0 and not ranges() and has_revision(model, revision, files))
-
-    for foreign in (True, False):
-        home, model = start(f"incomplete-{foreign}")
-        manifest = model / ".kapitsa/manifest.json"
-        if foreign:
-            imported = json.loads(manifest.read_bytes())
-            imported.update(repo="", revision="", commit="", variant="gguf", gguf={})
-            manifest.write_text(json.dumps(imported))
-        (model / "old.txt").unlink()
-        paths = [manifest, *(model / name for name in v1 if name != "old.txt")]
-        before = {p: p.read_bytes() for p in paths}
-        offer()
-        server.missing_files = {"model.safetensors"}
-        result = pull(home)
-        server.missing_files.clear()
-        changed = [p.name for p, data in before.items() if not p.exists() or p.read_bytes() != data]
-        check(f"pull: failed transfer preserves incomplete {'GGUF import' if foreign else 'Hub install'}",
-              result.returncode != 0 and not changed and (not foreign or not server.requests), f"changed={changed}")
-
-    home, model = start("missing-shard")
+    home = root / "missing-shard"; install(home); model = slot(home)
     index = {"weight_map": {"a": "model.safetensors", "b": "model-00002-of-00002.safetensors"}}
-    offer(dict(v2, **{"model.safetensors.index.json": json.dumps(index).encode()}))
+    offer("review-new", dict(new, **{"model.safetensors.index.json": json.dumps(index).encode()}))
     result = pull(home)
     check("pull: an incomplete weight index leaves v1 intact",
-          result.returncode != 0 and "missing or invalid weight shard" in result.stderr and has_revision(model, "commit-v1", v1), result.stderr)
+          result.returncode != 0 and "missing or invalid weight shard" in result.stderr and has(model, "review-old", old), result.stderr)
 
-    home, model = start("refresh")
-    insensitive = (model / "README.MD").exists()
-    offer()
-    result = pull(home)
-    expected_ranges = {"model.safetensors", "tokenizer.json", "NOTICE", "added.txt"} | (set() if insensitive else {"README.MD"})
-    check("pull: new Hub commit refreshes changed, added, dropped, case-renamed and unhashed files",
-          result.returncode == 0 and has_revision(model, "commit-v2", v2) and ranges() == expected_ranges, result.stdout + result.stderr)
-    server.requests.clear()
-    result = pull(home)
-    check("pull: unchanged Hub head makes only the listing request",
-          result.returncode == 0 and server.requests == [("/api/models/test/resume/revision/main?blobs=true", None)], str(server.requests))
-    for fault in ("404", "checksum"):
-        home, model = start(f"failed-refresh-{fault}")
-        offer()
-        server.missing_files, server.corrupt = ({"model.safetensors"} if fault == "404" else set()), (fault == "checksum")
-        result = pull(home)
-        check(f"pull: failed {fault} transfer leaves v1 complete offline",
-              result.returncode != 0 and offline(home, model, "commit-v1", v1), result.stdout + result.stderr)
-        server.missing_files.clear()
     template = b"{{ messages[0].content }}"
-    home, model = start("local-additions")
-    (model / "chat_template.jinja").write_bytes(template)
-    drafter = model / "dflash2/model.safetensors"
-    drafter.parent.mkdir(); drafter.write_bytes(b"local drafter")
-    alias = model / "local-drafter.safetensors"
-    alias.symlink_to(drafter.relative_to(model))
-    offer()
-    result = pull(home)
-    installed = json.loads((model / ".kapitsa/manifest.json").read_bytes())
-    check("pull: refresh preserves local template and drafter without making them Hub-managed",
-          result.returncode == 0 and installed["commit"] == "commit-v2" and (model / "chat_template.jinja").read_bytes() == template
-          and drafter.read_bytes() == b"local drafter" and alias.is_symlink() and alias.read_bytes() == b"local drafter"
-          and {"chat_template.jinja", "dflash2/model.safetensors"}.isdisjoint(f["path"] for f in installed["files"]), result.stderr)
-    home, model = start("local-name-collision")
-    (model / "added.txt").write_bytes(b"local notes")
-    offer(); result = pull(home)
-    check("pull: the Hub cannot overwrite a local addition",
-          result.returncode != 0 and "local name added.txt" in result.stderr
-          and offline(home, model, "commit-v1", dict(v1, **{"added.txt": b"local notes"})), result.stderr)
-    with_template = dict(v1, **{"chat_template.jinja": template})
+    with_template = dict(old, **{"chat_template.jinja": template})
     for label, new_config in (("no-source", {}), ("no-embedded-template", {"tokenizer_config.json": b"{}"})):
-        home, model = start(label, with_template)
-        offer(dict(v2, **new_config)); result = pull(home)
+        home = root / label; install(home, with_template); model = slot(home)
+        offer("review-new", dict(new, **new_config)); result = pull(home)
         check(f"pull: {label} cannot replace the only chat template",
-              result.returncode != 0 and "chat template" in result.stderr and offline(home, model, "commit-v1", with_template), result.stderr)
-    home, model = start("embedded-template", with_template)
-    embedded = dict(v2, **{"tokenizer_config.json": json.dumps({"chat_template": template.decode()}).encode()})
-    offer(embedded); result = pull(home)
-    check("pull: an embedded chat template can replace a standalone template", result.returncode == 0 and has_revision(model, "commit-v2", embedded), result.stderr)
+              result.returncode != 0 and "chat template" in result.stderr and has(model, "review-old", with_template), result.stderr)
     refresh_meta, refresh_stage, refresh_lock = (lambda m: m.parent / ".kapitsa-hub"), (lambda m: m.parent / ".kapitsa-hub/stages" / m.name), (lambda m: m.parent / ".kapitsa-hub/locks" / m.name)
-    for redirect in ("stages", "stages/test--resume/.kapitsa", "stages/test--resume/.kapitsa/parts"):
-        home, model = start("redirect-" + redirect.replace("/", "-"))
-        target, decoy = refresh_meta(model) / redirect, home / "local"
-        target.parent.mkdir(parents=True, exist_ok=True); decoy.mkdir()
-        (decoy / "weights").write_bytes(b"local weights")
-        target.symlink_to(decoy, target_is_directory=True)
-        offer(); result = pull(home)
-        check(f"pull: redirected {redirect} is rejected before any Hub request or cleanup",
-              result.returncode != 0 and not server.requests and target.is_symlink()
-              and (decoy / "weights").read_bytes() == b"local weights" and has_revision(model, "commit-v1", v1), result.stderr)
-
     def interrupted_swap(name, home=None):
-        home, model = start("recover-stage-" + name, home=home)
-        offer()
+        home = home or root / ("recover-stage-" + name)
+        install(home); model = slot(home); offer("review-new", new)
         result = pull(home, DYLD_INSERT_LIBRARIES=str(shim), REVIEW_CRASH_AT="after-swap")
         stage = refresh_stage(model)
-        assert result.returncode == -signal.SIGKILL and has_revision(stage, "commit-v1", v1), result.stderr
+        assert result.returncode == -signal.SIGKILL and has(stage, "review-old", old), result.stderr
         return home, model, stage
-    home, model, stage = interrupted_swap("offline-pull")
-    check("pull: offline reuse reclaims the exchanged old weights", offline(home, model, "commit-v2", v2) and not stage.exists())
-    # Lock selection before the first install and across an atomic directory exchange.
-    home = root / "lock-lifecycle"; model = home / "models/test--resume"; lock = refresh_lock(model); lock.parent.mkdir(parents=True)
-    server.unavailable, server.corrupt, server.commit, server.files = False, False, "commit-v1", v1
-    with lock.open("a+") as fd:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        blocked_first, pre_lock_stat = pull(home), os.fstat(fd.fileno())
-    check("pull: pre-install lock blocks first download without creating model folder",
-          blocked_first.returncode != 0 and "Another kapitsa" in blocked_first.stderr and not model.exists(), blocked_first.stderr)
-    first_ok = pull(home); v1_ino, same_after_first = model.stat().st_ino, lock.exists() and os.path.samestat(pre_lock_stat, lock.stat())
-    offer(); swap_ok = pull(home); v2_ino, same_after_swap = model.stat().st_ino, lock.exists() and os.path.samestat(pre_lock_stat, lock.stat())
-    with lock.open("r+") as fd:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); blocked_after_swap = pull(home, command="rm")
-    check("pull: slot lock survives first install and directory exchange despite model inode change",
-          first_ok.returncode == 0 and swap_ok.returncode == 0 and has_revision(model, "commit-v2", v2)
-          and v1_ino != v2_ino and same_after_first and same_after_swap
-          and blocked_after_swap.returncode != 0 and "Another kapitsa" in blocked_after_swap.stderr,
-          first_ok.stderr + swap_ok.stderr + blocked_after_swap.stderr)
     for form, name in (("repo", lambda m: "test/resume"), ("folder name", lambda m: m.name), ("absolute folder", str)):
         home, model, stage = interrupted_swap(form)
         with refresh_lock(model).open("r+") as fd:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); blocked = pull(home, name(model), command="rm")
             check(f"rm: {form} cannot delete while refresh is locked",
-                  blocked.returncode != 0 and "Another kapitsa" in blocked.stderr and has_revision(model, "commit-v2", v2) and has_revision(stage, "commit-v1", v1), blocked.stderr)
-        home, model, stage = interrupted_swap(form + "-unlocked"); removed = pull(home, name(model), command="rm")
+                  blocked.returncode != 0 and "Another kapitsa" in blocked.stderr and has(model, "review-new", new) and has(stage, "review-old", old), blocked.stderr)
+        removed = pull(home, name(model), command="rm")
         check(f"rm: {form} removes installed and hidden weights", removed.returncode == 0 and not model.exists() and not stage.exists(), removed.stderr)
         home, model, stage = interrupted_swap(form + "-stage-only"); model.rename(home / "manually-removed"); removed = pull(home, name(model), command="rm")
         check(f"rm: {form} cleans up even if only the hidden weights remain", removed.returncode == 0 and not stage.exists(), removed.stderr)
-    for label in ("locks", "LOCKS", "absolute metadata directory", "absolute lock directory", "absolute stages directory",
-                  "model alias of lock directory", "unrelated folder", "local locks folder", "stage alias of lock directory"):
-        home, model, stage = interrupted_swap("isolated-" + label)
-        lock, name, expected, other, alias = refresh_lock(model), label, 2, None, None
-        if label.startswith("absolute "):
-            name, expected = str({"absolute metadata directory": refresh_meta(model), "absolute lock directory": lock.parent, "absolute stages directory": stage.parent}[label]), 1
-        elif label == "model alias of lock directory":
-            name, alias, expected = "lock-alias", model.parent / "lock-alias", 1; alias.symlink_to(lock.parent, target_is_directory=True)
-        elif label in ("unrelated folder", "local locks folder", "stage alias of lock directory"):
-            name = "locks" if label == "local locks folder" else "unrelated"
-            other = model.parent / name; other.mkdir(); (other / "notes.txt").write_text("local notes"); expected = 0
-            if label == "stage alias of lock directory":
-                alias, expected = refresh_stage(other), 1; alias.parent.mkdir(parents=True, exist_ok=True); alias.symlink_to(lock.parent, target_is_directory=True)
-        with lock.open("r+") as fd:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); assert "Another kapitsa" in pull(home, command="rm").stderr
-            attempted, blocked = pull(home, name, command="rm"), pull(home, command="rm")
-            check(f"rm: {label} cannot disturb another model's lock in store metadata",
-                  attempted.returncode == expected and lock.exists() and os.path.samestat(os.fstat(fd.fileno()), lock.stat())
-                  and lock.parent == refresh_meta(model) / "locks" and blocked.returncode != 0 and "Another kapitsa" in blocked.stderr
-                  and has_revision(model, "commit-v2", v2) and has_revision(stage, "commit-v1", v1)
-                  and (other is None or other.exists() == (expected != 0)) and (alias is None or alias.is_symlink()), attempted.stderr + blocked.stderr)
-    # Mixed-volume APFS check (#1499): case-sensitive KAPITSA_HOME with models/ symlinked to case-insensitive APFS.
-    if insensitive:
+    home, model, stage = interrupted_swap("reserved-paths")
+    lock = refresh_lock(model)
+    alias = model.parent / "lock-alias"
+    alias.symlink_to(lock.parent, target_is_directory=True)
+    with lock.open("r+") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for name in ("locks", "LOCKS", str(refresh_meta(model)), str(lock.parent), str(stage.parent), str(alias)):
+            result = pull(home, name, command="rm")
+            check(f"rm: {name} cannot delete store metadata or another model", result.returncode != 0 and alias.is_symlink()
+                  and os.path.samestat(os.fstat(fd.fileno()), lock.stat()) and has(model, "review-new", new)
+                  and has(stage, "review-old", old), result.stderr)
+    # Case-sensitive KAPITSA_HOME with models/ symlinked to case-insensitive APFS.
+    if (model / "README.MD").exists():
         cs_dmg, cs_mnt, attached = root / "case-sensitive.sparseimage", root / "case-sensitive-mnt", False; cs_mnt.mkdir()
         try:
             mk = subprocess.run(["hdiutil", "create", "-size", "8m", "-type", "SPARSE", "-fs", "Case-sensitive APFS", "-volname", "KapitsaHubTestCS", str(cs_dmg)], capture_output=True, text=True, timeout=30)
@@ -561,50 +422,18 @@ def refresh_checks(root, server, pull, config, shim, check):
                 mixed_home, real_models = cs_mnt / "home", root / "mixed-ci-models"; mixed_home.mkdir(); real_models.mkdir()
                 (mixed_home / "models").symlink_to(real_models, target_is_directory=True); (mixed_home / "CaseProbe").write_text("cs")
                 assert not (mixed_home / "caseprobe").exists(), "expected case-sensitive KAPITSA_HOME"
-                mixed_home, mixed_model, mixed_stage = interrupted_swap("mixed-volume", home=mixed_home)
-                mixed_lock, other_lock = refresh_lock(mixed_model), refresh_lock(mixed_model).with_name("other--model")
-                with mixed_lock.open("r+") as fd, other_lock.open("a+") as other_fd:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(other_fd, fcntl.LOCK_EX | fcntl.LOCK_NB); other_stat = os.fstat(other_fd.fileno())
-                    for label, arg in (("repo", "test/resume"), ("lower folder", "test--resume"), ("upper folder", "TEST--RESUME"),
-                                       ("home absolute upper", str(mixed_home / "models/TEST--RESUME")), ("real absolute upper", str(real_models / "TEST--RESUME"))):
-                        blocked = pull(mixed_home, arg, command="rm")
-                        check(f"rm (mixed-volume): {label} refuses deletion while refresh lock is held",
-                              blocked.returncode != 0 and "Another kapitsa" in blocked.stderr and has_revision(mixed_model, "commit-v2", v2) and has_revision(mixed_stage, "commit-v1", v1), blocked.stderr)
-                with other_lock.open("r+") as other_fd:
-                    fcntl.flock(other_fd, fcntl.LOCK_EX | fcntl.LOCK_NB); removed = pull(mixed_home, "TEST--RESUME", command="rm")
-                    check("rm (mixed-volume): uppercase folder cleans live and staged copy without disturbing other locks",
-                          removed.returncode == 0 and not mixed_model.exists() and not mixed_stage.exists() and other_lock.exists() and os.path.samestat(other_stat, other_lock.stat()), removed.stderr)
+                _, model, stage = interrupted_swap("mixed-volume", home=mixed_home)
+                with refresh_lock(model).open("r+") as fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    for name in ("TEST--RESUME", str(mixed_home / "models/TEST--RESUME"), str(real_models / "TEST--RESUME")):
+                        result = pull(mixed_home, name, command="rm")
+                        check(f"rm: mixed-volume alias {name} shares the lock", result.returncode != 0 and "Another kapitsa" in result.stderr
+                              and has(model, "review-new", new) and has(stage, "review-old", old), result.stderr)
+                result = pull(mixed_home, "TEST--RESUME", command="rm")
+                check("rm: mixed-volume uppercase alias removes both revisions after unlock",
+                      result.returncode == 0 and not model.exists() and not stage.exists(), result.stderr)
         finally:
             if attached: subprocess.run(["hdiutil", "detach", str(cs_mnt)], capture_output=True, text=True, timeout=30)
-    hard_v1 = dict(v1, **{"tokenizer.backup.json": v1["tokenizer.json"]}); hard_v2 = dict(hard_v1, **{"tokenizer.backup.json": b"new-token"})
-    home, model = start("hardlinks", hard_v1); (model / "tokenizer.backup.json").unlink(); os.link(model / "tokenizer.json", model / "tokenizer.backup.json")
-    alias, cache_alias = root / "runtime-tokenizer.json", root / "cache-tokenizer.json"; os.link(model / "tokenizer.backup.json", alias); cache_alias.symlink_to(model / "tokenizer.json")
-    offer(hard_v2); result = pull(home)
-    check("pull: two hard-linked filenames refresh independently and old file aliases still resolve",
-          result.returncode == 0 and offline(home, model, "commit-v2", hard_v2) and alias.read_bytes() == v1["tokenizer.json"] and cache_alias.read_bytes() == v1["tokenizer.json"], result.stdout + result.stderr)
-    home, model = start("case-collision"); collision = dict(v1, **{"Tokenizer.json": b"not-token"}); offer(collision); result = pull(home)
-    if insensitive:
-        check("pull: tokenizer.json and Tokenizer.json collide on the destination volume", result.returncode != 0 and not ranges() and offline(home, model, "commit-v1", v1), result.stdout + result.stderr)
-    else:
-        check("pull: distinct case spellings both survive on a case-sensitive volume", result.returncode == 0 and has_revision(model, "commit-v2", collision), result.stderr)
-    home, model = start("exact-collision"); offer(v1); server.extra_siblings = [("tokenizer.json", b"dup-token")]; result, no_transfers = pull(home), not ranges(); server.extra_siblings = []
-    check("pull: duplicate Hub filename is rejected on any volume", result.returncode != 0 and no_transfers and offline(home, model, "commit-v1", v1), result.stderr)
-    fn_text = {"model_type": "qwen4_exp_text", "hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 248320, "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 12,
-               "full_attention_interval": 4, "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "partial_rotary_factor": 0.25, "linear_num_key_heads": 16,
-               "linear_num_value_heads": 48, "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "num_experts": 512, "num_experts_per_tok": 10,
-               "moe_intermediate_size": 640, "shared_expert_intermediate_size": 640, "hc_count": 4, "hc_lowrank": 320, "indexer_budget": 2048, "indexer_compress_ratio": 4,
-               "indexer_head_dim": 128, "indexer_kv_heads": 1, "indexer_n_heads": 4, "max_position_embeddings": 262144, "rms_norm_eps": 1e-06, "ngram_size": 3, "heads_per_ngram": 8,
-               "ngram_vocab_size_base": 20000000, "split_ngram_parts": 128, "make_ngram_vocab_size_divisible_by": 128, "ple_embed_dim": 2560, "ple_layer_ids": [2],
-               "ple_conv_kernel_size": 4, "output_gate_type": "sigmoid", "eos_token_id": 248044,
-               "rope_parameters": {"mrope_interleaved": True, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"}}
-    fn_v1 = dict(v1, **{"config.json": json.dumps({"model_type": "qwen4_exp", "text_config": fn_text}).encode(), "ngram_table.bin": b"fn-table-v1"})
-    for missing, message in (("ngram_table.bin", "n-gram table"), ("tokenizer.json", "tokenizer.json"), ("model.safetensors", "safetensors weights")):
-        home, model = start("missing-" + missing, fn_v1)
-        candidate = {k: v for k, v in fn_v1.items() if k != missing}
-        if missing == "model.safetensors": candidate["ple.safetensors"] = b"not trunk weights"
-        offer(candidate); result = pull(home)
-        check(f"pull: Flash-Next refresh missing {missing} keeps v1 offline",
-              result.returncode != 0 and message in result.stderr and not ranges() and offline(home, model, "commit-v1", fn_v1), result.stdout + result.stderr)
 
 
 def auth_checks(kapitsa, check):

@@ -1299,18 +1299,14 @@ bool plan_has_model(const std::string& dir) {
   return false;
 }
 
-static bool manifest_matches_unpinned_repo(const std::string& manifest_json, const std::string& expected_repo) {
-  if (expected_repo.empty()) return false;
-  const json m = json::parse(manifest_json, nullptr, false);
-  if (m.is_discarded() || !m.is_object() || m.contains("gguf") || m.contains("variant")) return false;
+static bool manifest_matches_repo(const json& m, const ModelRef& ref) {
+  if (!m.is_object() || m.contains("gguf") || m.contains("variant")) return false;
   const auto repo = m.find("repo"), rev = m.find("revision"), commit = m.find("commit"), files = m.find("files");
-  if (repo == m.end() || !repo->is_string() || rev == m.end() || !rev->is_string() ||
-      commit == m.end() || !commit->is_string() || files == m.end() || !files->is_array()) return false;
-  const std::string& got = repo->get_ref<const std::string&>();
-  if (got.size() != expected_repo.size() || rev->get_ref<const std::string&>() != "main" ||
-      commit->get_ref<const std::string&>().empty()) return false;
-  for (size_t i = 0; i < got.size(); ++i)
-    if (std::tolower(static_cast<unsigned char>(got[i])) != std::tolower(static_cast<unsigned char>(expected_repo[i]))) return false;
+  if (repo == m.end() || !repo->is_string() || rev == m.end() || !rev->is_string() || files == m.end() || !files->is_array()) return false;
+  if (ref.revision.empty() && (commit == m.end() || !commit->is_string() || commit->get_ref<const std::string&>().empty())) return false;
+  const auto& got = repo->get_ref<const std::string&>();
+  if (got.size() != ref.repo.size() || strcasecmp(got.c_str(), ref.repo.c_str()) != 0 ||
+      *rev != (ref.revision.empty() ? "main" : ref.revision)) return false;
   for (const auto& f : *files)
     if (!f.is_object() || !f.contains("path") || !f["path"].is_string() || f["path"].get_ref<const std::string&>().empty()) return false;
   return true;
@@ -1320,7 +1316,7 @@ bool is_current(const ModelRef& ref) {
   if (ref.kind == ModelRef::kLocal) return true;
   if (!is_complete(ref.dir)) return false;
   if (ref.kind == ModelRef::kRepo)
-    return !ref.revision.empty() || manifest_matches_unpinned_repo(read_text(manifest_path(ref.dir)), ref.repo);
+    return !ref.revision.empty() || manifest_matches_repo(json::parse(read_text(manifest_path(ref.dir)), nullptr, false), ref);
   // a catalog model: the files of the revisions this Kapitsa pins (a newer Kapitsa may pin newer ones)
   try {
     const json m = json::parse(read_text(manifest_path(ref.dir)));
@@ -1373,15 +1369,27 @@ void check_refresh_required(const Listing& listing, const json& config) {
   if (missing) throw Error(listing.repo + " at " + listing.commit + " has no " + missing + ".");
 }
 
+constexpr char kWeightIndex[] = "model.safetensors.index.json";
+
+void check_previous_shards(const Listing& listing, const json& installed) {
+  if (installed.is_null()) return;
+  static const std::regex shard(R"((.+-)?[0-9]+-of-[0-9]+\.safetensors)");
+  for (const auto& file : installed["files"]) {
+    const auto& name = file["path"].get_ref<const std::string&>();
+    if (name != kWeightIndex && !std::regex_match(name, shard)) continue;
+    const auto* remote = listing.find(name);
+    if (!remote || !remote->size) throw Error(listing.repo + " at " + listing.commit + " is missing " + name + ".");
+  }
+}
+
 void check_refresh_index(const Listing& listing, const std::string& stage) {
-  const char* name = "model.safetensors.index.json";
-  if (!listing.find(name)) return;
-  const auto index = json::parse(read_text(stage + "/" + name), nullptr, false);
+  if (!listing.find(kWeightIndex)) return;
+  const auto index = json::parse(read_text(stage + "/" + kWeightIndex), nullptr, false);
   const auto weights = index.is_object() ? index.find("weight_map") : index.end();
-  if (weights == index.end() || !weights->is_object() || weights->empty()) throw Error(std::string("Invalid ") + name);
+  if (weights == index.end() || !weights->is_object() || weights->empty()) throw Error(std::string("Invalid ") + kWeightIndex);
   for (const auto& file : *weights) {
     const auto* f = file.is_string() ? listing.find(file.get_ref<const std::string&>()) : nullptr;
-    if (!f || !trunk_weight(*f)) throw Error(std::string(name) + " references a missing or invalid weight shard: " + file.dump());
+    if (!f || !trunk_weight(*f)) throw Error(std::string(kWeightIndex) + " references a missing or invalid weight shard: " + file.dump());
   }
 }
 
@@ -1430,24 +1438,28 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
     if (!is_dir(d) && !file_size(d, sz)) throw Error("--from " + d + ": no such folder or file.");
   }
   SignalGuard sig;
-  const bool unpinned = ref.kind == ModelRef::kRepo && ref.revision.empty();
+  const bool repo = ref.kind == ModelRef::kRepo, unpinned = repo && ref.revision.empty();
   FolderLock lock(ref.dir, true);
   struct stat model_stat;
   const bool exists = lstat(ref.dir.c_str(), &model_stat) == 0;
-  if (unpinned && exists && !S_ISDIR(model_stat.st_mode)) throw Error("Not a model directory: " + tilde(ref.dir));
+  if (repo && exists && !S_ISDIR(model_stat.st_mode)) throw Error("Not a model directory: " + tilde(ref.dir));
   const bool adopt = exists && !is_dir(ref.dir + "/.kapitsa");
   const bool complete = is_complete(ref.dir);
-  if (!unpinned && is_current(ref)) { lock.handoff(opt.revision_lock); return ref.dir; }
+  const std::string stage = repo ? refresh_stage(ref.dir) : "", marker = stage + "/.kapitsa/refresh-commit";
+  if (repo && stage.empty()) throw Error("Not a model store slot: " + tilde(ref.dir));
+  if (!unpinned && is_current(ref)) {
+    if (repo) clear_stage(stage);
+    lock.handoff(opt.revision_lock);
+    return ref.dir;
+  }
   json old_manifest;
   struct stat manifest_stat;
-  if (unpinned && (lstat(manifest_path(ref.dir).c_str(), &manifest_stat) == 0 || errno != ENOENT)) {
-    const std::string text = read_text(manifest_path(ref.dir));
-    if (!manifest_matches_unpinned_repo(text, ref.repo))
-      throw Error("Refusing to replace " + tilde(ref.dir) + ": its manifest does not identify an unpinned download of " + ref.repo + ".");
-    old_manifest = json::parse(text);
+  if (repo && (lstat(manifest_path(ref.dir).c_str(), &manifest_stat) == 0 || errno != ENOENT)) {
+    old_manifest = json::parse(read_text(manifest_path(ref.dir)), nullptr, false);
+    if (!manifest_matches_repo(old_manifest, ref))
+      throw Error("Refusing to replace " + tilde(ref.dir) + ": its manifest does not identify a download of " + ref.name + ".");
   }
-  const std::string stage = unpinned ? refresh_stage(ref.dir) : "", marker = stage + "/.kapitsa/refresh-commit";
-  if (unpinned && read_text(marker).empty()) clear_stage(stage);  // verified owned stage; may hold exchanged old copy
+  if (repo && read_text(marker).empty()) clear_stage(stage);  // verified owned stage; may hold exchanged old copy
   bool refreshing = false;
   try {
   HubAuth auth;
@@ -1463,7 +1475,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   else if (opt.progress && !gguf) fprintf(stderr, "Fetching the file list of %s from %s...\n", ref.name.c_str(), endpoint_host().c_str());
 
   const Listing main = gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
-  refreshing = unpinned && exists;
+  refreshing = repo && exists;
   if (refreshing && complete && old_manifest.value("commit", json()) == main.commit) {
     clear_stage(stage); lock.handoff(opt.revision_lock); return ref.dir;
   }
@@ -1471,6 +1483,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   if (ref.kind == ModelRef::kRepo) {
     const json config = check_supported(api, auth, main);
     if (refreshing) {
+      if (unpinned) check_previous_shards(main, old_manifest);
       check_refresh_required(main, config);
       if (read_text(marker) != main.commit) {
         clear_stage(stage);
@@ -1879,7 +1892,9 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
     *opt.revision_lock = std::move(rev);
     return dir.string();
   }
-  if (!(ref.kind == ModelRef::kRepo && ref.revision.empty()) && is_current(ref)) {
+  const bool repo = ref.kind == ModelRef::kRepo;
+  if ((!repo || !ref.revision.empty()) && is_current(ref) &&
+      (!repo || opt.revision_lock || !is_dir(refresh_stage(ref.dir)))) {
     if (!opt.revision_lock) return ref.dir;
     RevisionLock rev = lock_revision(ref.dir);
     if (is_current(ref)) {
