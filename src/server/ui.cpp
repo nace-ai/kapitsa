@@ -177,7 +177,7 @@ void home(const std::string& version) {
                   {"kapitsa serve --model 27b", "start that one (downloaded the first time)"},
                   {"kapitsa claude", "Claude Code on it, in one command"}},
               4, W);
-  paragraph(o, "Chat at http://127.0.0.1:8000  " + std::string(kDot) + "  OpenAI and Anthropic APIs at /v1", 4, W, dim);
+  paragraph(o, "Chat at http://127.0.0.1:8001  " + std::string(kDot) + "  OpenAI and Anthropic APIs at /v1", 4, W, dim);
   o.push_back("");
 
   // models: alias, name, size, marks, purpose

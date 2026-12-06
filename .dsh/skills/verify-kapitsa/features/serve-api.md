@@ -17,7 +17,7 @@ it unchanged. It prints `Ready:` once loaded. A port already in use is an error.
 
 ## How to get to it (user POV)
 
-`kapitsa serve --model 4b`, then point a client at `http://127.0.0.1:8000/v1`, or open `http://127.0.0.1:8000` in a
+`kapitsa serve --model 4b`, then point a client at `http://127.0.0.1:8001/v1`, or open `http://127.0.0.1:8001` in a
 browser. `kapitsa claude` / `codex` / `opencode` / `pi` start the client wired to it.
 
 ## Driving it with vk

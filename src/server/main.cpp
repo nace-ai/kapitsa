@@ -1,6 +1,6 @@
 // kapitsa: Kapitsa's command line, and its server: OpenAI chat completions and Responses, Anthropic Messages,
 // Ollama chat and generate (streaming, reasoning, tools; the translation is in src/api/), and a chat page at /.
-//   kapitsa serve [--model NAME | org/name[@rev] | DIR] [--model-id ID] [--host 0.0.0.0] [--port 8000]
+//   kapitsa serve [--model NAME | org/name[@rev] | DIR] [--model-id ID] [--host 0.0.0.0] [--port 8001]
 //                 [--private] [--local]
 //                 [--ctx 32768] [--slots N] [--spec N] [--dflash auto|none|<drafter dir>] [--prefill-chunk 2048]
 //                 [--api-key K] [--mem-budget GB] [--image-max-pixels N] [--timing ttft|prefill|both]
@@ -271,8 +271,8 @@ static void print_help() {
   printf("Kapitsa %s: fast local Qwen on Apple silicon.\n\n"
          "  kapitsa serve                 start the best model for this Mac (downloads it the first time)\n"
          "  kapitsa serve --model 27b     start a given model\n\n"
-         "Then open http://127.0.0.1:8000 to chat, or point any OpenAI- or Anthropic-compatible app at\n"
-         "http://127.0.0.1:8000/v1. Or start a coding agent on it in one command:\n\n"
+         "Then open http://127.0.0.1:8001 to chat, or point any OpenAI- or Anthropic-compatible app at\n"
+         "http://127.0.0.1:8001/v1. Or start a coding agent on it in one command:\n\n"
          "  kapitsa claude                Claude Code\n"
          "  kapitsa codex                 Codex\n"
          "  kapitsa opencode              opencode\n"
@@ -313,7 +313,7 @@ static void print_serve_help() {
          "                         it is downloaded, else the best model for this Mac. Downloaded on first use.\n"
          "  --host HOST            listen address (default 0.0.0.0: this Mac and its network; 127.0.0.1: this Mac\n"
          "                         only, like --private)\n"
-         "  --port PORT            default 8000\n"
+         "  --port PORT            default 8001\n"
          "  --private              this Mac only: listen on 127.0.0.1, stay out of sight of Kapitsa on the other Macs\n"
          "                         and never send them requests. By default the server is visible on the network\n"
          "                         (Bonjour), with no password: kapitsa cluster on any Mac lists it\n"
@@ -436,7 +436,7 @@ std::string ni::port_problem(const std::string& host, int port) {
         why = "Port " + p + " is already in use (another kapitsa or another server). Stop it, or pass --port " +
               std::to_string(port + 1) + ".";
       else if (errno == EACCES)
-        why = "Not allowed to listen on port " + p + ". Pass a port above 1024, e.g. --port 8000.";
+        why = "Not allowed to listen on port " + p + ". Pass a port above 1024, e.g. --port 8001.";
       else if (errno == EADDRNOTAVAIL)
         why = "--host " + host + " is not an address of this Mac.";
       else

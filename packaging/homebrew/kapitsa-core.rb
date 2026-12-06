@@ -39,7 +39,7 @@ class Kapitsa < Formula
     <<~EOS
       Start the best model for this Mac (the first run downloads it):
         kapitsa serve
-      Then open http://127.0.0.1:8000 to chat, or point any OpenAI-compatible client at it.
+      Then open http://127.0.0.1:8001 to chat, or point any OpenAI-compatible client at it.
       Models are stored in ~/.cache/kapitsa/models (KAPITSA_HOME moves them).
     EOS
   end

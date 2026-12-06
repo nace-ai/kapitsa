@@ -18,7 +18,7 @@ struct Options {
   EngineOptions engine;
   std::string model;                   // a catalog name, a folder or a GGUF file; "" picks the best for this Mac
   std::string host;                    // "": every address, or 127.0.0.1 with private
-  int port = 8000;
+  int port = 8001;
   int context = 0;                     // 0 none asked (default_context), kContextMax, or tokens
   std::string api_key;
   std::string profile;                 // "", fast or precise (KAPITSA_PROFILE)

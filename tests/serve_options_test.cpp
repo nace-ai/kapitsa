@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
               none["dflash"] == d.dflash && none["suppress_tokens"] == d.suppress_tokens &&
               none["disk_cache"] == d.disk_cache && none["loops"] == d.loops,
           "engine defaults untouched");
-    CHECK(none["port"] == 8000 && none["timing"] == "both" && none["idle_unload_min"] == -1 &&
+    CHECK(none["port"] == 8001 && none["timing"] == "both" && none["idle_unload_min"] == -1 &&
               none["splash_kflash"] == "auto" && none["context"] == 0,
           "serve defaults");
   }

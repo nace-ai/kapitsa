@@ -17,7 +17,7 @@ kapitsa serve --model 35b
 
 3. Click **Add a Chat Provider...**. This opens the "Add a Model Provider" dialog.
 
-4. Select **Locally Hosted**. Enter port `8000` and a description (e.g. "Kapitsa"). Click **Add**.
+4. Select **Locally Hosted**. Enter port `8001` and a description (e.g. "Kapitsa"). Click **Add**.
 
 Kapitsa appears in the Chat section as "Kapitsa" with a "localhost" label. The dialog asks for a port only.
 
@@ -57,7 +57,7 @@ kapitsa opencode --model 35b
 ## Verify the server
 
 ```bash
-curl http://127.0.0.1:8000/v1/models
+curl http://127.0.0.1:8001/v1/models
 ```
 
 This returns the loaded model. If **Chat → Kapitsa** in Xcode's conversation menu lists models, Xcode reached the server.

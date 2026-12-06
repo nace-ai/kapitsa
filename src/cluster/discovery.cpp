@@ -639,7 +639,7 @@ struct Browser::Impl {
 Browser::Browser(const std::string& type) : impl_(std::make_shared<Impl>()) {
   impl_->type = type;
   for (const std::string& p : named_peers()) {  // read as Bonjour's are, under a name Bonjour never gives ("@...")
-    std::string host = p, port = "8000";
+    std::string host = p, port = "8001";
     if (const size_t c = p.rfind(':'); c != std::string::npos && p.find(':') == c) host = p.substr(0, c), port = p.substr(c + 1);
     addrinfo hints{}, *res = nullptr;
     hints.ai_family = AF_INET;

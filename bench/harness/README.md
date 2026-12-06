@@ -583,7 +583,7 @@ agent-session table per model), `compare_table.csv` and `compare_table_agent.csv
 `bench.py` runs against any server that is already up and takes the GPU lock itself:
 
 ```bash
-python3 bench.py --base-url http://127.0.0.1:8000/v1 --model qwen3.6-35b-a3b --label my-run --pid <server pid>
+python3 bench.py --base-url http://127.0.0.1:8001/v1 --model qwen3.6-35b-a3b --label my-run --pid <server pid>
 ```
 
 `--pid` measures that process tree's memory; `--decode-runs`, `--sizes`, `--skip decode,greedy,prefill,tools` and
@@ -594,7 +594,7 @@ the sampling flags change the run (`--help`). Wrap your own server's whole lifet
 `agent_replay.py` replays the agent session alone against a running server (it takes the GPU lock the same way):
 
 ```bash
-python3 agent_replay.py --base-url http://127.0.0.1:8000/v1 --model qwen3.6-35b-a3b --label my-run
+python3 agent_replay.py --base-url http://127.0.0.1:8001/v1 --model qwen3.6-35b-a3b --label my-run
 ```
 
 ## Files

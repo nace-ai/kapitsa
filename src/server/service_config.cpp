@@ -149,7 +149,7 @@ Options parse_options(const json& j, Source source) {
   o.splash_kflash = r.text("splash_kflash", "auto");
   o.check_only = r.flag("check");
   o.host = r.text("host");
-  o.port = int(r.whole("port", 8000));
+  o.port = int(r.whole("port", 8001));
   if (o.port < 1 || o.port > 65535) refuse(r.name("port") + " must be 1-65535");
   o.profile = r.text("profile");
   if (r.has("profile") && o.profile != "fast" && o.profile != "precise")

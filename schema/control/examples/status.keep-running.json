@@ -8,7 +8,7 @@
   "started_at": "2026-11-09T18:40:00Z",
   "lifecycle": "keep_running",
   "state": "loading",
-  "api_url": "http://127.0.0.1:8000",
+  "api_url": "http://127.0.0.1:8001",
   "model": null,
   "config": {
     "model": "35b",

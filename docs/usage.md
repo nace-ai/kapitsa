@@ -7,7 +7,7 @@ from source, [CONTRIBUTING.md](../CONTRIBUTING.md); for how the engine works, [a
 
 | Command | What it does |
 | --- | --- |
-| `kapitsa serve [--model M] [options]` | Starts the server: the chat page at `http://127.0.0.1:8000`, the APIs under `/v1`, visible to Kapitsa on the other Macs of the network ([Several Macs](#several-macs)). Without `--model`, a terminal asks which model ([Which model](#which-model)); elsewhere it is the model picked last if it is downloaded, else the best model for this Mac ([Server options](#server-options)). |
+| `kapitsa serve [--model M] [options]` | Starts the server: the chat page at `http://127.0.0.1:8001`, the APIs under `/v1`, visible to Kapitsa on the other Macs of the network ([Several Macs](#several-macs)). Without `--model`, a terminal asks which model ([Which model](#which-model)); elsewhere it is the model picked last if it is downloaded, else the best model for this Mac ([Server options](#server-options)). |
 | `kapitsa cluster [--json] [--watch]` | The Macs on this network that run Kapitsa: the model each serves, how, how fast, and the link to it ([Several Macs](#several-macs)). `kapitsa macs` is the same. |
 | `kapitsa claude`, `kapitsa codex`, `kapitsa opencode`, `kapitsa pi`, `kapitsa hermes`, `kapitsa aider`, `kapitsa goose`, `kapitsa copilot` | Starts that coding agent on Kapitsa ([Coding agents](#coding-agents)). |
 | `kapitsa pull M... [--from DIR]...` | Downloads models without starting them. `--dry-run [--json]` shows what `M` resolves to and downloads nothing. |
@@ -460,7 +460,7 @@ loaded: the server sends its requests there ([Several Macs](#several-macs)). In 
 | --- | --- | --- |
 | `--model MODEL` | asked in a terminal; else the model picked last if downloaded, else the best for this Mac | A name, `name:variant`, `org/name[@revision]`, a folder or a `.gguf` file ([Models and downloads](#models-and-downloads)). |
 | `--host HOST` | `0.0.0.0` | Listen address: every address, this Mac's and its network's ([API keys and network access](#api-keys-and-network-access)). `127.0.0.1` keeps the server to this Mac, as `--private` does. |
-| `--port PORT` | `8000` | Listen port. A port in use is an error, on any address. |
+| `--port PORT` | `8001` | Listen port (earlier versions listened on `8000`: pass `--port 8000` to keep it). A port in use is an error, on any address. |
 | `--private` | off | This Mac only: listen on `127.0.0.1`, stay out of sight of Kapitsa on the other Macs and never send them requests ([Several Macs](#several-macs)). |
 | `--local` | off | Run the model on this Mac even when another Mac on the network runs it whole ([Several Macs](#several-macs)). |
 | `--api-key KEY` | none | Require `Authorization: Bearer KEY` or `x-api-key: KEY`. |
@@ -588,7 +588,7 @@ hundred MB (the table's turn 2).
 
 ## APIs
 
-OpenAI clients use the base URL `http://127.0.0.1:8000/v1`, Anthropic clients `http://127.0.0.1:8000`.
+OpenAI clients use the base URL `http://127.0.0.1:8001/v1`, Anthropic clients `http://127.0.0.1:8001`.
 
 | Endpoint | What it is |
 | --- | --- |
@@ -632,9 +632,9 @@ part being read `(processed - cache) / (total - cache)`. It is off by default an
 not streamed.
 
 ```bash
-curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "qwen3.5-4b",
+curl http://127.0.0.1:8001/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "qwen3.5-4b",
   "messages": [{"role": "user", "content": "Explain speculative decoding in two sentences."}], "stream": true}'
-curl http://127.0.0.1:8000/v1/messages -H 'Content-Type: application/json' -d '{"model": "qwen3.5-4b",
+curl http://127.0.0.1:8001/v1/messages -H 'Content-Type: application/json' -d '{"model": "qwen3.5-4b",
   "max_tokens": 1024, "messages": [{"role": "user", "content": "Write a haiku about unified memory."}]}'
 ```
 
@@ -651,7 +651,7 @@ MAFDET's ([TheLastOxygen/mafdet](https://github.com/TheLastOxygen/mafdet), on ll
 recurrent layers cannot be cut back to any token, so Kapitsa keeps a checkpoint at the start of the user's turn instead.
 
 ```bash
-curl http://127.0.0.1:8000/v1/draft -H 'Content-Type: application/json' -d '{"model": "qwen3.5-4b",
+curl http://127.0.0.1:8001/v1/draft -H 'Content-Type: application/json' -d '{"model": "qwen3.5-4b",
   "after": "<the text of the last assistant reply>", "text": "<a 2,000-token paste, and the question typed under it>"}'
 {"status":"prefilled","prompt_tokens":5255,"cached_tokens":3186,"prefilled_tokens":2068,"ms":2545.2}
 ```
@@ -968,7 +968,7 @@ Bonjour lists but that does not answer is shown as `not answering`. `--json` giv
 up to date until Ctrl+C.
 
 Many office and campus Wi-Fi networks do not pass Bonjour between computers: there `kapitsa cluster` shows no other Mac
-although the Macs reach each other. Name the other Macs' servers by address instead: `--peer 10.10.50.111` (port 8000
+although the Macs reach each other. Name the other Macs' servers by address instead: `--peer 10.10.50.111` (port 8001
 unless given, `HOST:PORT` otherwise) on `kapitsa serve` or `kapitsa cluster`, `KAPITSA_PEERS=host[:port],...` for any
 command (`kapitsa claude` too), or one per line in `~/.cache/kapitsa/peers`. Those servers are read as the Macs Bonjour
 finds, so routing and pairing work the same; a server found both ways counts once.
@@ -993,7 +993,7 @@ kapitsa goose run --text "add logging"        # Goose by Block
 ```
 
 Each command checks that the agent is installed (else it says how to install it). If Kapitsa is serving on `127.0.0.1:P`
-(`--port P`, default 8000), the agent uses that server, its model and its context (a `--model` naming another model is
+(`--port P`, default 8001), the agent uses that server, its model and its context (a `--model` naming another model is
 an error). Otherwise the command downloads the model if needed, starts `kapitsa serve` with serve's default context
 ([Context](#context): the model's limit, less where memory is tight; `--context N` sets it), logging to
 `~/.cache/kapitsa/logs/serve-P.log`, and stops it when the agent exits or the command is killed.
@@ -1340,7 +1340,7 @@ or Homebrew install needs no clone; it needs macOS Python 3.
 
 ## Running in the background
 
-Homebrew arrives with the first release. `brew services start kapitsa` then runs `kapitsa serve` (on `127.0.0.1:8000`)
+Homebrew arrives with the first release. `brew services start kapitsa` then runs `kapitsa serve` (on `127.0.0.1:8001`)
 in the background and at each login, restarting it after an error or when it is killed (from Activity Monitor too);
 `brew services stop kapitsa` stops it, or `sudo brew services stop kapitsa` if you started the service as root (a
 launchd job in `/Library/LaunchDaemons`). It serves the model last picked in a terminal when that one is downloaded

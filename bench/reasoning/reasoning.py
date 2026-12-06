@@ -609,7 +609,7 @@ def main(argv=None):
     r = sub.add_parser("run", help="run a set against a server")
     r.add_argument("--set", choices=sorted(SETS), help="the problem set (or --problems)")
     r.add_argument("--problems", help="a JSONL file of {id, problem, answer} instead of a named set")
-    r.add_argument("--base", default="http://127.0.0.1:8000/v1", help="the server's OpenAI base URL")
+    r.add_argument("--base", default="http://127.0.0.1:8001/v1", help="the server's OpenAI base URL")
     r.add_argument("--model", help="the request's model field (default: the server's first model)")
     r.add_argument("--label", help="what the report calls this run (default: the model)")
     r.add_argument("--samples", type=int, help="samples per problem (default: the set's)")

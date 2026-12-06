@@ -9,7 +9,7 @@
 namespace ni::api {
 
 struct AgentServer {
-  std::string base_url;  // http://127.0.0.1:8000
+  std::string base_url;  // http://127.0.0.1:8001
   std::string model;     // the model id the server reports
   int context = 0;       // its context window (tokens)
   std::string api_key;   // the server's --api-key, or "" (the clients still need some key)

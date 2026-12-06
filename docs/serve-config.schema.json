@@ -32,7 +32,7 @@
     "splash_kflash": {"enum": ["auto", "on", "off"], "default": "auto"},
     "check": {"type": "boolean", "description": "with engine splash: show what would run, start nothing"},
     "host": {"type": "string", "description": "listen address; default 0.0.0.0, or 127.0.0.1 with private"},
-    "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 8000},
+    "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 8001},
     "profile": {"enum": ["precise", "fast"]},
     "private": {"type": "boolean"},
     "local": {"type": "boolean"},

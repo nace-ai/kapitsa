@@ -45,12 +45,12 @@ const char* kHelp =
     "                [-- agent arguments]\n\n"
     "Agents: claude, codex, opencode, pi, hermes, aider, goose, copilot\n\n"
     "Starts a coding agent on Kapitsa. If Kapitsa is already serving on 127.0.0.1:P (default\n"
-    "8000), the agent uses that server; otherwise one is started for it (downloading the model the first time) with\n"
+    "8001), the agent uses that server; otherwise one is started for it (downloading the model the first time) with\n"
     "the model's own context (less where this Mac's memory is tight), and stopped when the agent exits. Its log is in\n"
     "%s/logs/serve-P.log.\n\n"
     "  --model M     the model to start (35b, 27b, 4b ...; kapitsa --help). Default: asked in a terminal; else the\n"
     "                model picked last if it is downloaded, else the best for this Mac\n"
-    "  --port P      the server's port (default 8000)\n"
+    "  --port P      the server's port (default 8001)\n"
     "  --context N   its context: tokens, k or m of them (128k, 1m), or max, the model's limit (default: the model's limit, or\n"
     "                the most that keeps the draft model where memory is tight; --ctx N works too)\n"
     "  --loops N     Dory: loops per token, 1-4, when the agent asks for none (default 2; 4 is slower and more\n"
@@ -182,7 +182,7 @@ std::string brew_service_stop(int port) {
       catch (const std::exception&) { continue; }  // a broken file must not prevent attaching to a running server
     } else args.erase(args.begin(), args.begin() + 2);
     // An explicit command line bypasses the file, just as serve does. The last --port wins.
-    int p = 8000;
+    int p = 8001;
     for (size_t i = 0; i + 1 < args.size(); ++i) {
       if (args[i] != "--port") continue;
       char* end = nullptr;
@@ -360,7 +360,7 @@ std::string find_in_path(const std::string& name) {
 int launch_agent(const std::string& name, int argc, char** argv, int first) {
   const std::string help = "kapitsa " + name + " --help";
   std::string model, key;
-  int port = 8000, ctx = 0, loops = 0;
+  int port = 8001, ctx = 0, loops = 0;
   bool yes = false;
   std::vector<std::string> args;
   for (int i = first; i < argc; ++i) {
