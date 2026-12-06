@@ -726,6 +726,8 @@ void NemotronH::ane_build() {
 
 bool NemotronH::ane_splits(int T) const { return ane_ && T > kMaxRows && ane_->splits(T); }
 
+bool NemotronH::ane_split_on() const { return ane_ && !ane_->retired(); }
+
 bool NemotronH::iq2_experts() const {
   for (const NhLayer& L : layers_)
     if (L.kind == 'E' && L.up_e.fmt == NhFmt::IQ2) return true;
@@ -1597,6 +1599,31 @@ bool NemotronH::copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) {
     }
   }
   return true;
+}
+
+std::string NemotronH::disk_format() const {
+  const std::string kinds(cfg_.kind.begin(), cfg_.kind.end());
+  char b[256];
+  snprintf(b, sizeof b,
+           "nemotron_h %s; attention: K, V f16 [%d][cap][%d]; Mamba-2: conv f32 [4][%d], state f32 [%d][%d][%d]",
+           kinds.c_str(), cfg_.hkv, cfg_.hd * 2, cfg_.conv_ch(), cfg_.n_head, cfg_.head_dim, cfg_.d_state);
+  return b;
+}
+
+void NemotronH::disk_rows(const Seq& s, bool mtp, std::vector<KvRows>& out) const {
+  (void)mtp;
+  const size_t row = size_t(cfg_.hd) * 2;
+  for (int i = 0; i < cfg_.layers; ++i)
+    if (cfg_.kind[size_t(i)] == 'A') {
+      out.push_back({s.kc[size_t(i)], cfg_.hkv, row});
+      out.push_back({s.vc[size_t(i)], cfg_.hkv, row});
+    }
+}
+
+void NemotronH::disk_state(const Seq& s, const Checkpoint* c, std::vector<Buffer>& out) const {
+  for (int i = 0; i < cfg_.layers; ++i)
+    if (cfg_.kind[size_t(i)] == 'M')
+      out.push_back(c ? c->conv[size_t(i)] : s.conv[size_t(i)]), out.push_back(c ? c->rec[size_t(i)] : s.rec[size_t(i)]);
 }
 
 // ---- encoders ----
