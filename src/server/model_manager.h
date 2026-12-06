@@ -228,8 +228,10 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
     }
 
     EngineOptions new_opt = base_opt_;
+    hub::RevisionLock rev_lock;
     try {
       hub::PullOptions po;
+      po.revision_lock = &rev_lock;
       new_opt.model_dir = hub::ensure(new_ref, po);
     } catch (const std::exception& e) {
       if (error_out) *error_out = {Error::Code::LoadFailed, e.what()};
@@ -278,6 +280,7 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
       engine_ = load_engine(new_opt);
     } catch (const std::exception& e) {
       if (tui_) ui::loading_end(new_ref.name);
+      rev_lock.release();
       if (error_out) *error_out = {Error::Code::LoadFailed, std::string("Engine initialization failed: ") + e.what()};
       // the old model comes back, so a failed switch (memory, a bad checkpoint) leaves the server serving
       logi("switch to %s failed (%s); reloading %s", new_ref.name.c_str(), e.what(), ref_.name.c_str());
@@ -294,6 +297,7 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
       return nullptr;
     }
     if (tui_) ui::loading_end(new_ref.name);
+    rev_lock.release();
 
     ref_ = new_ref;
     opt_ = new_opt;
@@ -561,6 +565,8 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
   friend class RequestGuard;
 
   static std::shared_ptr<Engine> load_engine(const EngineOptions& opt) {
+    // Hold a shared slot lock while weights, tokenizer, and chat template are read from opt.model_dir.
+    const hub::RevisionLock rev = hub::lock_revision(opt.model_dir);
     // Like the SDK, keep one allocation scope around the entire engine lifetime, including failed construction.
     // Member order destroys the engine (joining its workers) before draining and releasing its Metal buffers.
     struct LoadedEngine {

@@ -913,20 +913,18 @@ bool make_room(const hub::SpaceShort& s) {
   status("");
   raw.restore();
   if (!go) return false;
-  bool any = false;
-  const std::string root = hub::models_dir() + "/";
-  for (const Row& r : rows) {
-    if (!r.sel || r.m.dir.compare(0, root.size(), root) != 0 || r.m.dir.size() <= root.size()) continue;
-    std::error_code ec;
-    std::filesystem::remove_all(r.m.dir, ec);
-    if (ec) {
-      line("  " + warn(kWarn) + " Can't delete " + hub::tilde(r.m.dir) + ": " + ec.message(), stderr);
-      continue;
-    }
-    line("  " + accent(kOk) + " Deleted " + bold(r.m.name) + dim("  " + hub::fmt_bytes(r.frees) + " freed"), stderr);
-    any = true;
-  }
-  return any;
+  std::vector<MakeRoomTarget> targets;
+  targets.reserve(rows.size());
+  for (const Row& r : rows) targets.push_back({r.m.name, r.m.dir, r.frees, r.sel});
+  return remove_make_room_targets(
+      targets, hub::models_dir(), s.dir,
+      [](const hub::ModelRef& ref) { return hub::remove_download(ref); },
+      [](const MakeRoomTarget& r, const std::string& err) {
+        line("  " + warn(kWarn) + " Can't delete " + hub::tilde(r.dir) + ": " + err, stderr);
+      },
+      [](const MakeRoomTarget& r, uint64_t freed) {
+        line("  " + accent(kOk) + " Deleted " + bold(r.name) + dim("  " + hub::fmt_bytes(freed) + " freed"), stderr);
+      });
 }
 
 }  // namespace ni::ui

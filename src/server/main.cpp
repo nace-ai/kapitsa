@@ -1389,9 +1389,11 @@ int ni::server::run_service(Options o) {
   }
   if ((tui || pairing) && visible && !browser) browser = std::make_shared<cluster::Browser>();  // the ready card; pairs
   if (!tui && !pairing) browser.reset();
+  hub::RevisionLock startup_rev;  // keep startup config, weight, tokenizer, and template reads on one revision
   try {
     hub::PullOptions po;
     if (ui::can_prompt(yes)) po.make_room = ui::make_room;  // out of disk space: which models to delete, asked
+    po.revision_lock = &startup_rev;
     if (g_stop_requested) return stop_asked();
     opt.model_dir = hub::ensure(ref, po);
   } catch (const hub::Stopped& e) {
@@ -1513,6 +1515,7 @@ int ni::server::run_service(Options o) {
     return fail(e.what());
   }
   set_load_stop_action(nullptr);  // (a later load, a switch, is the stop thread's: it saves first)
+  startup_rev.release();
   if (!engine_splash && idle_unload_min != 0)
     model_mgr->set_idle_unload(idle_unload_min < 0 ? idle_unload_auto_s() : int(idle_unload_min * 60 + 0.5), idle_unload_min < 0,
                                [] { return split_now(); });

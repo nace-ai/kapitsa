@@ -4,16 +4,23 @@
 //   drafter_attach_test --net  also fetches the Qwen3.5-4B drafter (1.3 GB) into a temp folder, checks the files and
 //                              the manifest, and that a second call fetches nothing
 #include "hub/hub.h"
+#include "server/picker.h"
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
+#include <vector>
 
 using namespace ni;
 
@@ -26,6 +33,73 @@ static void write(const std::string& p, const std::string& s) { std::ofstream(p)
 static bool exists(const std::string& p) {
   struct stat st;
   return stat(p.c_str(), &st) == 0;
+}
+
+static void check_refresh_guards(const std::string& root) {
+  namespace fs = std::filesystem;
+  auto throws_hub = [](auto fn) { try { fn(); return false; } catch (const hub::Error&) { return true; } };
+  // 1. Pure manifest identity check: only an unpinned Hub manifest for the same repo may refresh.
+  const std::string f = R"(,"files":[{"path":"config.json","size":2}]})";
+  const std::string valid_m = R"({"repo":"test/resume","revision":"main","commit":"abc")" + f;
+  const std::string gguf_m = R"({"repo":"","revision":"","commit":"","variant":"gguf","gguf":{"retained":true})" + f;
+  check(hub::manifest_matches_unpinned_repo(valid_m, "test/resume") &&
+        hub::manifest_matches_unpinned_repo(R"({"repo":"Test/Resume","revision":"main","commit":"abc")" + f, "test/resume"),
+        "manifest_matches_unpinned_repo accepts matching unpinned Hub manifests");
+  for (const std::string bad : {gguf_m, R"({"repo":"test/resume","revision":"main","commit":"abc","gguf":{"retained":true})" + f,
+                                R"({"repo":"test/resume","revision":"main","commit":"abc","variant":"4bit"})" + f,
+                                R"({"repo":"other/resume","revision":"main","commit":"abc")" + f,
+                                R"({"repo":"test/resume","revision":"refs/pr/1","commit":"abc")" + f, std::string("{}")})
+    check(!hub::manifest_matches_unpinned_repo(bad, "test/resume"), "manifest_matches_unpinned_repo rejects non-matching manifest");
+  // 2. Real metadata dirs under resolved store; symlinked models/ works, redirected parents throw before cleanup.
+  const fs::path home = fs::path(root) / "guard-home", real_m = fs::path(root) / "guard-real", decoy = fs::path(root) / "guard-empty";
+  fs::create_directories(home); fs::create_directories(real_m); fs::create_directories(decoy);
+  fs::create_directory_symlink(real_m, home / "models");
+  setenv("KAPITSA_HOME", home.c_str(), 1);
+  const std::string slot = (home / "models/test--resume").string();
+  check(hub::refresh_stage(slot) == (fs::canonical(real_m) / ".kapitsa-hub/stages/test--resume").string() &&
+        hub::refresh_lock_path(slot) == (fs::canonical(real_m) / ".kapitsa-hub/locks/test--resume").string(),
+        "symlinked models/ resolves metadata under the target volume");
+  for (const std::string rel : {".kapitsa-hub", ".kapitsa-hub/stages", ".kapitsa-hub/locks"}) {
+    if (rel != ".kapitsa-hub") fs::create_directories(real_m / ".kapitsa-hub");
+    fs::create_directory_symlink(decoy, real_m / rel);
+    check(throws_hub([&] { (void)hub::refresh_stage(slot); }) && throws_hub([&] { (void)hub::refresh_lock_path(slot); }),
+          "redirected " + rel + " symlink is refused before any cleanup");
+    fs::remove(real_m / rel);
+  }
+  // 3. Picker removal delegates to injected remover with strict store filtering and error isolation (recording fake deleter).
+  const std::string mdir = hub::models_dir();
+  std::vector<std::string> calls, errs, dels;
+  const bool any = ui::remove_make_room_targets(
+      {{"a", mdir + "/a", 10, true}, {"cur", mdir + "/cur", 20, true}, {"u", mdir + "/u", 30, false},
+       {"out", root + "/out", 40, true}, {"nest", mdir + "/.kapitsa-hub/stages", 50, true},
+       {"locked", mdir + "/locked", 60, true}, {"b", mdir + "/b", 70, true}},
+      mdir, mdir + "/cur",
+      [&](const hub::ModelRef& r) -> std::optional<uint64_t> { calls.push_back(r.name); if (r.name == "locked") throw hub::Error("busy"); return 1024; },
+      [&](const ui::MakeRoomTarget& r, const std::string& e) { errs.push_back(r.name + ":" + e); },
+      [&](const ui::MakeRoomTarget& r, uint64_t freed) { dels.push_back(r.name + ":" + std::to_string(freed)); });
+  check(any && calls == std::vector<std::string>{"a", "locked", "b"} && errs == std::vector<std::string>{"locked:busy"} &&
+        dels == std::vector<std::string>{"a:1024", "b:1024"}, "remove_make_room_targets routes selected store entries and isolates errors");
+  // 4. Harmless RevisionLock shared/exclusive synchronization + ensure() refusal/handoff.
+  auto try_ex = [](const std::string& p) { const int fd = open(p.c_str(), O_RDWR | O_CLOEXEC); if (fd < 0) return false; const bool ok = flock(fd, LOCK_EX | LOCK_NB) == 0; close(fd); return ok; };
+  hub::RevisionLock r1 = hub::lock_revision(slot);
+  bool r2_ok = false;
+  std::thread([&] { r2_ok = hub::lock_revision(slot).locked(); }).join();
+  const std::string lpath = hub::refresh_lock_path(slot);
+  hub::ModelRef rm_ref; rm_ref.kind = hub::ModelRef::kLocal; rm_ref.dir = slot;
+  const bool blocked = !try_ex(lpath) && throws_hub([&] { (void)hub::remove_download(rm_ref); });
+  r1.release();
+  check(r2_ok && blocked && try_ex(lpath), "RevisionLock allows concurrent readers, blocks exclusive writer/rm until released");
+  fs::create_directories(fs::path(slot) / ".kapitsa"); write(slot + "/config.json", "{}"); write(slot + "/.kapitsa/manifest.json", gguf_m);
+  const hub::ModelRef repo_ref = hub::resolve("test/resume");
+  hub::PullOptions po; hub::RevisionLock handoff; po.revision_lock = &handoff; po.progress = false;
+  check(!hub::is_current(repo_ref) && throws_hub([&] { (void)hub::ensure(repo_ref, po); }) && !handoff.locked() && exists(slot + "/config.json"),
+        "ensure refuses to replace a complete GGUF-format install in an unpinned repo slot");
+  write(slot + "/.kapitsa/manifest.json", valid_m);
+  check(hub::is_current(repo_ref) && hub::ensure(repo_ref, po) == slot && handoff.locked() && !try_ex(lpath),
+        "offline ensure reuses verified unpinned manifest and atomically hands off shared RevisionLock");
+  handoff.release();
+  check(try_ex(lpath), "releasing handed-off RevisionLock allows exclusive writer again");
+  unsetenv("KAPITSA_HOME");
 }
 
 int main(int argc, char** argv) {
@@ -93,6 +167,7 @@ int main(int argc, char** argv) {
   const std::string nocfg = root + "/nocfg";
   mkdir(nocfg.c_str(), 0755);
   check(hub::fetch_drafter(nocfg, false).empty(), "a folder with no config.json: nothing");
+  check_refresh_guards(root);
 
   if (net) {
     const std::string d = folder("four", 2560, 32);

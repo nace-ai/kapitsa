@@ -125,12 +125,33 @@ struct ModelRef {
 // "org/name[@revision]", or a local folder. Throws Error with the choices when `arg` is none of them.
 ModelRef resolve(const std::string& arg, bool for_removal = false);
 // Reserved per-store metadata under models_dir() (.kapitsa-hub/{locks,stages}), kept on the model volume so lock
-// names inherit the store's filesystem rules. Reserved paths and aliases are errors.
+// names inherit the store's filesystem rules. Reserved paths and redirected metadata parents are errors.
 std::string refresh_meta_dir();
 std::string refresh_lock_dir();
 std::string refresh_stages_dir();
 std::string refresh_lock_path(const std::string& dir);
 std::string refresh_stage(const std::string& dir);
+// True only when `manifest_json` proves an unpinned Hub download of `repo` (never a GGUF import, catalog variant,
+// pinned revision, or different repo).
+bool manifest_matches_unpinned_repo(const std::string& manifest_json, const std::string& repo);
+
+// Shared per-slot revision lock (LOCK_SH): concurrent readers coexist while refreshes and removals (LOCK_EX) wait off.
+class RevisionLock {
+ public:
+  RevisionLock() = default;
+  ~RevisionLock();
+  RevisionLock(const RevisionLock&) = delete;
+  RevisionLock& operator=(const RevisionLock&) = delete;
+  RevisionLock(RevisionLock&& o) noexcept;
+  RevisionLock& operator=(RevisionLock&& o) noexcept;
+  bool locked() const { return fd_ >= 0; }
+  void release() noexcept;
+ private:
+  friend RevisionLock adopt_revision_lock(int fd) noexcept;
+  explicit RevisionLock(int fd) noexcept : fd_(fd) {}
+  int fd_ = -1;
+};
+RevisionLock lock_revision(const std::string& dir);  // shared slot lock (no-op outside models_dir())
 
 // A download that does not fit the disk: what it needs and what is free beyond the 1 GB ensure() keeps spare
 struct SpaceShort {
@@ -148,6 +169,7 @@ struct PullOptions {
   std::function<bool(const SpaceShort&)> make_room;
   bool* updated = nullptr;               // set when a new or refreshed copy is installed
   bool fail_on_refresh_transfer = false;  // explicit pull reports errors after finding a changed Hub head
+  RevisionLock* revision_lock = nullptr;  // if set, keep a shared slot lock across return (downgraded from LOCK_EX)
 };
 
 // Makes sure everything the model needs is in ref.dir and returns it. A finished catalog or pinned repo download

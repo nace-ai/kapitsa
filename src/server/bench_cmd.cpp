@@ -766,10 +766,12 @@ int run(const Options& o) {
     warn_line("Another Kapitsa is running (pid " + std::to_string(p) + "): its model's memory and any requests it serves skew the numbers.");
 
   // ---- the download, before the GPU lock (it needs no GPU)
+  hub::RevisionLock startup_rev;
   try {
     if (ref.kind != hub::ModelRef::kLocal && !external) {
       hub::PullOptions po;
       if (!o.json && ui::can_prompt(o.yes)) po.make_room = ui::make_room;  // out of disk space: what to delete, asked
+      po.revision_lock = &startup_rev;
       ref.dir = hub::ensure(ref, po);
     }
   } catch (const hub::Stopped& e) {
@@ -801,6 +803,7 @@ int run(const Options& o) {
     s.temperature = 1.0;
     s.always_reasons = true;
   }
+  startup_rev.release();
 
   // ---- the GPU lock: the harness's (gpu_hogs.GpuLock), held from the server's start until its memory is back, unless
   // the caller holds it (NI_LOCK_HELD / NACE_GPU_LOCK_HELD, AGENTS.md)

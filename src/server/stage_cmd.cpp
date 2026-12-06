@@ -102,9 +102,11 @@ int run_stage(int argc, char** argv, int first) {
   if (port < 1 || port > 65535) usage_error("--port must be 1-65535", help);
   // the model, downloaded first if needed
   std::string dir;
+  hub::RevisionLock startup_rev;
   try {
     const hub::ModelRef ref = hub::resolve(expand_home(model));
     hub::PullOptions po;
+    po.revision_lock = &startup_rev;
     dir = hub::ensure(ref, po);
   } catch (const hub::Stopped&) {
     return 130;
@@ -147,6 +149,7 @@ int run_stage(int argc, char** argv, int first) {
          o.gbs > 0 ? (", " + std::to_string(int(o.gbs)) + " GB/s").c_str() : "", model.c_str(), o.name.c_str(),
          port == cluster::kStagePort ? "" : (":" + std::to_string(port)).c_str());
   fflush(stdout);
+  startup_rev.release();
   cluster::run_stage(o);
 }
 

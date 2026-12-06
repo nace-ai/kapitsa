@@ -463,6 +463,7 @@ int launch_agent(const std::string& name, int argc, char** argv, int first) {
       ctx = pick->context;  // and --context
     }
     hub::ModelRef ref;
+    hub::RevisionLock startup_rev;
     std::string serve_model = model;
     bool elsewhere = false;  // a Mac on the network runs it whole: the server sends its requests there (route.h)
     try {
@@ -489,6 +490,7 @@ int launch_agent(const std::string& name, int argc, char** argv, int first) {
       }
       hub::PullOptions po;
       if (ui::can_prompt(yes)) po.make_room = ui::make_room;  // out of disk space: which models to delete, asked
+      po.revision_lock = &startup_rev;
       if (!elsewhere) hub::ensure(ref, po);
     } catch (const hub::Stopped& e) {
       if (term::fancy()) term::status(""), ui::warning(e.what());
@@ -521,6 +523,7 @@ int launch_agent(const std::string& name, int argc, char** argv, int first) {
       else fprintf(stderr, "kapitsa: %s\n", say.c_str());
       ctx = limit;
     }
+    startup_rev.release();
     if (const std::string p = port_problem("127.0.0.1", port); !p.empty()) return fail(p);
     mkdir(hub::home_dir().c_str(), 0755);
     mkdir((hub::home_dir() + "/logs").c_str(), 0755);
