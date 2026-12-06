@@ -241,16 +241,138 @@ def download_checks(kapitsa, check):
                 check("pull: a different ref cannot reuse the legacy revision " + saved,
                       other.returncode != 0 and server.requests and (legacy / "model.safetensors").read_bytes() == data
                       and json.loads(meta.read_bytes())["revision"] == saved, other.stderr)
-            refresh_checks(root, server, pull, config, check)
+            shim = root / "hub-swap-interrupt.dylib"
+            subprocess.run(["cc", "-dynamiclib", str(Path(__file__).with_name("hub_swap_interrupt.c")), "-o", str(shim)], check=True)
+            storage_checks(root, server, pull, config, shim, check)
+            refresh_checks(root, server, pull, config, shim, check)
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
 
 
-def refresh_checks(root, server, pull, config, check):
-    shim = root / "hub-swap-interrupt.dylib"
-    subprocess.run(["cc", "-dynamiclib", str(Path(__file__).with_name("hub_swap_interrupt.c")), "-o", str(shim)], check=True)
+def snapshot(model):
+    return {p.relative_to(model).as_posix(): p.read_bytes() for p in model.rglob('*') if p.is_file()}
+
+def storage_checks(root, server, pull, config, shim, check):
+    old = {'config.json': config, 'tokenizer.json': b'tokens-v1', 'model.safetensors': b'old weights', 'README.md': b'unchanged'}
+    new = dict(old, **{'tokenizer.json': b'tokens-v2', 'model.safetensors': b'new weights', 'added.txt': b'added'})
+    manifest_rel = '.kapitsa/manifest.json'
+    pinned_ref = 'test/resume@refs/pr/123'
+
+    def offer(commit, files, missing=()):
+        server.unavailable = server.corrupt = False
+        server.commit, server.files = commit, files
+        server.missing_files = set(missing)
+        server.requests.clear()
+
+    def slot(home):
+        return home / 'models/test--resume'
+
+    def install(home, files=old, ref='test/resume'):
+        offer('review-old', files)
+        r = pull(home, ref)
+        assert r.returncode == 0, r.stderr
+
+    def has(model, commit, files):
+        current = snapshot(model)
+        data = current.pop(manifest_rel, None)
+        return (data is not None and json.loads(data)['commit'] == commit
+                and {n: b for n,b in current.items() if not n.startswith('.kapitsa/')} == files)
+
+    for complete in (True, False):
+        home = root / f'foreign-{complete}'
+        model = slot(home)
+        manifest = model / manifest_rel
+        manifest.parent.mkdir(parents=True)
+        for n,b in old.items(): (model / n).write_bytes(b)
+        items = old if complete else dict(old, **{'missing-model-sidecar': b'absent'})
+        manifest.write_text(json.dumps({'name': 'test--resume', 'repo': '', 'revision': '', 'commit': '', 'variant': 'gguf', 'quant': 'converted from GGUF', 'gguf': {}, 'files': [{'path': n, 'size': len(b)} for n,b in items.items()], 'companions': [], 'total_bytes': sum(map(len, items.values()))}))
+        before = snapshot(model)
+        offer('review-new', new, ('model.safetensors',))
+        r = pull(home)
+        check(f"foreign GGUF {'complete' if complete else 'incomplete'}", r.returncode != 0 and 'manifest does not identify' in r.stderr and not server.requests and snapshot(model) == before)
+
+    home = root / 'redirected-stage'
+    install(home)
+    model = slot(home)
+    before = snapshot(model)
+    other = home / 'models/other-local-model' / model.name
+    other.mkdir(parents=True)
+    (other / 'notes.txt').write_bytes(b'keep')
+    (home / 'models/.kapitsa-hub/stages').symlink_to(other.parent, target_is_directory=True)
+    offer('review-new', new)
+    r = pull(home)
+    check('redirected stages parent leaves both folders intact', r.returncode != 0 and 'redirected or foreign Kapitsa metadata' in r.stderr and not server.requests and snapshot(model) == before and (other / 'notes.txt').read_bytes() == b'keep')
+
+    home = root / 'incomplete-hub'
+    install(home)
+    model = slot(home)
+    (model / 'README.md').unlink()
+    before = snapshot(model)
+    offer('review-new', new, ('model.safetensors',))
+    r = pull(home)
+    check('incomplete unpinned Hub repair preserves all existing bytes after 404', r.returncode != 0 and any(p.endswith('/model.safetensors') and span for p,span in server.requests) and snapshot(model) == before)
+
+    home = root / 'mixed-store'
+    install(home, ref=pinned_ref)
+    pinned = next((home / 'models').glob('test--resume@*'))
+    pin_before = snapshot(pinned)
+    install(home)
+    model = slot(home)
+    offer('review-new', new)
+    refresh = pull(home)
+    server.unavailable = True
+    server.requests.clear()
+    pin_reuse = pull(home, pinned_ref)
+    check('unpinned refresh leaves adjacent intact pin byte-identical and reusable offline', refresh.returncode == 0 and has(model, 'review-new', new) and pin_reuse.returncode == 0 and not server.requests and snapshot(pinned) == pin_before)
+    (pinned / 'README.md').unlink()
+    before = snapshot(pinned)
+    unpinned_before = snapshot(model)
+    offer('review-new', new, ('model.safetensors',))
+    r = pull(home, pinned_ref)
+    contacted = any(p.endswith('/model.safetensors') and span for p,span in server.requests)
+    lost = sorted(before.keys() - snapshot(pinned).keys())
+    check('failed explicit-pin repair preserves old manifest and surviving files', r.returncode != 0 and contacted and snapshot(pinned) == before, f'exit={r.returncode}; weight range requested={contacted}; deleted={lost}')
+    check('failed explicit-pin repair leaves adjacent unpinned bytes unchanged', snapshot(model) == unpinned_before)
+
+    home = root / 'shard-index-removed'
+    first = 'model-00001-of-00002.safetensors'
+    last = 'model-00002-of-00002.safetensors'
+    index = 'model.safetensors.index.json'
+    full = {'config.json': config, 'tokenizer.json': old['tokenizer.json'], first: b'shard one', last: b'shard two', index: json.dumps({'weight_map': {'a': first, 'b': last}}).encode()}
+    install(home, full)
+    model = slot(home)
+    before = snapshot(model)
+    partial = {k:v for k,v in full.items() if k not in (index, last)}
+    offer('review-missing-shard', partial)
+    r = pull(home)
+    replaced = has(model, 'review-missing-shard', partial)
+    check('unpinned refresh refuses missing numbered weight shard even when incoming index is absent', r.returncode != 0 and snapshot(model) == before, f'exit={r.returncode}; incomplete snapshot installed={replaced}; old index or shard present={any((model/n).exists() for n in (index,last))}')
+
+    local = {'review-local.txt': b'keep this'}
+    cuts = ('marker-publish', 'part-size', 'part-write', 'parts-journal-publish', 'config.json', 'README.md', 'model.safetensors', 'tokenizer.json', 'added.txt', 'manifest-publish', 'marker-remove', 'local-file-preserve', 'before-swap', 'after-swap')
+    for cut in cuts:
+        home = root / f'crash-{cut}'
+        install(home)
+        model = slot(home)
+        for n,b in local.items(): (model/n).write_bytes(b)
+        offer('review-new', new, ('model.safetensors',) if cut == 'parts-journal-publish' else ())
+        r = pull(home, DYLD_INSERT_LIBRARIES=str(shim), REVIEW_CRASH_AT=cut)
+        expected_commit, expected = ('review-new', new) if cut == 'after-swap' else ('review-old', old)
+        immediate = has(model, expected_commit, dict(expected, **local))
+        server.unavailable = True
+        offline = pull(home)
+        offline_ok = offline.returncode == 0 and has(model, expected_commit, dict(expected, **local))
+        offer('review-new', new)
+        retry = pull(home)
+        retry_ok = retry.returncode == 0 and has(model, 'review-new', dict(new, **local))
+        hit = r.returncode == -signal.SIGKILL and f'review-crash-at={cut}' in r.stderr
+        check(f'SIGKILL {cut}', hit and immediate and offline_ok and retry_ok, f'hit={hit}; immediate={immediate}; offline={offline_ok}; retry={retry_ok}; revision={expected_commit}')
+
+
+def refresh_checks(root, server, pull, config, shim, check):
+    server.missing_files.clear()
     v1 = {"config.json": config, "model.safetensors": b"weights v1!", "NOTICE": b"aa",
           "tokenizer.json": b"tokens-v1", "README.md": b"old notes", "old.txt": b"drop me"}
     v2 = dict(v1, NOTICE=b"bb", **{"model.safetensors": b"weights v2!", "tokenizer.json": b"tokens-v2", "added.txt": b"new file"})
@@ -330,18 +452,6 @@ def refresh_checks(root, server, pull, config, check):
         check(f"pull: failed {fault} transfer leaves v1 complete offline",
               result.returncode != 0 and offline(home, model, "commit-v1", v1), result.stdout + result.stderr)
         server.missing_files.clear()
-    for when, revision, expected in (("before", "commit-v1", v1), ("after", "commit-v2", v2)):
-        home, model = start(f"swap-kill-{when}")
-        offer()
-        result = pull(home, DYLD_INSERT_LIBRARIES=str(shim), TEST_HUB_SWAP_INTERRUPT=when)
-        before_retry = has_revision(model, revision, expected)
-        check(f"pull: SIGKILL {when} swap leaves an intact {revision} before and after offline retry",
-              result.returncode == -signal.SIGKILL and before_retry and offline(home, model, revision, expected),
-              f"exit={result.returncode}, intact={before_retry}\n{result.stdout}{result.stderr}")
-        server.unavailable = False
-        retry = pull(home)
-        check(f"pull: online retry after SIGKILL {when} swap converges to v2",
-              retry.returncode == 0 and has_revision(model, "commit-v2", v2), retry.stderr)
     template = b"{{ messages[0].content }}"
     home, model = start("local-additions")
     (model / "chat_template.jinja").write_bytes(template)
@@ -387,7 +497,7 @@ def refresh_checks(root, server, pull, config, check):
     def interrupted_swap(name, home=None):
         home, model = start("recover-stage-" + name, home=home)
         offer()
-        result = pull(home, DYLD_INSERT_LIBRARIES=str(shim), TEST_HUB_SWAP_INTERRUPT="after")
+        result = pull(home, DYLD_INSERT_LIBRARIES=str(shim), REVIEW_CRASH_AT="after-swap")
         stage = refresh_stage(model)
         assert result.returncode == -signal.SIGKILL and has_revision(stage, "commit-v1", v1), result.stderr
         return home, model, stage
