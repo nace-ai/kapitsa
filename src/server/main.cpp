@@ -2378,7 +2378,8 @@ static int list(int argc, char** argv) {
       a.push_back(std::move(entry));
     }
     for (const auto& r : repairs)
-      if (r.orphan) a.push_back(json{{"kind", "orphaned_repair"}, {"name", r.pin}, {"dir", r.dir},
+      if (r.orphan || std::none_of(v.begin(), v.end(), [&](const auto& m) { return m.dir == r.dir; }))
+        a.push_back(json{{"kind", "orphaned_repair"}, {"name", r.pin}, {"dir", r.dir},
                                     {"complete", false}, {"bytes", 0}, {"reclaimable_bytes", r.bytes}});
     printf("%s\n", a.dump(2).c_str());
     return 0;
