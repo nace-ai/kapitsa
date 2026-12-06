@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -211,6 +212,9 @@ struct Installed {
   std::vector<std::string> extras;   // "MTP head", "DFlash2 drafter"
 };
 std::vector<Installed> installed();
+void clean_abandoned_pinned_repairs();
+// Reclaim abandoned pinned repair stages, then remove the model if present. Return its freed bytes.
+std::optional<uint64_t> remove_download(const std::string& dir);
 // What deleting `dir` gives back to the disk: each file's data that no APFS clone shares (ATTR_CMNEXT_PRIVATESIZE),
 // else its allocated size. A model cloned from another copy (Nace Agent's, a --from folder, the Hugging Face cache)
 // frees little or nothing.

@@ -21,6 +21,7 @@
 #include <copyfile.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pwd.h>
 #include <signal.h>
 #include <sys/attr.h>
@@ -46,6 +47,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -1331,8 +1333,49 @@ void remove_if_empty(const std::string& dir) {
   }
 }
 
+constexpr char kPinnedStagePrefix[] = ".kapitsa-pin-repair.";
+
+// The stage directory's lock outlives the swap. The owner marker stays outside the exchanged model.
+struct PinnedStageLock {
+  int fd;
+  explicit PinnedStageLock(const std::string& path)
+      : fd(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) {}
+  ~PinnedStageLock() { if (fd >= 0) close(fd); }
+  bool lock(bool wait = false) const { return fd >= 0 && flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)) == 0; }
+};
+
+void clear_pinned_stage(const std::string& path) {
+  std::error_code ec;
+  // Keep the marker until no model bytes remain, even if cleanup itself is interrupted.
+  std::filesystem::remove_all(path + "/model", ec);
+  if (!ec) std::filesystem::remove_all(path, ec);
+  if (ec) fprintf(stderr, "Can't remove %s: %s.\n", tilde(path).c_str(), ec.message().c_str());
+}
+
+void clean_pinned_repairs(const std::string& model = "") {
+  namespace fs = std::filesystem;
+  const auto root = models_dir();
+  const auto target = fs::path(model).filename().native();
+  if (!model.empty() && (dirname_of(model) != root || target.find('@') == std::string::npos)) return;
+  std::error_code ec;
+  for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    const auto path = it->path();
+    if (!path.filename().native().starts_with(kPinnedStagePrefix)) continue;
+    const PinnedStageLock guard(path.native());
+    if (!guard.lock()) continue;
+    char marker[NAME_MAX + 1];
+    const auto n = readlinkat(guard.fd, "owner", marker, sizeof marker);
+    if (n <= 0 || n > NAME_MAX) continue;
+    const std::string_view owner(marker, size_t(n));
+    if (owner.starts_with('.') || owner.find('/') != owner.npos || owner.find('@') == owner.npos ||
+        (!model.empty() && owner != target)) continue;
+    clear_pinned_stage(path.native());
+  }
+}
+
 struct PinnedRepair {
   std::string scratch;
+  std::optional<PinnedStageLock> guard;
 
   std::string stage(const std::string& dir) {
     namespace fs = std::filesystem;
@@ -1351,9 +1394,13 @@ struct PinnedRepair {
            (!S_ISLNK(st.st_mode) || p == parts || p.starts_with(parts + "/"))))
         throw Error("Can't stage a pinned repair with " + tilde(p) + ".");
     }
-    std::string tmp = dirname_of(dir) + "/.kapitsa-pin-repair.XXXXXX";
+    std::string tmp = dirname_of(dir) + "/" + kPinnedStagePrefix + "XXXXXX";
     if (!mkdtemp(tmp.data())) throw Error(disk_error(errno, tmp));
     scratch = std::move(tmp);
+    guard.emplace(scratch);
+    const auto owner = fs::path(dir).filename();
+    if (!guard->lock(true) || symlinkat(owner.c_str(), guard->fd, "owner") != 0)
+      throw Error(disk_error(errno, scratch));
     const auto dst = scratch + "/model";
     if (copyfile(dir.c_str(), dst.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ACL | COPYFILE_RECURSIVE) != 0)
       throw Error(disk_error(errno, dst));
@@ -1365,10 +1412,7 @@ struct PinnedRepair {
   }
 
   ~PinnedRepair() {
-    if (scratch.empty()) return;
-    std::error_code ec;
-    std::filesystem::remove_all(scratch, ec);
-    if (ec) fprintf(stderr, "Can't remove %s: %s.\n", tilde(scratch).c_str(), ec.message().c_str());
+    if (!scratch.empty()) clear_pinned_stage(scratch);
   }
 };
 
@@ -1384,6 +1428,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   const bool adopt = is_dir(ref.dir) && !is_dir(ref.dir + "/.kapitsa");
   mkdirs(ref.dir);
   FolderLock lock(ref.dir);
+  if (ref.kind == ModelRef::kRepo && !ref.revision.empty()) clean_pinned_repairs(ref.dir);
   if (is_current(ref)) return ref.dir;  // another kapitsa just finished it
   HubAuth auth;
   HttpClient api(30);
@@ -1722,7 +1767,11 @@ void stop_downloads() {
 }
 
 std::string ensure(const ModelRef& ref, const PullOptions& opt) {
-  if (ref.kind == ModelRef::kLocal || is_current(ref)) return ref.dir;
+  if (ref.kind == ModelRef::kLocal) return ref.dir;
+  if (is_current(ref)) {
+    if (ref.kind == ModelRef::kRepo && !ref.revision.empty()) clean_pinned_repairs(ref.dir);
+    return ref.dir;
+  }
   const bool existed = is_dir(ref.dir);
   try {
     return ensure_impl(ref, opt);
@@ -2057,6 +2106,27 @@ uint64_t freeable_bytes(const std::string& dir) {
     closedir(dd);
   }
   return total;
+}
+
+void clean_abandoned_pinned_repairs() { clean_pinned_repairs(); }
+
+std::optional<uint64_t> remove_download(const std::string& dir) {
+  namespace fs = std::filesystem;
+  const auto filename = fs::path(dir).filename().native();
+  std::optional<FolderLock> lock;
+  if (dirname_of(dir) == models_dir() && filename.find('@') != std::string::npos) {
+    std::error_code ec;
+    if (fs::is_directory(fs::symlink_status(dir, ec)) && fs::is_directory(fs::symlink_status(dir + "/.kapitsa", ec)))
+      lock.emplace(dir);
+    clean_pinned_repairs(dir);
+  }
+  struct stat st;
+  if (stat(dir.c_str(), &st) != 0) return std::nullopt;
+  const auto bytes = freeable_bytes(dir);
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  if (ec) throw Error("Can't delete " + tilde(dir) + ": " + ec.message());
+  return bytes;
 }
 
 std::vector<Installed> installed() {
