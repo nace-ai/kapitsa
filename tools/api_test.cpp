@@ -36,6 +36,7 @@
 
 #include <minja/chat-template.hpp>
 #include <minja/minja.hpp>
+#include <httplib/httplib.h>
 
 #include <optional>
 
@@ -1675,7 +1676,10 @@ void disk_restore_overlapping_reads_unit() {
   pcache::Store::Options o;
   o.root = root;
   o.ns = pcache::Hasher().str("overlap-test").done().hex();
+  o.about = "test namespace\n";
   o.quota = uint64_t(16) << 20;
+  o.test_avail = uint64_t(100) << 30;
+  o.test_volume = uint64_t(200) << 30;
   std::string why;
   if (!st.open(o, &why)) {
     check(false, "disk restore overlap: open store", why);
@@ -1788,6 +1792,62 @@ void disk_restore_overlapping_reads_unit() {
   st.unpin(a.entry, ok_a);
   st.unpin(b.entry, ok_b);
   st.clear();
+}
+
+void disk_startup_nonblocking_unit() {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool opener_entered = false, release_opener = false;
+  bool health_ok = false, opener_released_before_health = false;
+  const uint64_t quota = uint64_t(4) << 30;
+
+  const Engine::DiskStartup after = Engine::disk_startup_selftest(
+      quota,
+      [&] {
+        std::unique_lock<std::mutex> lk(mu);
+        opener_entered = true;
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_opener; });
+      },
+      [&](const Engine::DiskStartup& ds) {
+        {
+          std::unique_lock<std::mutex> lk(mu);
+          cv.wait_for(lk, std::chrono::seconds(5), [&] { return opener_entered; });
+          opener_released_before_health = release_opener;
+        }
+        check(ds.enabled && ds.opening && !ds.ready && ds.limit == quota,
+              "disk startup nonblocking: pending cache opener reports opening without blocking");
+
+        httplib::Server srv;
+        srv.Get("/health", [](const httplib::Request&, httplib::Response& res) {
+          res.set_content(R"({"status":"ok"})", "application/json");
+        });
+        const int port = srv.bind_to_any_port("127.0.0.1");
+        check(port > 0, "disk startup nonblocking: bind HTTP server");
+        std::thread serving([&] {
+          if (port > 0) srv.listen_after_bind();
+        });
+        if (port > 0) {
+          httplib::Client cli("127.0.0.1", port);
+          cli.set_connection_timeout(2, 0);
+          cli.set_read_timeout(2, 0);
+          const auto res = cli.Get("/health");
+          health_ok = res && res->status == 200;
+        }
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          opener_released_before_health = opener_released_before_health || release_opener;
+          release_opener = true;
+        }
+        cv.notify_all();
+        srv.stop();
+        if (serving.joinable()) serving.join();
+      });
+
+  check(health_ok && !opener_released_before_health,
+        "disk startup nonblocking: /health answers 200 before pending cache opener is released");
+  check(!after.opening && after.note == "test opener finished",
+        "disk startup nonblocking: once opener completes, opening clears");
 }
 
 void history_gate_unit() {
@@ -4297,6 +4357,7 @@ int main(int argc, char** argv) {
   chat_template_format_unit();
   disk_retry_wiring_unit();
   disk_restore_overlapping_reads_unit();
+  disk_startup_nonblocking_unit();
   history_gate_unit();
   kflash_lookup_unit();
   unsupported_model_unit();

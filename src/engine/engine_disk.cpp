@@ -226,7 +226,7 @@ struct Engine::Disk {
     refused_version.set(i, version);
   }
   std::mutex mu, open_mu;
-  std::condition_variable cv, open_cv;
+  std::condition_variable cv;
   bool open_done = false;
   std::string open_why;
   bool stopped = false;
@@ -329,6 +329,37 @@ struct Engine::Disk {
          c.plan->entry.tokens.size(), bytes / 1e6, now_ms() - c.at);
     return true;
   }
+
+  DiskStartup startup() {
+    DiskStartup out;
+    out.supported = true;
+    bool done = false;
+    std::string why;
+    {
+      std::lock_guard<std::mutex> lk(open_mu);
+      done = open_done;
+      why = open_why;
+    }
+    if (!done) {
+      out.enabled = true;
+      out.opening = true;
+      out.limit = quota == pcache::kAuto ? 0 : quota;
+      out.note = "opening";
+      return out;
+    }
+    if (!ready.load(std::memory_order_acquire)) {
+      out.enabled = false;
+      out.note = why.empty() ? "unavailable" : why;
+      return out;
+    }
+    const pcache::Store::Stats st = store.stats();
+    out.enabled = true;
+    out.ready = true;
+    out.entries = st.entries;
+    out.bytes = st.held;
+    out.limit = st.limit;
+    return out;
+  }
 };
 
 void Engine::DiskFree::operator()(Disk* d) const { delete d; }
@@ -342,7 +373,7 @@ void Engine::disk_view(View& v) const {
            ssd_hit_tokens_.load(std::memory_order_relaxed)};
 }
 
-Engine::DiskStartup Engine::disk_startup(int wait_ms) const {
+Engine::DiskStartup Engine::disk_startup() const {
   DiskStartup out;
   out.supported = disk_cache_supported();
   if (!disk_) {
@@ -358,35 +389,23 @@ Engine::DiskStartup Engine::disk_startup(int wait_ms) const {
     else out.note = "off (--disk-cache 0)";
     return out;
   }
-  Disk& d = *disk_;
-  bool done = false;
-  std::string why;
-  {
-    std::unique_lock<std::mutex> lk(d.open_mu);
-    if (!d.open_done && wait_ms > 0)
-      d.open_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return d.open_done || d.quit.load(); });
-    done = d.open_done;
-    why = d.open_why;
-  }
-  if (!done) {
-    out.enabled = true;
-    out.opening = true;
-    out.limit = d.quota == pcache::kAuto ? 0 : d.quota;
-    out.note = "opening (waiting on cache lock)";
-    return out;
-  }
-  if (!d.ready.load(std::memory_order_acquire)) {
-    out.enabled = false;
-    out.note = why.empty() ? "unavailable" : why;
-    return out;
-  }
-  const pcache::Store::Stats st = d.store.stats();
-  out.enabled = true;
-  out.ready = true;
-  out.entries = st.entries;
-  out.bytes = st.held;
-  out.limit = st.limit;
-  return out;
+  return disk_->startup();
+}
+
+Engine::DiskStartup Engine::disk_startup_selftest(uint64_t quota, const std::function<void()>& fake_open,
+                                                  const std::function<void(const DiskStartup&)>& on_ready) {
+  Disk d(1);
+  d.quota = quota;
+  d.thread = std::thread([&] {
+    fake_open();
+    std::lock_guard<std::mutex> lk(d.open_mu);
+    d.open_done = true;
+    d.open_why = "test opener finished";
+  });
+  const DiskStartup while_opening = d.startup();
+  on_ready(while_opening);
+  if (d.thread.joinable()) d.thread.join();
+  return d.startup();
 }
 
 int Engine::reuse_start(const Slot& slot, size_t common, int n) {
@@ -812,7 +831,6 @@ void Engine::disk_loop() {
         d.open_why = why;
         d.open_done = true;
       }
-      d.open_cv.notify_all();
       logi("SSD prefix cache: off (%s)", why.c_str());
       return;
     }
@@ -827,7 +845,6 @@ void Engine::disk_loop() {
       std::lock_guard<std::mutex> lk(d.open_mu);
       d.open_done = true;
     }
-    d.open_cv.notify_all();
   }
   double measured = now_ms(), touched = now_ms(), quiet = now_ms();
   uint64_t seen = requests_.load();

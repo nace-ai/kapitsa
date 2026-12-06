@@ -427,14 +427,14 @@ class Engine {
     } ssd;
   };
   View view() const;
-  // Summary of the SSD prefix cache for `kapitsa serve`'s startup card (waits briefly for the initial store open).
+  // Summary of the SSD prefix cache for `kapitsa serve`'s startup card (never blocks the accept path).
   struct DiskStartup {
     bool supported = false, enabled = false, ready = false, opening = false;
     std::string note;
     size_t entries = 0;
     uint64_t bytes = 0, limit = 0;
   };
-  DiskStartup disk_startup(int wait_ms = 500) const;
+  DiskStartup disk_startup() const;
   // Splash mode (EngineOptions::splash_model): generation runs in the Splash child; chat() refuses (it is the native
   // path), and the caller picks chat_splash(), which has chat()'s signature and results.
   bool splash_mode() const { return splash_ != nullptr; }
@@ -838,6 +838,9 @@ class Engine {
   // Reads all pieces in parallel, writing the exact sum of bytes read by this restore into *read_bytes (0 on failure).
   static bool disk_read_pieces(pcache::Store& store, const std::vector<DiskRestorePiece>& pieces, uint64_t* read_bytes,
                                const std::function<void(size_t)>& after_piece = nullptr);
+  // Holds a fake cache opener pending and verifies disk_startup reads `opening` without waiting before `on_ready`.
+  static DiskStartup disk_startup_selftest(uint64_t quota, const std::function<void()>& fake_open,
+                                           const std::function<void(const DiskStartup&)>& on_ready);
 };
 
 } // namespace ni
