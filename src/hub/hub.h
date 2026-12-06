@@ -216,6 +216,21 @@ std::vector<Installed> installed();
 // frees little or nothing.
 uint64_t freeable_bytes(const std::string& dir);
 
+struct RepairSpace {
+  std::string dir, pin;
+  uint64_t bytes = 0;
+  bool orphan = false;
+};
+// Idle old generations (reclaimable by pull) and orphaned stages (reclaimable by rm). Never writes to the store.
+std::vector<RepairSpace> reclaimable_repairs();
+
+struct CacheRemoval {
+  uint64_t bytes = 0;
+  bool model = false, repair = false;
+};
+// Remove a direct child of the model store and its owned stages. Throws Error if busy, unsafe, or not removable.
+CacheRemoval remove_cached_model(const std::string& dir, const std::string& pin = "");
+
 // tools/mtp_sidecar.py: mtp.safetensors from an official Qwen3.5 checkpoint's 15 bf16 mtp.* tensors (a Hugging
 // Face repo, fetched by range requests at `revision`, or a local folder of HF safetensors). Norm weights get + 1
 // (MLX convention), the header records base_hidden_variant. `source` is what the header names (the repo id).

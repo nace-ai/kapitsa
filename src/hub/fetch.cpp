@@ -29,6 +29,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 #include <algorithm>
 #include <atomic>
@@ -125,6 +126,7 @@ void write_atomic(const std::string& path, const std::string& data, const std::s
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     f << data;
+    f.close();
     if (!f) throw Error("Can't write " + tilde(path) + ": " + strerror(errno) + ".");
   }
   if (rename(tmp.c_str(), path.c_str()) != 0) throw Error("Can't write " + tilde(path) + ": " + strerror(errno) + ".");
@@ -321,6 +323,7 @@ struct RemoteFile {
 
 struct Listing {
   std::string repo, revision, commit;
+  bool resolved_commit = false;
   std::vector<RemoteFile> files;
   const RemoteFile* find(const std::string& p) const {
     for (const auto& f : files)
@@ -399,7 +402,9 @@ Listing list_repo(HttpClient& c, HubAuth& auth, const std::string& repo, const s
   L.revision = rev;
   try {
     const json j = json::parse(r.body);
-    L.commit = j.value("sha", rev);
+    L.commit = j.value("sha", "");
+    L.resolved_commit = !L.commit.empty();
+    if (!L.resolved_commit) L.commit = rev;
     for (const auto& s : j.at("siblings")) {
       RemoteFile f;
       f.path = s.at("rfilename").get<std::string>();
@@ -482,17 +487,18 @@ struct Target {
   bool finished = false;
 };
 
-void save_state(Target& t) {
-  json j;
-  {
-    std::lock_guard<std::mutex> l(t.mu);
-    if (t.finished) return;
-    j = json{{"id", t.id}, {"size", t.size}, {"done", t.done.v}};
-  }
+// Hold t.mu through the rename so an older periodic snapshot cannot overwrite the final journal.
+void save_state_locked(Target& t) {
+  if (t.finished) return;
   try {
-    write_atomic(t.state_path, j.dump());
+    write_atomic(t.state_path, json{{"id", t.id}, {"size", t.size}, {"done", t.done.v}}.dump());
   } catch (const Error&) {
   }
+}
+
+void save_state(Target& t) {
+  std::lock_guard<std::mutex> l(t.mu);
+  save_state_locked(t);
 }
 
 bool resume_ranges(const Target& t, Ranges& done) {
@@ -533,7 +539,10 @@ void prepare(Target& t) {
   bool keep = file_size(t.part_path, sz) && sz == t.size;
   if (keep) keep = resume_ranges(t, t.done);
   if (!keep) {
-    unlink(t.part_path.c_str());
+    // Remove the old journal before recreating the part. A kill after ftruncate must not leave a new,
+    // empty part that a later retry can mistake for the old journaled bytes.
+    for (const auto* path : {&t.state_path, &t.part_path})
+      if (unlink(path->c_str()) != 0 && errno != ENOENT) throw Error(disk_error(errno, *path));
     t.done = Ranges();
   }
   t.fd = open(t.part_path.c_str(), O_RDWR | O_CREAT, 0644);
@@ -786,7 +795,10 @@ void download(std::vector<Target*>& todo, Progress& prog, HubAuth& auth) {
       {
         std::lock_guard<std::mutex> l(k.t->mu);
         last = k.t->left == 0 && !k.t->finished;
-        if (last) k.t->finished = true;
+        if (last) {
+          save_state_locked(*k.t);
+          k.t->finished = true;
+        }
       }
       if (last && !finalize(*k.t, err)) {
         fail(err);
@@ -1331,10 +1343,136 @@ void remove_if_empty(const std::string& dir) {
   }
 }
 
-struct PinnedRepair {
-  std::string scratch;
+constexpr std::string_view kRepairPrefix = ".kapitsa-pin-repair.";
 
-  std::string stage(const std::string& dir) {
+bool model_key(const std::string& key) {
+  return !key.empty() && key[0] != '.' && key.find('/') == key.npos && key.find('\0') == key.npos;
+}
+
+// Neither an exchange nor rm can unlink the guard for this store slot. Keep the old in-tree lock for
+// existing download users (and link it across the exchange), but use this guard for repair lifecycle operations.
+struct RepairLock {
+  int fd = -1;
+  explicit RepairLock(const std::string& key, bool observe = false) {
+    const std::string locks = home_dir() + "/.model-locks";
+    if (!observe) mkdirs(locks);
+    const std::string path = locks + "/" + key;
+    fd = open(path.c_str(), O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (observe ? O_RDONLY : O_RDWR | O_CREAT), 0600);
+    if (fd < 0) {
+      if (!observe) throw Error(disk_error(errno, path));
+      return;
+    }
+    struct stat st;
+    int err = 0;
+    if (fstat(fd, &st) != 0) err = errno;
+    else if (!S_ISREG(st.st_mode)) err = EINVAL;
+    else if (flock(fd, (observe ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) err = errno;
+    if (!err) return;
+    close(fd);
+    fd = -1;
+    if (!observe) {
+      if (err == EWOULDBLOCK) throw Error("Another kapitsa is using " + tilde(models_dir() + "/" + key) + ". Try again when it finishes.");
+      throw Error(disk_error(err, path));
+    }
+  }
+  // Case-insensitive volumes may open the same lock through multiple spellings of its name.
+  bool owns(const std::string& key) const {
+    struct stat opened, named;
+    return fstat(fd, &opened) == 0 && lstat((home_dir() + "/.model-locks/" + key).c_str(), &named) == 0 &&
+           opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+  }
+  RepairLock(const RepairLock&) = delete;
+  RepairLock& operator=(const RepairLock&) = delete;
+  ~RepairLock() { if (fd >= 0) close(fd); }
+};
+
+bool is_pin(const ModelRef& ref) { return ref.kind == ModelRef::kRepo && !ref.revision.empty(); }
+
+std::string repair_uuid() {
+  uuid_t id;
+  char text[37];
+  uuid_generate_random(id);
+  uuid_unparse_lower(id, text);
+  return text;
+}
+
+struct PinnedRepair {
+  std::string scratch, key, pin, token, commit;
+  enum class Phase { Downloading, Swapped, Discarding };
+  Phase phase = Phase::Downloading;
+
+  std::string model() const { return scratch + "/model"; }
+  std::string owner_path() const { return scratch + "/owner.json"; }
+  std::string installed_dir() const { return models_dir() + "/" + key; }
+
+  static PinnedRepair read(const std::string& scratch) {
+    struct stat st;
+    if (lstat(scratch.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return {};
+    PinnedRepair r;
+    r.scratch = scratch;
+    if (lstat(r.owner_path().c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
+    try {
+      const json j = json::parse(read_text(r.owner_path()));
+      if (j.at("version") != 1) return {};
+      r.key = j.at("model").get<std::string>();
+      r.pin = j.at("pin").get<std::string>();
+      r.token = j.at("token").get<std::string>();
+      r.commit = j.at("commit").get<std::string>();
+      const auto phase = j.at("phase").get<std::string>();
+      uuid_t parsed;
+      if (!model_key(r.key) || r.pin.empty() || uuid_parse(r.token.c_str(), parsed) != 0) return {};
+      if (phase == "swapped") r.phase = Phase::Swapped;
+      else if (phase == "discarding") r.phase = Phase::Discarding;
+      else if (phase != "downloading") return {};
+      return r;
+    } catch (const json::exception&) {
+      return {};
+    }
+  }
+
+  void save() const {
+    const char* state = phase == Phase::Swapped ? "swapped" : phase == Phase::Discarding ? "discarding" : "downloading";
+    const json j{{"version", 1}, {"model", key}, {"pin", pin}, {"token", token}, {"commit", commit}, {"phase", state}};
+    write_atomic(owner_path(), j.dump());
+  }
+
+  bool published() const {
+    if (phase == Phase::Swapped) return true;
+    if (phase == Phase::Discarding) return false;
+    // The exchange moves this token into the installed manifest in the same syscall that moves the old weights out.
+    const auto m = json::parse(read_text(manifest_path(installed_dir())), nullptr, false);
+    return m.is_object() && m.contains("repair_token") && m["repair_token"] == token;
+  }
+
+  std::string source_lock() const { return scratch + "/source.lock"; }
+
+  static bool same_lock(const std::string& a, const std::string& b) {
+    struct stat x, y;
+    return lstat(a.c_str(), &x) == 0 && S_ISREG(x.st_mode) && lstat(b.c_str(), &y) == 0 && S_ISREG(y.st_mode) &&
+           x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+  }
+
+  bool cloned() const {
+    struct stat st;
+    return lstat(model().c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+           same_lock(model() + "/.kapitsa/lock", source_lock());
+  }
+
+  void remove() const {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    // Keep the owner visible until the payload is gone, including if another process kill interrupts cleanup.
+    fs::remove_all(model(), ec);
+    if (!ec) fs::remove(scratch + "/write.tmp", ec);
+    if (!ec) fs::remove(owner_path() + ".tmp", ec);
+    if (!ec) fs::remove(source_lock(), ec);
+    if (!ec) fs::remove(owner_path(), ec);
+    if (!ec) fs::remove(scratch, ec);
+    if (ec) throw Error("Can't remove " + tilde(scratch) + ": " + ec.message() + ".");
+  }
+
+  std::string stage(const ModelRef& ref) {
+    const auto& dir = ref.dir;
     namespace fs = std::filesystem;
     const auto meta = dir + "/.kapitsa";
     const auto parts = meta + "/parts";
@@ -1351,10 +1489,19 @@ struct PinnedRepair {
            (!S_ISLNK(st.st_mode) || p == parts || p.starts_with(parts + "/"))))
         throw Error("Can't stage a pinned repair with " + tilde(p) + ".");
     }
-    std::string tmp = dirname_of(dir) + "/.kapitsa-pin-repair.XXXXXX";
+    if (!scratch.empty()) return model();
+    std::string tmp = dirname_of(dir) + "/" + std::string(kRepairPrefix) + "XXXXXX";
     if (!mkdtemp(tmp.data())) throw Error(disk_error(errno, tmp));
     scratch = std::move(tmp);
-    const auto dst = scratch + "/model";
+    key = fs::path(dir).filename().string();
+    pin = ref.name;
+    token = repair_uuid();
+    const auto installed = json::parse(read_text(manifest_path(dir)), nullptr, false);
+    if (installed.is_object() && installed.contains("commit") && installed["commit"].is_string())
+      commit = installed["commit"].get<std::string>();
+    save();
+    if (link(lock.c_str(), source_lock().c_str()) != 0) throw Error(disk_error(errno, source_lock()));
+    const auto dst = model();
     if (copyfile(dir.c_str(), dst.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ACL | COPYFILE_RECURSIVE) != 0)
       throw Error(disk_error(errno, dst));
     const auto staged_lock = dst + "/.kapitsa/lock";
@@ -1364,15 +1511,74 @@ struct PinnedRepair {
     return dst;
   }
 
-  ~PinnedRepair() {
-    if (scratch.empty()) return;
-    std::error_code ec;
-    std::filesystem::remove_all(scratch, ec);
-    if (ec) fprintf(stderr, "Can't remove %s: %s.\n", tilde(scratch).c_str(), ec.message().c_str());
+  void refresh_extras(const std::string& source, const std::vector<std::unique_ptr<Target>>& targets) const {
+    namespace fs = std::filesystem;
+    // Explicit Hub pins own only top-level files. Leave staged targets and their journals alone, and
+    // carry forward everything else from the locked install, including additions since the first attempt.
+    const auto dir = model();
+    auto extra = [&](const fs::path& p) {
+      auto names = [&](const std::string& name) {
+        if (p.filename() == name) return true;
+        std::error_code ec;
+        return strcasecmp(p.filename().c_str(), name.c_str()) == 0 && fs::equivalent(p, p.parent_path() / name, ec);
+      };
+      return !names(".kapitsa") && std::none_of(targets.begin(), targets.end(), [&](const auto& t) {
+        return names(t->label);
+      });
+    };
+    std::vector<fs::path> stale;
+    for (const auto& entry : fs::directory_iterator(dir))
+      if (extra(entry.path())) stale.push_back(entry.path());
+    for (const auto& p : stale) fs::remove_all(p);
+    for (const auto& entry : fs::directory_iterator(source)) {
+      if (!extra(entry.path())) continue;
+      const auto dst = dir + "/" + entry.path().filename().string();
+      if (copyfile(entry.path().c_str(), dst.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ACL | COPYFILE_RECURSIVE) != 0)
+        throw Error(disk_error(errno, dst));
+    }
+  }
+
+  void reclaim(Phase terminal) {
+    if (phase == Phase::Downloading) {
+      phase = terminal;
+      save();
+    }
+    remove();
   }
 };
 
-std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
+std::vector<PinnedRepair> repair_stages() {
+  std::vector<PinnedRepair> stages;
+  const auto root = models_dir();
+  std::unique_ptr<DIR, decltype(&closedir)> d(opendir(root.c_str()), closedir);
+  if (!d) return stages;
+  while (dirent* e = readdir(d.get())) {
+    if (!std::string_view(e->d_name).starts_with(kRepairPrefix)) continue;
+    auto r = PinnedRepair::read(root + "/" + e->d_name);
+    if (!r.key.empty()) stages.push_back(std::move(r));
+  }
+  return stages;
+}
+
+// Repo names are case insensitive, revisions are not. The slot lock also has to match on this filesystem.
+bool same_pin(const std::string& a, const std::string& b) {
+  const auto i = a.find('@'), j = b.find('@');
+  return i != a.npos && i == j && a.compare(i, a.npos, b, j, b.npos) == 0 && strncasecmp(a.c_str(), b.c_str(), i) == 0;
+}
+
+// The caller holds the store-slot lock. Never discard a completed clone simply because its source vanished.
+PinnedRepair recover_pin(const ModelRef& ref, const RepairLock& guard) {
+  PinnedRepair resume;
+  for (auto& r : repair_stages()) {
+    if (!guard.owns(r.key) || !same_pin(r.pin, ref.name)) continue;
+    if (r.published()) r.reclaim(PinnedRepair::Phase::Swapped);
+    else if (r.phase == PinnedRepair::Phase::Discarding || !r.cloned()) r.remove();
+    else if (PinnedRepair::same_lock(r.source_lock(), ref.dir + "/.kapitsa/lock")) resume = std::move(r);
+  }
+  return resume;
+}
+
+std::string ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair repair) {
   for (const auto& d : opt.from) {
     uint64_t sz;
     if (!is_dir(d) && !file_size(d, sz)) throw Error("--from " + d + ": no such folder or file.");
@@ -1400,10 +1606,11 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   const Listing main = gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
   if (ref.kind == ModelRef::kRepo) check_supported(api, auth, main);
 
-  PinnedRepair repair;
-  const bool repair_pin = ref.kind == ModelRef::kRepo && !ref.revision.empty() &&
-                          std::filesystem::exists(std::filesystem::symlink_status(manifest_path(ref.dir)));
-  const std::string dir = repair_pin ? repair.stage(ref.dir) : ref.dir;
+  const bool repair_pin = is_pin(ref) && (!repair.scratch.empty() ||
+      std::filesystem::exists(std::filesystem::symlink_status(manifest_path(ref.dir))));
+  const bool resumed_repair = !repair.scratch.empty();
+  const std::string dir = repair_pin ? repair.stage(ref) : ref.dir;
+  const std::string content_commit = repair_pin && !main.resolved_commit ? "unresolved:" + repair_uuid() : main.commit;
   std::vector<std::unique_ptr<Target>> targets;
   ojson mfiles = ojson::array(), mcomp = ojson::array();
   uint64_t weights_bytes = 0;
@@ -1415,6 +1622,7 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
     t->sha256 = f.sha256;
     t->blob = f.sha256.empty() ? f.blob : "";
     t->id = !f.sha256.empty() ? f.sha256 : f.blob;
+    if (repair_pin && t->id.empty()) t->id = "commit:" + content_commit;
     if (repair_pin && (rel.empty() || rel == "." || rel == ".." || rel.find('\0') != std::string::npos))
       throw Error(ref.repo + " lists an invalid filename.");
     t->final_path = dir + "/" + rel;
@@ -1520,8 +1728,19 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   // A manifest that is no longer current is replaced once the files match the new listing. Check existing
   // files on every incomplete pull: a failed adoption or update can leave .kapitsa/ without a manifest, so neither
   // its presence nor a matching length proves the content. Checks run in parallel (8 files at a time).
-  const bool recheck = unlink(manifest_path(dir).c_str()) == 0;
-  if (repair_pin && !recheck) throw Error(disk_error(errno, manifest_path(dir)));
+  const auto manifest = manifest_path(dir);
+  const bool removed_manifest = unlink(manifest.c_str()) == 0;
+  if (repair_pin && !removed_manifest && errno != ENOENT) throw Error(disk_error(errno, manifest));
+  const bool recheck = repair_pin || removed_manifest;
+  if (repair_pin && repair.commit != content_commit) {
+    // Checksums can establish identity across listings. Size alone cannot, so invalidate only those finals
+    // before recording the new commit. Their part journals are already keyed by commit.
+    for (const auto& t : targets)
+      if (t->size && t->sha256.empty() && t->blob.empty() && unlink(t->final_path.c_str()) != 0 && errno != ENOENT)
+        throw Error(disk_error(errno, t->final_path));
+    repair.commit = content_commit;
+    repair.save();
+  }
   std::vector<char> matches(targets.size(), 1);
   {
     std::vector<size_t> check;
@@ -1702,14 +1921,17 @@ std::string ensure_impl(const ModelRef& ref, const PullOptions& opt) {
   m["total_bytes"] = total;
   m["completed_at"] = now_iso();
   m["kapitsa"] = KAPITSA_VERSION;
-  write_atomic(manifest_path(dir), m.dump(2) + "\n", repair.scratch);
+  if (repair_pin) m["repair_token"] = repair.token;
+  write_atomic(manifest, m.dump(2) + "\n", repair.scratch);
   for (const auto& t : targets)  // the companions' part folders (dflash/ ...), then the parts folder: empty now
     for (std::string d = dirname_of(t->part_path); d.size() > dir.size() + 15 && rmdir(d.c_str()) == 0;) d = dirname_of(d);
   rmdir((dir + "/.kapitsa/parts").c_str());  // (fails harmlessly if something is left)
   if (repair_pin) {
+    if (resumed_repair) repair.refresh_extras(ref.dir, targets);
     if (!is_complete(dir)) throw Error(ref.name + ": staged repair is incomplete; keeping the installed copy.");
     if (g_stop) throw Stopped("Repair stopped. The installed copy is unchanged; run the same command again to retry.");
     if (renamex_np(dir.c_str(), ref.dir.c_str(), RENAME_SWAP) != 0) throw Error(disk_error(errno, ref.dir));
+    repair.reclaim(PinnedRepair::Phase::Swapped);
   }
   return ref.dir;
 }
@@ -1722,10 +1944,18 @@ void stop_downloads() {
 }
 
 std::string ensure(const ModelRef& ref, const PullOptions& opt) {
-  if (ref.kind == ModelRef::kLocal || is_current(ref)) return ref.dir;
+  if (ref.kind == ModelRef::kLocal) return ref.dir;
+  std::optional<RepairLock> guard;
+  PinnedRepair repair;
+  if (is_pin(ref)) {
+    const auto key = std::filesystem::path(ref.dir).filename().string();
+    guard.emplace(key);
+    repair = recover_pin(ref, *guard);
+  }
+  if (is_current(ref)) return ref.dir;
   const bool existed = is_dir(ref.dir);
   try {
-    return ensure_impl(ref, opt);
+    return ensure_impl(ref, opt, std::move(repair));
   } catch (const Stopped&) {
     throw;
   } catch (const Error& e) {
@@ -2057,6 +2287,66 @@ uint64_t freeable_bytes(const std::string& dir) {
     closedir(dd);
   }
   return total;
+}
+
+std::vector<RepairSpace> reclaimable_repairs() {
+  std::map<std::string, RepairSpace> by_owner;
+  for (const auto& hint : repair_stages()) {
+    const RepairLock lock(hint.key, true);
+    if (lock.fd < 0) continue;
+    const auto r = PinnedRepair::read(hint.scratch);
+    if (r.key != hint.key || r.token != hint.token) continue;
+    const auto dir = r.installed_dir();
+    struct stat st;
+    const bool orphan = lstat(dir.c_str(), &st) != 0 && errno == ENOENT;
+    if (!orphan && r.phase != PinnedRepair::Phase::Discarding && !r.published()) continue;
+    if (const uint64_t bytes = freeable_bytes(r.scratch); bytes) {
+      auto& space = by_owner[dir];
+      space.dir = dir;
+      space.pin = r.pin;
+      space.orphan = orphan;
+      space.bytes += bytes;
+    }
+  }
+  std::vector<RepairSpace> out;
+  for (auto& [dir, space] : by_owner) out.push_back(std::move(space));
+  return out;
+}
+
+CacheRemoval remove_cached_model(const std::string& dir, const std::string& pin) {
+  namespace fs = std::filesystem;
+  const auto key = fs::path(dir).filename().string();
+  if (!model_key(key) || dir != models_dir() + "/" + key)
+    throw Error("Refusing to delete " + tilde(dir) + ": not a model folder directly inside " + tilde(models_dir()) + ".");
+  const RepairLock lock(key);
+  CacheRemoval result;
+  auto clear = [&](PinnedRepair& r) {
+    result.bytes += freeable_bytes(r.scratch);
+    r.reclaim(PinnedRepair::Phase::Discarding);
+    result.repair = true;
+  };
+  struct stat st;
+  for (auto& hint : repair_stages()) {
+    if (lock.owns(hint.key)) {
+      clear(hint);
+    } else if (!pin.empty() && same_pin(hint.pin, pin) &&
+               lstat(hint.installed_dir().c_str(), &st) != 0 && errno == ENOENT) {
+      // A legacy flattened pin can have an orphan even after the encoded slot is installed again.
+      const RepairLock legacy(hint.key);
+      auto r = PinnedRepair::read(hint.scratch);
+      if (r.key != hint.key || r.token != hint.token) continue;
+      if (lstat(r.installed_dir().c_str(), &st) != 0 && errno == ENOENT) clear(r);
+    }
+  }
+  if (lstat(dir.c_str(), &st) != 0) {
+    if (errno != ENOENT) throw Error(disk_error(errno, dir));
+    return result;
+  }
+  if (S_ISDIR(st.st_mode)) result.bytes += freeable_bytes(dir);
+  std::error_code ec;
+  result.model = fs::remove_all(dir, ec) != 0;
+  if (ec) throw Error("Can't delete " + tilde(dir) + ": " + ec.message() + ".");
+  return result;
 }
 
 std::vector<Installed> installed() {

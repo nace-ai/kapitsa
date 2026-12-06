@@ -328,6 +328,7 @@ def cli_checks(kapitsa):
     from test_hub_download import auth_checks, download_checks
     download_checks(kapitsa, check)
     auth_checks(kapitsa, check)
+    download_checks(kapitsa, check, interruptions=True)
     home = tempfile.mkdtemp(prefix="kapitsa-test-")
     # a closed port as the Hub: any network access in these checks fails loudly
     env = dict(os.environ, KAPITSA_HOME=home, HF_ENDPOINT="http://127.0.0.1:9", NI_LOG="0")

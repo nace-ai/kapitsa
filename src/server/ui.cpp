@@ -419,6 +419,9 @@ void list() {
                        W));
   }
   o.push_back("");
+  for (const auto& r : hub::reclaimable_repairs())
+    paragraph(o, std::string(r.orphan ? "Orphaned repair" : "Previous repair copy") + ": about " +
+                 hub::fmt_bytes(r.bytes) + " reclaimable with kapitsa " + (r.orphan ? "rm " : "pull ") + r.pin, 2, W, dim);
   const std::string title = section("Every precision"), legend = dim("GB to download  ") + accent(kOk) + dim(" downloaded");
   const int gap = std::min(W, 78) - width(title) - width(legend);
   o.push_back(gap >= 3 ? title + std::string(size_t(gap), ' ') + legend : title);

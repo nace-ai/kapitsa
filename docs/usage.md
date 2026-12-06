@@ -441,6 +441,11 @@ deletes a variant (`kapitsa rm 35b`: the default one, or the only one downloaded
 model that is an APFS clone of
 another copy (Nace Agent's, a `--from` folder, the Hugging Face cache) frees nothing.
 
+If a repair of `org/model@revision` stops, pull the same pin to continue. Kapitsa leaves the installed copy alone until
+its replacement is verified. `kapitsa list` reports estimated space from abandoned repair copies without deleting them.
+Pulling the pin clears its previous copy after an interrupted swap. `kapitsa rm org/model@revision` deletes the pin and
+its repair files, even if the installed copy is already gone.
+
 `kapitsa doctor` counts a model it planned as downloaded once its weights are on disk, not while only their headers are:
 one shard of a split model's weights written is enough.
 

@@ -5,13 +5,206 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 
 
-def download_checks(kapitsa, check):
+def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
+    from hub_repair_resume import check_repair_resume
+
+    shim = root / "repair-checkpoint.dylib"
+    source = Path(__file__).with_name("hub_repair_checkpoint.c")
+    subprocess.run(["cc", "-dynamiclib", "-o", shim, source], check=True)
+    pin = "test/resume@refs/pr/123"
+    weight = "model.safetensors"
+    old = b"A" * (2 << 20)
+    new = b"B" * len(old)
+    weight_entry = next(e for e in listing["siblings"] if e["rfilename"] == weight)
+
+    def offer(commit, data):
+        listing["sha"] = commit
+        files[weight] = data
+        weight_entry.update(size=len(data), lfs={"sha256": hashlib.sha256(data).hexdigest()})
+
+    def snapshot(model):
+        return {p.relative_to(model).as_posix(): p.read_bytes() for p in model.rglob("*") if p.is_file()}
+
+    def cli_env(home, **extra):
+        return dict(env, KAPITSA_HOME=str(home), **extra)
+
+    def cli(home, *args, **extra):
+        return subprocess.run([kapitsa, *args], env=cli_env(home, **extra), capture_output=True, text=True, timeout=30)
+
+    def setup(home):
+        offer("old", old)
+        for ref in (pin, "test/resume"):
+            result = cli(home, "pull", ref)
+            assert result.returncode == 0, result.stderr
+        models = home / "models"
+        neighbor = models / "test--resume"
+        pinned, = (p for p in models.iterdir() if p != neighbor)
+        (pinned / "README.md").unlink()
+        offer("new", new)
+        return models, pinned, neighbor
+
+    cuts = ("clone", "lock-link", "empty-file-publish", "part-size", "part-write", "journal-publish",
+            "before-weights-publish", "weights-publish", "manifest-publish", "before-swap", "after-swap")
+    for cut in cuts:
+        for op in ("pull", "rm"):
+            home = root / f"{cut}-{op}"
+            models, pinned, neighbor = setup(home)
+            before, adjacent = snapshot(pinned), snapshot(neighbor)
+            old_inode = (pinned / weight).stat().st_ino
+            files["EMPTY"] = b""
+            listing["siblings"].append({"rfilename": "EMPTY", "size": 0})
+            server.partial = weight if cut == "journal-publish" else None
+            crashed = cli(home, "pull", pin, DYLD_INSERT_LIBRARIES=str(shim), KAPITSA_REPAIR_CUT=cut)
+            server.partial = None
+            assert crashed.returncode == -signal.SIGKILL and f"repair-cut={cut}" in crashed.stderr, crashed.stderr
+            swapped = cut == "after-swap"
+            assert ((pinned / weight).read_bytes() == new if swapped else snapshot(pinned) == before), cut
+            stage, = models.glob(".kapitsa-pin-repair.*")
+            extras_changed = cut == "before-swap" and op == "pull"
+            if extras_changed:
+                (pinned / "local.txt").write_bytes(b"added between attempts")
+            if cut == "before-weights-publish" and op == "pull":
+                journal = stage / "model/.kapitsa/parts" / (weight + ".part.json")
+                check("full range is journaled before publishing the weight",
+                      journal.is_file() and json.loads(journal.read_text())["done"] == [[0, len(new)]])
+            if swapped:
+                assert (stage / "model" / weight).stat().st_ino == old_inode, cut
+            unowned = models / ".kapitsa-pin-repair.KeepMe"
+            unowned.mkdir()
+            sentinel = unowned / weight
+            sentinel.write_bytes(b"not a repair stage")
+            if swapped and op == "pull":
+                tree = snapshot(models)
+                listed = cli(home, "list", "--json")
+                entries = json.loads(listed.stdout) if listed.returncode == 0 else []
+                check("list reports reclaimable old weights without deleting files",
+                      any(m["name"] == pin and m.get("reclaimable_bytes", 0) >= len(old) for m in entries)
+                      and snapshot(models) == tree, listed.stdout + listed.stderr)
+            # A swapped repair is already current. Its recovery must work offline.
+            server.unavailable = swapped
+            server.requests.clear()
+            recovered = cli(home, op, pin)
+            server.unavailable = False
+            leftovers = set(models.glob(".kapitsa-pin-repair.*")) - {unowned}
+            model_ok = ((pinned / weight).read_bytes() == new if op == "pull" else not pinned.exists())
+            old_retained = any(p.stat().st_ino == old_inode for p in models.glob(".kapitsa-pin-repair.*/model/" + weight))
+            if extras_changed:
+                local = pinned / "local.txt"
+                check("retry keeps a local file added to the install between attempts",
+                      local.is_file() and local.read_bytes() == b"added between attempts", recovered.stderr)
+            if cut == "before-weights-publish" and op == "pull":
+                check("retry does not refetch a part completed just before interruption",
+                      recovered.returncode == 0 and not any(p.endswith("/" + weight) and r for p, r in server.requests),
+                      repr(server.requests))
+            check(f"{cut}: {op} leaves no repair stage or old weight inode",
+                  recovered.returncode == 0 and model_ok and not leftovers and not old_retained
+                  and sentinel.is_file() and sentinel.read_bytes() == b"not a repair stage"
+                  and snapshot(neighbor) == adjacent and (not swapped or not server.requests),
+                  f"leftover stages={len(leftovers)} old inode retained={old_retained}\n{recovered.stderr}")
+            listing["siblings"].pop()
+            files.pop("EMPTY")
+
+    home = root / "unresolved-commit"
+    models, pinned, _ = setup(home)
+    server.unresolved = True
+    weight_entry.pop("lfs")
+    crashed = cli(home, "pull", pin, DYLD_INSERT_LIBRARIES=str(shim), KAPITSA_REPAIR_CUT="weights-publish")
+    assert crashed.returncode == -signal.SIGKILL and "repair-cut=weights-publish" in crashed.stderr, crashed.stderr
+    files[weight] = b"C" * len(new)
+    retried = cli(home, "pull", pin)
+    check("retry never reuses an unhashed weight for an unresolved moving revision",
+          retried.returncode == 0 and (pinned / weight).read_bytes() == files[weight]
+          and not list(models.glob(".kapitsa-pin-repair.*")), retried.stderr)
+    server.unresolved = False
+
+    home = root / "rm-interrupted"
+    models, pinned, _ = setup(home)
+    extra = "local-not-in-listing.txt"
+    (pinned / extra).write_bytes(b"local file")
+    injection = {"DYLD_INSERT_LIBRARIES": str(shim)}
+    crashed = cli(home, "pull", pin, **injection, KAPITSA_REPAIR_CUT="before-swap")
+    assert crashed.returncode == -signal.SIGKILL, crashed.stderr
+    stage, = models.glob(".kapitsa-pin-repair.*")
+    crashed = cli(home, "rm", pin, **injection, KAPITSA_REPAIR_CUT="discard-marked")
+    if crashed.returncode == -signal.SIGKILL and "repair-cut=discard-marked" in crashed.stderr:
+        # Model deletion can be interrupted after only some files are gone.
+        (stage / "model" / extra).unlink()
+        retry = cli(home, "pull", pin)
+        check("retry never publishes a stage that rm started discarding",
+              retry.returncode == 0 and (pinned / extra).is_file() and (pinned / extra).read_bytes() == b"local file"
+              and not list(models.glob(".kapitsa-pin-repair.*")), retry.stderr)
+    else:
+        check("rm records its intent before mutating the stage", False, crashed.stderr)
+
+    home = root / "legacy-orphan"
+    models, pinned, _ = setup(home)
+    legacy = models / "test--resume@refs-pr-123"
+    pinned.rename(legacy)
+    crashed = cli(home, "pull", pin, DYLD_INSERT_LIBRARIES=str(shim), KAPITSA_REPAIR_CUT="after-swap")
+    assert crashed.returncode == -signal.SIGKILL and "repair-cut=after-swap" in crashed.stderr, crashed.stderr
+    moved = home / "moved-install"
+    legacy.rename(moved)
+    before = snapshot(home)
+    listed = cli(home, "list", "--json")
+    entries = json.loads(listed.stdout) if listed.returncode == 0 else []
+    check("list reports a legacy orphan without touching it or creating a lock",
+          any(m.get("kind") == "orphaned_repair" and m["name"] == pin and m["reclaimable_bytes"] >= len(old)
+              for m in entries) and snapshot(home) == before, listed.stdout + listed.stderr)
+    repulled = cli(home, "pull", pin)
+    assert repulled.returncode == 0 and pinned.is_dir(), repulled.stderr
+    removed = cli(home, "rm", pin)
+    check("one rm removes the reinstalled pin and its legacy orphan",
+          removed.returncode == 0 and "Deleted" in removed.stdout and not pinned.exists()
+          and not list(models.glob(".kapitsa-pin-repair.*")) and (moved / weight).read_bytes() == new,
+          removed.stdout + removed.stderr)
+
+    home = root / "active"
+    models, pinned, _ = setup(home)
+    before = snapshot(pinned)
+    entered, release = threading.Event(), threading.Event()
+
+    def pause(path, span):
+        if path.endswith("/" + weight) and span:
+            entered.set()
+            if not release.wait(15):
+                raise RuntimeError("timed out waiting to release repair request")
+
+    server.observe = pause
+    with subprocess.Popen([kapitsa, "pull", pin], env=cli_env(home), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as active:
+        try:
+            assert entered.wait(10), "repair never requested its weight range"
+            stage, = models.glob(".kapitsa-pin-repair.*")
+            part = stage / "model/.kapitsa/parts" / (weight + ".part")
+            # The paused request owns this part. Other ranges and journals may still be published by the first pull.
+            staged_before = (stage.stat().st_ino, part.stat().st_ino, part.read_bytes())
+            for args in [("pull", pin), ("rm", pin), ("list", "--json")]:
+                result = cli(home, *args)
+                if args[0] == "list":
+                    ok = result.returncode == 0 and not any(m.get("reclaimable_bytes") for m in json.loads(result.stdout))
+                else:
+                    ok = result.returncode != 0
+                check(f"active repair: {args[0]} leaves the stage and install alone",
+                      ok and part.is_file() and (stage.stat().st_ino, part.stat().st_ino, part.read_bytes()) == staged_before
+                      and snapshot(pinned) == before, result.stderr)
+        finally:
+            server.observe = None
+            release.set()
+        _, stderr = active.communicate(timeout=30)
+    check("active repair publishes and frees the stage after the range completes",
+          active.returncode == 0 and (pinned / weight).read_bytes() == new
+          and not list(models.glob(".kapitsa-pin-repair.*")), stderr)
+    check_repair_resume(kapitsa, root, shim, check)
+
+
+def download_checks(kapitsa, check, interruptions=False):
     config = json.dumps({"model_type": "qwen3_5", "linear_num_value_heads": 1,
                          "num_hidden_layers": 1}).encode()
     files = {"config.json": config, "model.safetensors": b"new weights",
@@ -35,16 +228,20 @@ def download_checks(kapitsa, check):
             pass
 
         def do_GET(self):
-            self.server.requests.append((self.path, self.headers.get("Range")))
+            span = self.headers.get("Range")
+            name = self.path.rsplit("/", 1)[-1]
+            self.server.requests.append((self.path, span))
+            if observe := self.server.observe:
+                observe(self.path, span)
             if self.server.unavailable:
                 self.send_error(404)
                 return
             if self.path in ("/api/models/test/resume/revision/main?blobs=true",
                              "/api/models/test/resume/revision/refs%2Fpr%2F123?blobs=true"):
-                data = json.dumps(listing).encode()
-            elif self.path.startswith(f"/test/resume/resolve/{listing['sha']}/"):
-                name = self.path.rsplit("/", 1)[1]
-                if name not in files or name == self.server.missing:
+                data = json.dumps({k: v for k, v in listing.items() if k != "sha" or not self.server.unresolved}).encode()
+            elif self.path.startswith(f"/test/resume/resolve/{'refs%2Fpr%2F123' if self.server.unresolved else listing['sha']}/"):
+                if (name not in files or name == self.server.missing or
+                        (name == self.server.partial and span and not span.startswith("bytes=0-"))):
                     self.send_error(404)
                     return
                 data = files[name]
@@ -55,8 +252,10 @@ def download_checks(kapitsa, check):
                 return
             status = 200
             content_range = None
-            if span := self.headers.get("Range"):
+            if span:
                 first, last = map(int, span.removeprefix("bytes=").split("-"))
+                if name == self.server.partial:
+                    last = min(last, len(data) // 2 - 1)
                 content_range = f"bytes {first}-{last}/{len(data)}"
                 data = data[first:last + 1]
                 status = 206
@@ -65,13 +264,20 @@ def download_checks(kapitsa, check):
             if content_range:
                 self.send_header("Content-Range", content_range)
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                # A checkpoint may kill the client while the server is still sending its range.
+                pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
     server.requests = []
+    server.observe = None
+    server.unresolved = False
     server.unavailable = False
     server.corrupt = False
     server.missing = None
+    server.partial = None
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -83,6 +289,10 @@ def download_checks(kapitsa, check):
                        HUGGINGFACE_HUB_CACHE=str(root / "hf" / "hub"), HF_TOKEN="",
                        HUGGING_FACE_HUB_TOKEN="", HF_TOKEN_PATH=str(root / "no-token"),
                        KAPITSA_NO_AUTO_UPDATE="1", KAPITSA_NO_PROMPT="1", NI_LOG="0")
+
+            if interruptions:
+                interrupted_pin_checks(root, env, server, listing, files, kapitsa, check)
+                return
 
             def pull(home, model_ref="test/resume"):
                 return subprocess.run([kapitsa, "pull", model_ref],
@@ -397,9 +607,11 @@ def auth_checks(kapitsa, check):
 
 
 if __name__ == "__main__":
+    results = []
     failures = []
 
     def report(name, ok, detail=""):
+        results.append(ok)
         print(("PASS " if ok else "FAIL ") + name)
         if not ok:
             failures.append(name)
@@ -407,6 +619,13 @@ if __name__ == "__main__":
                 print(detail)
 
     kapitsa = str(Path(sys.argv[1] if len(sys.argv) > 1 else "build/kapitsa").resolve())
-    download_checks(kapitsa, report)
-    auth_checks(kapitsa, report)
+    args = sys.argv[2:]
+    if args not in ([], ["--interruptions"], ["--all"]):
+        sys.exit("usage: test_hub_download.py [kapitsa] [--interruptions|--all]")
+    if args != ["--interruptions"]:
+        download_checks(kapitsa, report)
+        auth_checks(kapitsa, report)
+    if args:
+        download_checks(kapitsa, report, interruptions=True)
+    print(f"Hub checks: {sum(results)} passed, {len(failures)} failed")
     sys.exit(bool(failures))
