@@ -1,122 +1,257 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-Hans">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
 <title>Kapitsa</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111'/%3E%3Cpath d='M10 7v18M22 7l-9 9 9 9' stroke='%23fff' stroke-width='3.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
-:root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--muted:#6b6b6b;--line:#e3e3e3;--soft:#f4f4f4;--accent:#1f6feb;--err:#b42318;--code:#f6f6f6}
-@media (prefers-color-scheme:dark){:root{--bg:#1b1b1b;--fg:#ececec;--muted:#a3a3a3;--line:#343434;--soft:#262626;--accent:#6ea8fe;--err:#ff8a80;--code:#232323}}
+/* Kapitsa chat page: the layout follows Apple's Human Interface Guidelines for a Mac window app. A sidebar of
+   conversations, a toolbar, the conversation, and an inspector for sampling. Glass only on the functional layer
+   (sidebar, toolbar, composer); content stays opaque. The system decides light or dark; there is no theme switch here. */
+:root{color-scheme:light dark;
+  --bg:#fff;--bg2:#f5f5f7;--fg:#1d1d1f;--muted:#5e5e63;--line:#d9d9de;--soft:#ececf0;--accent:#0066cc;--on-accent:#fff;
+  --err:#b42318;--code:#f5f5f7;--ok:#1a7f37;
+  --glass:rgba(246,246,248,.72);--glass-solid:#f2f2f5;--shadow:0 8px 30px rgba(0,0,0,.14);
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,monospace;--sbw:272px;--inw:296px;--r:10px}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#1c1c1e;--bg2:#161618;--fg:#f5f5f7;--muted:#a1a1a6;--line:#3a3a3e;--soft:#2c2c2e;--accent:#4da3ff;--on-accent:#06223f;
+  --err:#ff8a80;--code:#232326;--ok:#5dd47a;--glass:rgba(40,40,44,.72);--glass-solid:#262629;--shadow:0 8px 30px rgba(0,0,0,.5)}}
+@media (prefers-contrast:more){:root{--muted:#3c3c40;--line:#6e6e73}
+  @media (prefers-color-scheme:dark){:root{--muted:#d0d0d5;--line:#98989d}}}
+@media (prefers-reduced-transparency:reduce){:root{--glass:var(--glass-solid)}}
 *{box-sizing:border-box}
 html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column}
-button,input,textarea{font:inherit;color:inherit}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 var(--font);-webkit-font-smoothing:antialiased;overflow:hidden}
+button,input,textarea,select{font:inherit;color:inherit}
 button{cursor:pointer}
+button:disabled{cursor:default}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid var(--line)}
-header h1{margin:0;font-size:16px;font-weight:650;letter-spacing:-.01em}
-#model{color:var(--muted);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.model-wrap{display:flex;align-items:center;gap:8px}
-.model-select{color:var(--fg);background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:4px 8px;font-size:13px;font-weight:500;max-width:280px;text-overflow:ellipsis;cursor:pointer;outline:none}
-.model-select:hover:not(:disabled){border-color:var(--muted)}
-.model-select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-.model-select:disabled{opacity:.6;cursor:wait}
-.model-select optgroup{font-weight:600;color:var(--muted);background:var(--bg)}
-.model-select option{font-weight:normal;color:var(--fg);background:var(--bg)}
-.model-status{color:var(--accent);font-size:12px;font-weight:500}
-.spacer{flex:1}
-.tool{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);user-select:none}
-.tool input{margin:0}
-.btn{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:5px 10px;font-size:13px}
-.btn:hover{background:var(--soft)}
-main{flex:1;overflow-y:auto}
-#log{max-width:780px;margin:0 auto;padding:20px 16px 8px}
-.empty{color:var(--muted);text-align:center;margin-top:18vh}
-.empty b{display:block;color:var(--fg);font-size:20px;font-weight:600;margin-bottom:6px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+[hidden]{display:none!important}
+svg.i{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+
+.app{display:grid;grid-template-columns:var(--sbw) minmax(0,1fr) 0;height:100dvh;transition:grid-template-columns .22s ease}
+.app.no-side{grid-template-columns:0 minmax(0,1fr) 0}
+.app.ins{grid-template-columns:var(--sbw) minmax(0,1fr) var(--inw)}
+.app.no-side.ins{grid-template-columns:0 minmax(0,1fr) var(--inw)}
+@media (prefers-reduced-motion:reduce){.app{transition:none}}
+
+/* sidebar */
+#side{background:var(--glass);-webkit-backdrop-filter:saturate(1.6) blur(22px);backdrop-filter:saturate(1.6) blur(22px);
+  border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0;overflow:hidden;padding-top:env(safe-area-inset-top)}
+.side-top{display:flex;align-items:center;gap:8px;padding:12px 12px 6px}
+.brand{font-weight:650;font-size:17px;letter-spacing:-.01em;flex:1;display:flex;align-items:center;gap:8px}
+.brand svg{width:22px;height:22px}
+.search{margin:4px 12px 8px;position:relative}
+.search input{width:100%;height:30px;border-radius:8px;border:1px solid var(--line);background:var(--soft);padding:0 10px 0 30px;font-size:13px}
+.search svg{position:absolute;left:9px;top:6px;width:16px;height:16px;color:var(--muted)}
+#list{flex:1;overflow-y:auto;padding:0 8px 12px}
+.grp{font-size:12px;font-weight:600;color:var(--muted);padding:12px 8px 4px}
+.item{display:flex;align-items:center;gap:4px;border-radius:8px;padding:0 2px 0 0;margin-bottom:1px}
+.item:hover{background:var(--soft)}
+.item.on{background:var(--accent);color:var(--on-accent)}
+.item.on .meta,.item.on .del{color:inherit}
+.item .pick{flex:1;min-width:0;text-align:left;background:none;border:0;padding:6px 10px;border-radius:8px}
+.item .t{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px;line-height:1.35}
+.item .meta{display:block;font-size:12px;color:var(--muted);line-height:1.3}
+.item .del{opacity:0;width:28px;height:28px;border-radius:6px;border:0;background:none;color:var(--muted);display:grid;place-items:center}
+.item:hover .del,.item:focus-within .del{opacity:1}
+.item .del:hover{background:rgba(127,127,127,.2)}
+.side-empty{color:var(--muted);font-size:13px;padding:18px 12px;text-align:center}
+.side-foot{border-top:1px solid var(--line);padding:8px 12px calc(8px + env(safe-area-inset-bottom));font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--err)}
+
+/* toolbar + content */
+#main{display:flex;flex-direction:column;min-width:0;min-height:0;position:relative}
+.bar{display:flex;align-items:center;gap:8px;padding:8px 12px;padding-top:calc(8px + env(safe-area-inset-top));background:var(--glass);
+  -webkit-backdrop-filter:saturate(1.6) blur(22px);backdrop-filter:saturate(1.6) blur(22px);border-bottom:1px solid var(--line);z-index:5;min-height:52px}
+.ib{width:32px;height:32px;border-radius:8px;border:0;background:none;display:grid;place-items:center;color:var(--fg);flex:none}
+.ib:hover{background:var(--soft)}
+.ib[aria-pressed=true],.ib[aria-expanded=true]{background:var(--soft);color:var(--accent)}
+.ttl{min-width:90px;flex:1 1 90px}
+.ttl h1{margin:0;font-size:15px;font-weight:650;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ttl p{margin:0;font-size:12px;color:var(--muted);line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.model-select{background:var(--soft);border:1px solid var(--line);border-radius:8px;height:30px;padding:0 8px;font-size:13px;max-width:240px;text-overflow:ellipsis}
+.model-select:disabled{opacity:.6}
+.model-select optgroup{color:var(--muted);background:var(--bg)}
+.model-select option{color:var(--fg);background:var(--bg)}
+.sw{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--fg);background:none;border:0;padding:4px 6px;border-radius:8px}
+.sw:hover{background:var(--soft)}
+.sw i{width:34px;height:20px;border-radius:10px;background:var(--line);position:relative;transition:background .15s;flex:none}
+.sw i::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.35);transition:transform .15s}
+.sw[aria-checked=true] i{background:var(--ok)}
+.sw[aria-checked=true] i::after{transform:translateX(14px)}
+@media (prefers-reduced-motion:reduce){.sw i,.sw i::after{transition:none}}
+.banner{padding:6px 14px;font-size:13px;background:var(--soft);border-bottom:1px solid var(--line);color:var(--fg)}
+.banner.err{color:var(--err)}
+
+main{flex:1;overflow-y:auto;overscroll-behavior:contain}
+#log{max-width:780px;margin:0 auto;padding:22px 18px 10px}
+.empty{color:var(--muted);text-align:center;margin-top:16vh}
+.empty b{display:block;color:var(--fg);font-size:22px;font-weight:650;margin-bottom:6px}
+.empty .chips{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:18px}
+.chip{border:1px solid var(--line);background:var(--bg);border-radius:16px;padding:6px 14px;font-size:13px;color:var(--fg)}
+.chip:hover{background:var(--soft)}
 .msg{margin:0 0 22px}
-.user{display:flex;justify-content:flex-end}
-.user .text{background:var(--soft);border-radius:16px;padding:8px 14px;max-width:85%;white-space:pre-wrap;overflow-wrap:anywhere}
+.user{display:flex;flex-direction:column;align-items:flex-end}
+.user .text{background:var(--accent);color:var(--on-accent);border-radius:18px 18px 4px 18px;padding:8px 14px;max-width:85%;white-space:pre-wrap;overflow-wrap:anywhere}
+.user .imgs{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-bottom:6px}
+.user .imgs img{display:block;max-height:160px;max-width:240px;border-radius:10px;border:1px solid var(--line);object-fit:cover}
 .bot .text{overflow-wrap:anywhere}
-.bot .text>:first-child{margin-top:0}
-.bot .text>:last-child{margin-bottom:0}
+.bot .text>:first-child{margin-top:0}.bot .text>:last-child{margin-bottom:0}
 details.think{margin:0 0 10px;border-left:2px solid var(--line);padding:0 0 0 12px;color:var(--muted);font-size:14px}
-details.think summary{cursor:pointer;list-style-position:outside;margin-left:14px}
+details.think summary{cursor:pointer;margin-left:14px}
 details.think div{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:4px}
-.stats{color:var(--muted);font-size:12px;margin-top:8px}
+.stats{color:var(--muted);font-size:12px;margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .error{color:var(--err)}
-pre{position:relative;background:var(--code);border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.5}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em}
+.tree{border:0;background:none;color:var(--accent);padding:2px;border-radius:6px;display:inline-grid;place-items:center}
+.tree:hover{background:var(--soft)}
+.tree svg{width:16px;height:16px}
+.pop{margin:6px 0 0;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r);background:var(--bg2);font-size:13px;color:var(--fg);max-width:520px;box-shadow:var(--shadow)}
+.pop b{display:block;margin-bottom:4px}
+.acts{display:flex;gap:2px;margin-top:4px;opacity:.0;transition:opacity .12s}
+.msg:hover .acts,.msg:focus-within .acts,.msg.last .acts{opacity:1}
+body.busy .acts{display:none}
+.act{border:0;background:none;color:var(--muted);font-size:12px;padding:3px 8px;border-radius:6px;display:inline-flex;gap:4px;align-items:center}
+.act:hover{background:var(--soft);color:var(--fg)}
+.act.re,.act.ed{display:none}
+.msg.last .act.re,.msg.lastuser .act.ed{display:inline-flex}
+pre{position:relative;background:var(--code);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.5}
+code{font-family:var(--mono);font-size:.92em}
 :not(pre)>code{background:var(--code);border:1px solid var(--line);border-radius:5px;padding:0 4px}
 pre .copy{position:absolute;top:6px;right:6px;font-size:12px;padding:2px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--muted)}
 table{border-collapse:collapse;margin:8px 0;display:block;overflow-x:auto}
 th,td{border:1px solid var(--line);padding:4px 10px;text-align:left}
 blockquote{margin:8px 0;padding-left:12px;border-left:3px solid var(--line);color:var(--muted)}
 a{color:var(--accent)}
-footer{padding:8px 16px 14px}
-#form{max-width:780px;margin:0 auto;display:flex;gap:8px;align-items:flex-end;border:1px solid var(--line);border-radius:14px;padding:8px 8px 8px 14px;background:var(--bg)}
+
+footer{padding:6px 14px calc(12px + env(safe-area-inset-bottom))}
+#pending{max-width:780px;margin:0 auto 6px;display:flex;gap:8px;flex-wrap:wrap}
+#pending:empty{display:none}
+.thumb{position:relative}
+.thumb img{display:block;max-height:72px;max-width:120px;border-radius:8px;border:1px solid var(--line);object-fit:cover}
+.thumb button{position:absolute;top:-6px;right:-6px;width:22px;height:22px;border-radius:11px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-size:12px;line-height:18px;padding:0}
+#form{max-width:780px;margin:0 auto;display:flex;gap:6px;align-items:flex-end;border:1px solid var(--line);border-radius:18px;padding:6px 6px 6px 8px;background:var(--glass);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
 #form:focus-within{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-textarea{flex:1;border:0;outline:0;resize:none;background:transparent;max-height:40vh;padding:6px 0;line-height:1.5}
-textarea:focus-visible{outline:0}
-#send,#stop{border:0;border-radius:10px;padding:7px 14px;background:var(--fg);color:var(--bg);font-weight:600}
-#send:disabled{opacity:.35;cursor:default}
+#form.drop{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}
+textarea{border:0;outline:0;resize:none;background:transparent}
+#input{flex:1;max-height:40vh;padding:6px 2px;line-height:1.5}
+#input:focus-visible{outline:0}
+#send,#stop{border:0;border-radius:15px;height:32px;min-width:32px;padding:0 14px;background:var(--accent);color:var(--on-accent);font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:4px}
+#send:disabled{opacity:.35}
 #stop{background:var(--soft);color:var(--fg);border:1px solid var(--line)}
 .hint{max-width:780px;margin:6px auto 0;color:var(--muted);font-size:12px;text-align:center}
-dialog{border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--fg);padding:18px;max-width:420px}
+
+/* inspector */
+#ins{background:var(--bg2);border-left:1px solid var(--line);overflow:hidden;min-width:0;display:flex;flex-direction:column}
+.ins-in{width:var(--inw);overflow-y:auto;padding:calc(14px + env(safe-area-inset-top)) 16px 20px;flex:1}
+.ins-in h2{font-size:15px;margin:0 0 2px}
+.ins-h{display:flex;align-items:center;justify-content:space-between}
+.grab,.done{display:none}
+.ins-in .sub{font-size:12px;color:var(--muted);margin:0 0 14px}
+.f{margin:0 0 16px}
+.f label,.f .lb{display:flex;justify-content:space-between;font-size:13px;font-weight:600;margin-bottom:5px}
+.f .v{font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
+.f textarea,.f input[type=number]{width:100%;border:1px solid var(--line);border-radius:8px;background:var(--bg);padding:7px 9px;font-size:13px}
+.f textarea{min-height:84px;resize:vertical}
+.f input[type=range]{width:100%;accent-color:var(--accent)}
+.f .note{font-size:12px;color:var(--muted);margin-top:4px}
+.btn{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:5px 12px;font-size:13px}
+.btn:hover{background:var(--soft)}
+.btn.p{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:600}
+
+/* toast, dialog, scrim */
+#toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--glass-solid);border:1px solid var(--line);
+  box-shadow:var(--shadow);border-radius:12px;padding:8px 8px 8px 14px;display:flex;gap:12px;align-items:center;font-size:13px;z-index:30;max-width:min(92vw,460px)}
+dialog{border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--fg);padding:18px;max-width:420px;box-shadow:var(--shadow)}
 dialog::backdrop{background:#0006}
 dialog form{display:grid;gap:10px}
 dialog p{margin:0;color:var(--muted);font-size:13px}
 dialog input{width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
 dialog .btn{justify-self:end}
-.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-#attach{border:0;background:transparent;color:var(--muted);padding:6px 4px;font-size:20px;line-height:1}
-#attach:hover{color:var(--fg)}
-#form.drop{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}
-#pending{max-width:780px;margin:0 auto 6px;display:flex;gap:8px;flex-wrap:wrap}
-#pending:empty{display:none}
-.thumb{position:relative}
-.thumb img,.user .imgs img{display:block;max-height:72px;max-width:120px;border-radius:8px;border:1px solid var(--line);object-fit:cover}
-.thumb button{position:absolute;top:-6px;right:-6px;width:20px;height:20px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-size:12px;line-height:16px;padding:0}
-.user{flex-direction:column;align-items:flex-end}
-.user .imgs{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-bottom:6px}
-.user .imgs img{max-height:160px;max-width:240px}
+#scrim{display:none}
+
+@media (max-width:899px){
+  .app,.app.no-side,.app.ins,.app.no-side.ins{display:block}
+  #main{height:100dvh}
+  #side{position:fixed;inset:0 auto 0 0;width:min(86vw,320px);z-index:20;transform:translateX(-102%);transition:transform .22s ease;border-right:1px solid var(--line);background:var(--glass-solid)}
+  .app.open-side #side{transform:none;box-shadow:var(--shadow)}
+  #ins{position:fixed;inset:auto 0 0 0;max-height:78dvh;z-index:20;border:1px solid var(--line);border-bottom:0;border-radius:16px 16px 0 0;transform:translateY(104%);transition:transform .22s ease;box-shadow:var(--shadow)}
+  .app.open-ins #ins{transform:none}
+  .ins-in{width:auto;padding-top:8px}
+  .grab{display:block;width:36px;height:5px;border-radius:3px;background:var(--line);margin:0 auto 10px}
+  .done{display:inline-block}
+  #scrim{position:fixed;inset:0;background:#0004;z-index:15}
+  .app.open-side #scrim,.app.open-ins #scrim{display:block}
+  .model-select{max-width:140px}
+  .sw span{display:none}
+}
+@media (max-width:1240px){.sw span{display:none}.model-select{max-width:170px}}
+@media (max-width:560px){.model-select{max-width:112px}.ttl{min-width:56px;flex-basis:56px}.sw{padding:4px 2px}.hint{display:none}.bar{gap:4px;padding:6px 8px;padding-top:calc(6px + env(safe-area-inset-top))}}
+@media (prefers-reduced-motion:reduce){#side,#ins{transition:none}}
 </style>
 </head>
 <body>
-<header>
-  <h1>Kapitsa</h1>
-  <div class="model-wrap" title="Switch active model">
-    <select id="model-select" class="model-select" aria-label="Select Model" disabled>
-      <option value="" disabled selected>connecting…</option>
-    </select>
-    <span id="model-status" class="model-status" hidden></span>
-    <span id="model" class="sr">connecting…</span>
+<div class="app" id="app">
+<aside id="side" aria-label="对话">
+  <div class="side-top">
+    <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="currentColor" opacity=".9"/><path d="M10 7v18M22 7l-9 9 9 9" stroke="var(--bg)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>Kapitsa</div>
+    <button class="ib" id="new" type="button" title="新对话（⇧⌘O）" aria-label="新对话"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
   </div>
-  <span class="spacer"></span>
-  <label class="tool" title="Let the model reason before it answers"><input type="checkbox" id="think" checked> Thinking</label>
-  <button class="btn" id="new" type="button">New chat</button>
-</header>
-<main id="scroll"><div id="log" aria-label="Conversation"></div></main>
-<footer>
-  <div id="pending" aria-label="Images to send"></div>
-  <form id="form">
-    <button id="attach" type="button" title="Attach images (or paste / drop them)" aria-label="Attach images">+</button>
-    <input id="file" type="file" accept="image/*" multiple hidden>
-    <label class="sr" for="input">Message</label>
-    <textarea id="input" rows="1" placeholder="Message Kapitsa" autocomplete="off" autofocus></textarea>
-    <button id="send" type="submit" disabled>Send</button>
-    <button id="stop" type="button" hidden>Stop</button>
-  </form>
-  <p class="hint">Enter sends, Shift+Enter adds a line. Paste or drop images to ask about them. Runs on this Mac; nothing leaves it.</p>
-  <p class="sr" id="status" aria-live="polite"></p>
-</footer>
+  <div class="search"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/></svg><label class="sr" for="q">搜索对话</label><input id="q" type="search" placeholder="搜索" autocomplete="off"></div>
+  <div id="list" role="list"></div>
+  <div class="side-foot"><span class="dot" id="conn"></span><span id="conn-t">连接中…</span></div>
+</aside>
+<div id="scrim"></div>
+<div id="main">
+  <header class="bar">
+    <button class="ib" id="tside" type="button" title="显示或隐藏对话列表" aria-label="显示或隐藏对话列表" aria-expanded="true"><svg class="i" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="M9.5 5v14"/></svg></button>
+    <div class="ttl"><h1 id="title">新对话</h1><p id="sub">连接中…</p></div>
+    <label class="sr" for="model-select">模型</label>
+    <select id="model-select" class="model-select" title="切换当前模型" disabled><option value="" disabled selected>连接中…</option></select>
+    <button class="sw" id="think" type="button" role="switch" aria-checked="true" title="让模型先思考再回答"><i></i><span>思考</span></button>
+    <button class="ib" id="tins" type="button" title="对话设置" aria-label="对话设置" aria-expanded="false"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
+  </header>
+  <div class="banner" id="model-status" hidden></div>
+  <main id="scroll"><div id="log" aria-label="对话内容"></div></main>
+  <footer>
+    <div id="pending" aria-label="待发送的图片"></div>
+    <form id="form">
+      <button class="ib" id="attach" type="button" title="添加图片（也可粘贴或拖入）" aria-label="添加图片"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+      <input id="file" type="file" accept="image/*" multiple hidden>
+      <label class="sr" for="input">消息</label>
+      <textarea id="input" rows="1" placeholder="给 Kapitsa 发消息" autocomplete="off" autofocus></textarea>
+      <button id="send" type="submit" disabled aria-label="发送">发送</button>
+      <button id="stop" type="button" hidden aria-label="停止生成">停止</button>
+    </form>
+    <p class="hint">回车发送，Shift+回车换行。粘贴或拖入图片即可就图提问。一切都在这台 Mac 上运行，内容不会离开它。</p>
+    <p class="sr" id="status" aria-live="polite"></p>
+  </footer>
+</div>
+<aside id="ins" aria-label="对话设置">
+  <div class="ins-in">
+    <div class="grab" aria-hidden="true"></div><div class="ins-h"><h2>对话设置</h2><button class="btn p done" id="idone" type="button">完成</button></div><p class="sub">只作用于当前对话；留空或“默认”表示不发送，用模型自己的设定。</p>
+    <div class="f"><label for="sys">系统提示</label><textarea id="sys" placeholder="例如：用简洁的中文回答。"></textarea><div class="note">每次提问前都会发送。</div></div>
+    <div class="f"><div class="lb"><label for="temp">温度</label><span class="v" id="temp-v">默认</span></div><input id="temp" type="range" min="0" max="2" step="0.05" value="0.7"></div>
+    <div class="f"><div class="lb"><label for="topp">Top P</label><span class="v" id="topp-v">默认</span></div><input id="topp" type="range" min="0" max="1" step="0.01" value="0.95"></div>
+    <div class="f"><label for="topk">Top K</label><input id="topk" type="number" min="0" step="1" placeholder="默认"></div>
+    <div class="f"><label for="maxt">最大回复词元数</label><input id="maxt" type="number" min="1" step="1" placeholder="自动（模型上下文的剩余空间）"><div class="note" id="ctx-note"></div></div>
+    <button class="btn" id="reset" type="button">恢复默认</button>
+  </div>
+</aside>
+</div>
+<div id="toast" role="status" hidden></div>
 <dialog id="keydlg">
   <form method="dialog" id="keyform">
-    <strong>This server needs an API key</strong>
-    <p>It was started with <code>--api-key</code>. The key stays in this browser.</p>
-    <label class="sr" for="key">API key</label>
-    <input id="key" type="password" autocomplete="off" placeholder="API key">
-    <button class="btn" value="ok">Save</button>
+    <strong>这个服务器需要 API 密钥</strong>
+    <p>服务器是用 <code>--api-key</code> 启动的。密钥只保存在这个浏览器里。</p>
+    <label class="sr" for="key">API 密钥</label>
+    <input id="key" type="password" autocomplete="off" placeholder="API 密钥">
+    <button class="btn p" value="ok">保存</button>
   </form>
 </dialog>
 <script>
@@ -126,15 +261,12 @@ const $ = (id) => document.getElementById(id);
 const log = $("log"), scroller = $("scroll"), input = $("input"), send = $("send"), stop = $("stop");
 const store = { get(k, d) { try { const v = localStorage.getItem("kapitsa." + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
                 set(k, v) { try { localStorage.setItem("kapitsa." + k, JSON.stringify(v)); } catch {} } };
-let messages = store.get("chat", []);   // {role, content, images?, reasoning?, stats?}
 let pending = [];                       // data: URLs of the images to send with the next message
 let modelId = "", busy = null;
 // The active model's usable context in tokens: the reply's own budget, reasoning included, so a page that sends a
 // request without max_tokens does not fall back to the API's 16384 and cut a thinking model off mid-thought.
 let contextFit = 0;
 let contextTries = 10;  // loadModel's retries while the engine is still coming up and reports no context yet
-$("think").checked = store.get("think", true);
-$("think").onchange = () => store.set("think", $("think").checked);
 
 function headers() {
   const h = { "Content-Type": "application/json" };
@@ -175,7 +307,7 @@ function md(src) {
       const fence = m[1], body = [];
       for (i++; i < lines.length && !lines[i].trim().startsWith(fence); i++) body.push(lines[i]);
       i++;
-      out.push('<pre><button class="copy" type="button">Copy</button><code' + (m[2] ? ' data-lang="' + esc(m[2]) + '"' : "") + ">" + esc(body.join("\n")) + "</code></pre>");
+      out.push('<pre><button class="copy" type="button">复制</button><code' + (m[2] ? ' data-lang="' + esc(m[2]) + '"' : "") + ">" + esc(body.join("\n")) + "</code></pre>");
       continue;
     }
     if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flush(); const n = Math.min(6, m[1].length + 2); out.push("<h" + n + ">" + inline(m[2]) + "</h" + n + ">"); i++; continue; }
@@ -211,23 +343,37 @@ function md(src) {
   return out.join("");
 }
 
+
 // ---- view
-// follow the answer while the reader is at the bottom; scrolling up stops that, scrolling back down resumes it
+const ICON = {
+  copy: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2.5"/><path d="M16 8V6.5A2.5 2.5 0 0 0 13.5 4h-7A2.5 2.5 0 0 0 4 6.5v7A2.5 2.5 0 0 0 6.5 16H8"/></svg>',
+  redo: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8a8 8 0 1 0 1.5 6M19 4v4h-4"/></svg>',
+  edit: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/></svg>',
+  trash: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>',
+  // a miniature of the draft tree: a trunk, three branches, the accepted path drawn solid
+  tree: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 21v-8"/><path d="M12 13l-5-4M12 13l5-4" opacity=".45"/><path d="M12 13V4"/><circle cx="12" cy="4" r="1.6" fill="currentColor" stroke="none"/><circle cx="7" cy="9" r="1.3" opacity=".45"/><circle cx="17" cy="9" r="1.3" opacity=".45"/></svg>',
+};
 function nearBottom() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80; }
 function toBottom() { scroller.scrollTop = scroller.scrollHeight; }
 let stick = true;
 scroller.addEventListener("scroll", () => { stick = nearBottom(); }, { passive: true });
+const nf = (n) => Math.round(n).toLocaleString("zh-CN");
 function statsText(s) {
   if (!s) return "";
   const p = [];
-  if (s.tokens) p.push(s.tokens + " tokens");
+  if (s.tokens) p.push(s.tokens + " 个词元");
   if (s.tps) p.push(s.tps.toFixed(1) + " tok/s");
-  if (s.ttft != null && TIMING !== "prefill") p.push(s.ttft.toFixed(2) + " s to first token");
-  if (s.prefillTps && TIMING !== "ttft") p.push(Math.round(s.prefillTps).toLocaleString() + " tok/s prefill" + (s.cached ? " on the " + s.fresh + " uncached prompt tokens" : ""));
-  if (s.cached) p.push(s.cached + " prompt tokens cached");
-  if (s.stopped) p.push("stopped");
-  else if (s.finish === "length") p.push("cut off: the context is full, or the reply hit the server's token limit");
+  if (s.ttft != null && TIMING !== "prefill") p.push("首个词元 " + s.ttft.toFixed(2) + " 秒");
+  if (s.prefillTps && TIMING !== "ttft") p.push("预填充 " + nf(s.prefillTps) + " tok/s" + (s.cached ? "（未缓存的 " + s.fresh + " 个提示词元）" : ""));
+  if (s.cached) p.push("已缓存 " + s.cached + " 个提示词元");
+  if (s.stopped) p.push("已停止");
+  else if (s.finish === "length") p.push("已截断：上下文已满，或回复达到服务器的词元上限");
   return p.join(" · ");
+}
+function popText(s) {
+  const k = s.kf, per = s.tokens && k.cycles ? (s.tokens / k.cycles).toFixed(1) : null;
+  return "<b>这条回复用了草稿加验证</b>草稿模型先提出一棵候选词元树，目标模型一次验证整棵树，只保留它认可的最长分支，再继续下一轮。" +
+    "本条回复共验证 " + k.cycles + " 轮" + (per ? "，平均每轮得到 " + per + " 个词元" : "") + "。草稿来源：" + esc(k.source) + "。";
 }
 function renderBot(el, m, live) {
   let think = el.querySelector("details.think");
@@ -240,12 +386,24 @@ function renderBot(el, m, live) {
       think.querySelector("summary").addEventListener("click", () => { think.dataset.user = "1"; });
       el.prepend(think);
     }
-    think.querySelector("summary").textContent = live && !m.content ? "Thinking…" : "Thought for " + (m.stats && m.stats.think != null ? m.stats.think.toFixed(1) + " s" : "a moment");
+    think.querySelector("summary").textContent = live && !m.content ? "思考中…" : "思考了 " + (m.stats && m.stats.think != null ? m.stats.think.toFixed(1) + " 秒" : "片刻");
     think.querySelector("div").textContent = m.reasoning;
     if (live && m.content && !think.dataset.user) think.open = false;
   }
   el.querySelector(".text").innerHTML = m.content ? md(m.content) : "";
-  el.querySelector(".stats").textContent = m.error ? "" : statsText(m.stats);
+  const st = el.querySelector(".stats");
+  st.textContent = "";
+  const stt = document.createElement("span");
+  stt.textContent = m.error ? "" : statsText(m.stats);
+  st.append(stt);
+  if (!m.error && m.stats && m.stats.kf) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "tree"; b.setAttribute("aria-expanded", "false");
+    b.title = "这条回复是怎么生成的"; b.setAttribute("aria-label", "这条回复是怎么生成的"); b.innerHTML = ICON.tree;
+    st.append(b);
+    const pop = el.querySelector(".pop");
+    pop.innerHTML = popText(m.stats);
+  }
   const er = el.querySelector(".error");
   er.textContent = m.error || "";
   er.hidden = !m.error;
@@ -256,33 +414,198 @@ function addMessage(m) {
   const el = document.createElement("div");
   el.className = "msg " + (m.role === "user" ? "user" : "bot");
   if (m.role === "user") {
-    el.innerHTML = (m.images && m.images.length ? '<div class="imgs"></div>' : "") + (m.content ? '<div class="text"></div>' : "");
-    for (const u of m.images || []) { const i = document.createElement("img"); i.src = u; i.alt = "image"; el.querySelector(".imgs").append(i); }
+    el.innerHTML = (m.images && m.images.length ? '<div class="imgs"></div>' : "") + (m.content ? '<div class="text"></div>' : "") +
+      '<div class="acts"><button class="act ed" type="button">' + ICON.edit + "编辑</button></div>";
+    for (const u of m.images || []) { const i = document.createElement("img"); i.src = u; i.alt = "图片"; el.querySelector(".imgs").append(i); }
     if (m.content) el.querySelector(".text").textContent = m.content;
   } else {
-    el.innerHTML = '<div class="text"></div><p class="error" hidden></p><div class="stats"></div>';
+    el.innerHTML = '<div class="text"></div><p class="error" hidden></p><div class="stats"></div><div class="pop" hidden></div>' +
+      '<div class="acts"><button class="act cp" type="button">' + ICON.copy + '复制</button><button class="act re" type="button">' + ICON.redo + "重新生成</button></div>";
     renderBot(el, m, false);
   }
   log.append(el);
   return el;
 }
+const SUGGEST = ["用三句话解释什么是推测解码", "帮我把这段话改写得更简洁", "写一个 Python 函数，合并两个有序列表"];
 function renderAll() {
   log.textContent = "";
-  if (!messages.length) log.innerHTML = '<div class="empty"><b>What can I help with?</b>Ask anything. Kapitsa runs the model on this Mac.</div>';
-  for (const m of messages) addMessage(m);
+  const ms = cur.messages;
+  if (!ms.length) {
+    log.innerHTML = '<div class="empty"><b>有什么可以帮你？</b>随便问点什么。Kapitsa 在这台 Mac 上本地运行模型，内容不会离开这台 Mac。<div class="chips"></div></div>';
+    for (const t of SUGGEST) { const b = document.createElement("button"); b.type = "button"; b.className = "chip"; b.textContent = t; b.onclick = () => { input.value = t; grow(); updateSend(); input.focus(); }; log.querySelector(".chips").append(b); }
+  }
+  for (const m of ms) addMessage(m);
+  markLast();
   toBottom();
 }
-log.addEventListener("click", (e) => {
-  const b = e.target.closest("button.copy");
-  if (!b) return;
-  const text = b.parentElement.querySelector("code").textContent;
-  const done = () => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); };
-  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done);
+function markLast() {
+  const els = [...log.querySelectorAll(".msg")];
+  els.forEach((e) => e.classList.remove("last", "lastuser"));
+  const last = els[els.length - 1];
+  if (last && last.classList.contains("bot")) last.classList.add("last");
+  for (let k = els.length - 1; k >= 0; k--) if (els[k].classList.contains("user")) { els[k].classList.add("lastuser"); break; }
+}
+function flash(b, label) { const old = b.innerHTML; b.textContent = label; setTimeout(() => (b.innerHTML = old), 1500); }
+function copyText(text, done) {
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, () => {});
   else { const t = document.createElement("textarea"); t.value = text; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); done(); }
+}
+log.addEventListener("click", (e) => {
+  const c = e.target.closest("button.copy");
+  if (c) { copyText(c.parentElement.querySelector("code").textContent, () => { c.textContent = "已复制"; setTimeout(() => (c.textContent = "复制"), 1500); }); return; }
+  const tr = e.target.closest("button.tree");
+  if (tr) { const pop = tr.closest(".msg").querySelector(".pop"); pop.hidden = !pop.hidden; tr.setAttribute("aria-expanded", String(!pop.hidden)); return; }
+  const msgEl = e.target.closest(".msg");
+  if (!msgEl) return;
+  const idx = [...log.querySelectorAll(".msg")].indexOf(msgEl);
+  if (e.target.closest(".act.cp")) { const b = e.target.closest(".act.cp"); copyText(cur.messages[idx].content || "", () => { b.lastChild.textContent = "已复制"; setTimeout(() => (b.lastChild.textContent = "复制"), 1500); }); }
+  else if (e.target.closest(".act.re")) regenerate();
+  else if (e.target.closest(".act.ed")) editLast(idx);
 });
+
+// ---- conversations
+function newConv() { return { id: "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), title: "", ts: Date.now(), messages: [], sys: "" }; }
+function loadConvs() {
+  let c = store.get("convs", null);
+  if (!Array.isArray(c)) {
+    c = [];
+    const old = store.get("chat", []);   // the single conversation an earlier version of this page kept
+    if (Array.isArray(old) && old.length) { const o = newConv(); o.messages = old; o.title = titleOf(old); c.push(o); }
+  }
+  return c;
+}
+function titleOf(ms) {
+  const u = ms.find((x) => x.role === "user");
+  if (!u) return "";
+  const t = (u.content || "").replace(/\s+/g, " ").trim();
+  return t ? (t.length > 28 ? t.slice(0, 28) + "…" : t) : "图片对话";
+}
+let convs = loadConvs();
+let cur = convs.find((c) => c.id === store.get("cur", "")) || convs[0];
+if (!cur) { cur = newConv(); convs.unshift(cur); }
+function saveConvs() {
+  store.set("cur", cur.id);
+  const keep = convs.filter((c) => c.messages.length || c === cur);
+  try { localStorage.setItem("kapitsa.convs", JSON.stringify(keep)); return; } catch {}
+  // the quota is a few MB: keep the text, drop the images
+  store.set("convs", keep.map((c) => ({ ...c, messages: c.messages.map((x) => (x.images ? { ...x, images: undefined, content: (x.content ? x.content + "\n" : "") + "[图片]" } : x)) })));
+}
+function dayLabel(ts) {
+  const d = new Date(ts), t = new Date(), y0 = new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
+  if (ts >= y0) return "今天";
+  if (ts >= y0 - 864e5) return "昨天";
+  if (ts >= y0 - 7 * 864e5) return "过去 7 天";
+  return "更早";
+}
+function renderSide() {
+  const q = $("q").value.trim().toLowerCase(), list = $("list");
+  list.textContent = "";
+  const rows = convs.filter((c) => c.messages.length || c === cur)
+    .filter((c) => !q || (c.title || "新对话").toLowerCase().includes(q) || c.messages.some((m) => (m.content || "").toLowerCase().includes(q)))
+    .sort((a, b) => b.ts - a.ts);
+  if (!rows.length) { list.innerHTML = '<div class="side-empty">' + (q ? "没有匹配的对话" : "还没有对话") + "</div>"; return; }
+  let last = "";
+  for (const c of rows) {
+    const g = dayLabel(c.ts);
+    if (g !== last) { const h = document.createElement("div"); h.className = "grp"; h.textContent = g; list.append(h); last = g; }
+    const it = document.createElement("div");
+    it.className = "item" + (c === cur ? " on" : ""); it.setAttribute("role", "listitem");
+    const n = c.messages.length;
+    it.innerHTML = '<button class="pick" type="button"><span class="t"></span><span class="meta"></span></button><button class="del" type="button">' + ICON.trash + "</button>";
+    it.querySelector(".t").textContent = c.title || "新对话";
+    it.querySelector(".meta").textContent = new Date(c.ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) + " · " + n + " 条消息";
+    const pick = it.querySelector(".pick"); if (c === cur) pick.setAttribute("aria-current", "true");
+    pick.onclick = () => openConv(c);
+    const del = it.querySelector(".del"); del.title = "删除对话"; del.setAttribute("aria-label", "删除对话：" + (c.title || "新对话"));
+    del.onclick = () => removeConv(c);
+    list.append(it);
+  }
+}
+function showConv() {
+  $("title").textContent = cur.title || "新对话";
+  $("sys").value = cur.sys || "";
+  document.title = (cur.title ? cur.title + " · " : "") + "Kapitsa" + (modelId ? " · " + modelId : "");
+  renderAll(); renderSide();
+}
+function openConv(c) {
+  if (busy) busy.abort();
+  cur = c; pending = []; showPending(); saveConvs(); showConv(); closeSheets(); input.focus();
+}
+function createConv() {
+  if (busy) busy.abort();
+  if (!cur.messages.length) { closeSheets(); input.focus(); return; }
+  cur = newConv(); convs.unshift(cur); pending = []; showPending(); saveConvs(); showConv(); closeSheets(); input.focus();
+}
+let toastTimer = 0;
+function toast(msg, action, fn) {
+  const t = $("toast"); t.textContent = msg; t.hidden = false;
+  if (action) { const b = document.createElement("button"); b.className = "btn"; b.type = "button"; b.textContent = action; b.onclick = () => { t.hidden = true; fn(); }; t.append(b); }
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), action ? 9000 : 3500);
+}
+function removeConv(c) {
+  const i = convs.indexOf(c);
+  if (busy && c === cur) busy.abort();
+  convs.splice(i, 1);
+  if (c === cur) { cur = convs.filter((x) => x.messages.length).sort((a, b) => b.ts - a.ts)[0] || newConv(); if (!convs.includes(cur)) convs.unshift(cur); }
+  saveConvs(); showConv();
+  toast("已删除对话", "撤销", () => { convs.splice(Math.min(i, convs.length), 0, c); cur = c; saveConvs(); showConv(); });
+}
+$("new").onclick = createConv;
+$("q").addEventListener("input", renderSide);
+
+// ---- settings (the inspector); the system prompt belongs to the conversation, the rest to this browser
+const S = store.get("sampling", {});            // {temp, topP, topK, maxTok}: only what the reader changed
+const saveS = () => store.set("sampling", S);
+function paintS() {
+  $("temp").value = S.temp ?? 0.7; $("temp-v").textContent = S.temp == null ? "默认" : S.temp.toFixed(2);
+  $("topp").value = S.topP ?? 0.95; $("topp-v").textContent = S.topP == null ? "默认" : S.topP.toFixed(2);
+  $("topk").value = S.topK ?? ""; $("maxt").value = S.maxTok ?? "";
+  $("ctx-note").textContent = contextFit ? "当前模型的上下文：" + nf(contextFit) + " 个词元" : "";
+}
+$("temp").oninput = (e) => { S.temp = +e.target.value; saveS(); paintS(); };
+$("topp").oninput = (e) => { S.topP = +e.target.value; saveS(); paintS(); };
+$("topk").onchange = (e) => { S.topK = e.target.value === "" ? undefined : Math.max(0, Math.floor(+e.target.value)); saveS(); paintS(); };
+$("maxt").onchange = (e) => { S.maxTok = e.target.value === "" ? undefined : Math.max(1, Math.floor(+e.target.value)); saveS(); paintS(); };
+$("sys").oninput = (e) => { cur.sys = e.target.value; saveConvs(); };
+$("reset").onclick = () => { for (const k of Object.keys(S)) delete S[k]; saveS(); paintS(); toast("已恢复默认采样设置"); };
+
+// ---- layout: the sidebar and the inspector, as panes on a wide window and as sheets on a narrow one
+const app = $("app"), wide = () => matchMedia("(min-width:900px)").matches;
+function setSide(open) {
+  if (wide()) app.classList.toggle("no-side", !open); else app.classList.toggle("open-side", open);
+  $("tside").setAttribute("aria-expanded", String(open));
+  if (!wide() && open) app.classList.remove("open-ins");
+  if (wide()) store.set("side", open);
+}
+function sideOpen() { return wide() ? !app.classList.contains("no-side") : app.classList.contains("open-side"); }
+function setIns(open) {
+  if (wide()) app.classList.toggle("ins", open); else { app.classList.toggle("open-ins", open); if (open) app.classList.remove("open-side"); }
+  $("tins").setAttribute("aria-expanded", String(open));
+  $("ins").inert = !open;
+}
+function insOpen() { return wide() ? app.classList.contains("ins") : app.classList.contains("open-ins"); }
+function closeSheets() { if (!wide()) { app.classList.remove("open-side", "open-ins"); $("tside").setAttribute("aria-expanded", "false"); $("tins").setAttribute("aria-expanded", "false"); } }
+$("tside").onclick = () => setSide(!sideOpen());
+$("tins").onclick = () => setIns(!insOpen());
+$("scrim").onclick = closeSheets;
+$("idone").onclick = closeSheets;
+if (wide()) { setSide(store.get("side", true)); setIns(false); } else { $("tside").setAttribute("aria-expanded", "false"); $("ins").inert = true; }
+matchMedia("(min-width:900px)").addEventListener("change", () => { app.classList.remove("open-side", "open-ins", "ins", "no-side"); if (wide()) setSide(store.get("side", true)); setIns(false); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { if (busy) busy.abort(); else if (!wide() && (app.classList.contains("open-side") || app.classList.contains("open-ins"))) closeSheets(); }
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === "o" || e.key === "O")) { e.preventDefault(); createConv(); }
+});
+
+// ---- thinking switch
+let think = store.get("think", true);
+function paintThink() { $("think").setAttribute("aria-checked", String(think)); }
+$("think").onclick = () => { think = !think; store.set("think", think); paintThink(); };
+paintThink();
 
 // ---- talking to the server
 let switching = false;
+function connState(ok, text) { $("conn").className = "dot " + (ok ? "ok" : "bad"); $("conn-t").textContent = text; }
+function showBanner(text, err) { const b = $("model-status"); b.textContent = text; b.className = "banner" + (err ? " err" : ""); b.hidden = !text; }
 async function loadModel() {
   try {
     let r = await fetch("/v1/models", { headers: headers() });
@@ -296,49 +619,36 @@ async function loadModel() {
     // and take the API's 16384 for the rest of the session, the very cap this budget exists to avoid. Ten tries over
     // ~20 s covers a model load; past that the page keeps working with the API's default.
     if (!contextFit && contextTries-- > 0) setTimeout(() => { if (!contextFit) loadModel(); }, 2000);
-    $("model").textContent = modelId || "no model";
-    document.title = modelId ? "Kapitsa · " + modelId : "Kapitsa";
+    $("sub").textContent = modelId ? modelId + (contextFit ? " · 上下文 " + nf(contextFit) : "") : "没有模型";
+    connState(!!modelId, modelId ? "已连接 · 本机运行" : "没有可用的模型");
+    document.title = (cur.title ? cur.title + " · " : "") + "Kapitsa" + (modelId ? " · " + modelId : "");
+    paintS();
 
     const sel = $("model-select");
     sel.innerHTML = "";
     const readyModels = list.filter((m) => m.downloaded);
     const catalogModels = list.filter((m) => !m.downloaded);
-
-    if (readyModels.length) {
+    const group = (label, ms, suffix) => {
       const g = document.createElement("optgroup");
-      g.label = "Ready on this Mac";
-      readyModels.forEach((m) => {
+      g.label = label;
+      ms.forEach((m) => {
         const o = document.createElement("option");
         o.value = m.id;
-        o.textContent = m.display_name || m.id;
-        if (m.id === modelId || m.active) o.selected = true;
+        o.textContent = (m.display_name || m.id) + suffix;
+        if (m.id === modelId || (m.active && !suffix)) o.selected = true;
         g.appendChild(o);
       });
       sel.appendChild(g);
-    }
-    if (catalogModels.length) {
-      const g = document.createElement("optgroup");
-      g.label = "Available in Catalog";
-      catalogModels.forEach((m) => {
-        const o = document.createElement("option");
-        o.value = m.id;
-        o.textContent = (m.display_name || m.id) + " (downloads on switch)";
-        if (m.id === modelId) o.selected = true;
-        g.appendChild(o);
-      });
-      sel.appendChild(g);
-    }
-    if (!list.length) {
-      const o = document.createElement("option");
-      o.value = "";
-      o.textContent = "no models";
-      sel.appendChild(o);
-    }
+    };
+    if (readyModels.length) group("已在这台 Mac 上", readyModels, "");
+    if (catalogModels.length) group("目录中可下载", catalogModels, "（切换时下载）");
+    if (!list.length) { const o = document.createElement("option"); o.value = ""; o.textContent = "没有模型"; sel.appendChild(o); }
     sel.disabled = false;
   } catch {
-    $("model").textContent = "server not reachable";
+    $("sub").textContent = "无法连接服务器";
+    connState(false, "无法连接服务器");
     const sel = $("model-select");
-    sel.innerHTML = '<option value="">server not reachable</option>';
+    sel.innerHTML = '<option value="">无法连接服务器</option>';
     sel.disabled = true;
   }
 }
@@ -347,51 +657,32 @@ async function switchModel(newModel) {
   if (switching || !newModel || newModel === modelId) return;
   switching = true;
   const sel = $("model-select");
-  const stat = $("model-status");
-  const sendBtn = $("send");
-  const inputEl = $("input");
-
-  sel.disabled = true;
-  sendBtn.disabled = true;
-  stat.hidden = false;
-  stat.textContent = "Switching model…";
-  $("status").textContent = "Kapitsa is switching model.";
-
+  sel.disabled = true; send.disabled = true;
+  showBanner("正在切换模型…");
+  $("status").textContent = "Kapitsa 正在切换模型。";
   try {
-    const r = await fetch("/v1/models/switch", {
-      method: "POST",
-      headers: { ...headers(), "Content-Type": "application/json" },
-      body: JSON.stringify({ model: newModel })
-    });
+    const r = await fetch("/v1/models/switch", { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ model: newModel }) });
     const j = await r.json();
     if (r.ok && j.status === "ok") {
       modelId = j.model;
-      $("model").textContent = modelId;
-      document.title = "Kapitsa · " + modelId;
-      stat.textContent = "Ready!";
-      setTimeout(() => { if (!switching) stat.hidden = true; }, 2000);
+      showBanner("已切换到 " + modelId);
+      setTimeout(() => { if (!switching) showBanner(""); }, 2000);
       await loadModel();
     } else {
-      const msg = (j.error && j.error.message) ? j.error.message : "Failed to switch model";
-      alert("Error switching model: " + msg);
+      showBanner("切换模型失败：" + ((j.error && j.error.message) ? j.error.message : "未知错误"), true);
       sel.value = modelId;
-      stat.hidden = true;
     }
   } catch (err) {
-    alert("Connection error while switching model: " + err.message);
+    showBanner("切换模型时连接出错：" + err.message, true);
     sel.value = modelId;
-    stat.hidden = true;
   } finally {
     switching = false;
     sel.disabled = false;
-    sendBtn.disabled = !inputEl.value.trim() && !pending.length;
+    updateSend();
     $("status").textContent = "";
   }
 }
-
-$("model-select").addEventListener("change", (e) => {
-  switchModel(e.target.value);
-});
+$("model-select").addEventListener("change", (e) => { switchModel(e.target.value); });
 
 async function ask() {
   const text = input.value.trim();
@@ -401,33 +692,65 @@ async function ask() {
   const imgs = pending;
   pending = [];
   showPending();
-  messages.push(imgs.length ? { role: "user", content: text, images: imgs } : { role: "user", content: text });
-  addMessage(messages[messages.length - 1]);
-  const m = { role: "assistant", content: "", reasoning: "", stats: {} };
-  messages.push(m);
-  const el = addMessage(m);
-  toBottom();
-  stick = true;
-  const ctrl = new AbortController();
-  busy = ctrl;
-  send.hidden = true; stop.hidden = false;
-  $("status").textContent = "Kapitsa is writing.";
+  cur.messages.push(imgs.length ? { role: "user", content: text, images: imgs } : { role: "user", content: text });
+  if (!cur.title) { cur.title = titleOf(cur.messages); $("title").textContent = cur.title; }
+  cur.ts = Date.now();
+  addMessage(cur.messages[cur.messages.length - 1]);
+  await reply();
+}
+async function regenerate() {
+  if (busy || !cur.messages.length) return;
+  if (cur.messages[cur.messages.length - 1].role === "assistant") cur.messages.pop();
+  renderAll();
+  await reply();
+}
+function editLast(idx) {
+  if (busy) return;
+  const u = cur.messages[idx];
+  if (!u || u.role !== "user") return;
+  cur.messages.splice(idx);
+  input.value = u.content || ""; pending = u.images ? [...u.images] : [];
+  showPending(); grow(); renderAll(); saveConvs(); renderSide(); input.focus();
+}
+function bodyFor(ms) {
   const body = {
     model: modelId || "default",
-    messages: messages.slice(0, -1).map((x) => ({
+    messages: ms.map((x) => ({
       role: x.role,
       content: x.images && x.images.length
         ? [...x.images.map((u) => ({ type: "image_url", image_url: { url: u } })), ...(x.content ? [{ type: "text", text: x.content }] : [])]
         : x.content,
     })),
     stream: true, stream_options: { include_usage: true },
-    chat_template_kwargs: { enable_thinking: $("think").checked },
+    chat_template_kwargs: { enable_thinking: think },
   };
+  const sys = (cur.sys || "").trim();
+  if (sys) body.messages.unshift({ role: "system", content: sys });
+  if (S.temp != null) body.temperature = S.temp;
+  if (S.topP != null) body.top_p = S.topP;
+  if (S.topK != null) body.top_k = S.topK;
   // The reply's budget is the model's context: without a max_tokens the API caps it at 16384, which a reasoning model
   // spends on its thinking and then has nothing left to answer with. The engine stops at the end of the turn on its
   // own, and at the context's end when the prompt and the reply together fill it (finish_reason "length"), so naming
   // the whole context costs nothing and the reply gets whatever room the conversation left.
-  if (contextFit > 0) body.max_tokens = contextFit;
+  if (S.maxTok) body.max_tokens = S.maxTok;
+  else if (contextFit > 0) body.max_tokens = contextFit;
+  return body;
+}
+async function reply() {
+  const m = { role: "assistant", content: "", reasoning: "", stats: {} };
+  const conv = cur;
+  cur.messages.push(m);
+  const el = addMessage(m);
+  markLast();
+  toBottom();
+  stick = true;
+  const ctrl = new AbortController();
+  busy = ctrl;
+  document.body.classList.add("busy");
+  send.hidden = true; stop.hidden = false;
+  $("status").textContent = "Kapitsa 正在回答。";
+  const body = bodyFor(cur.messages.slice(0, -1));
   const t0 = performance.now();
   let tFirst = null, tThinkEnd = null, frame = 0;
   const paint = () => { frame = 0; renderBot(el, m, true); if (stick) toBottom(); };
@@ -468,6 +791,8 @@ async function ask() {
             // prefill tok/s: the prompt tokens the engine read (not the cached ones) over the time it took (its own clock)
             const ms = c.usage.kapitsa && c.usage.kapitsa.prefill_ms, fresh = c.usage.prompt_tokens - (m.stats.cached || 0);
             if (ms > 0 && fresh > 0) { m.stats.prefillTps = fresh / (ms / 1000); m.stats.fresh = fresh; }
+            const kf = c.usage.kapitsa && c.usage.kapitsa.kflash;
+            if (kf && kf.cycles > 0) m.stats.kf = { source: String(kf.source || ""), cycles: kf.cycles };
           }
         }
         if (!frame) frame = requestAnimationFrame(paint);
@@ -475,30 +800,26 @@ async function ask() {
     }
   } catch (e) {
     if (e.name === "AbortError") m.stats.stopped = true;
-    else m.error = String(e.message || e) === "Failed to fetch" ? "Can't reach Kapitsa. Is it still running?" : String(e.message || e);
+    else m.error = String(e.message || e) === "Failed to fetch" ? "无法连接 Kapitsa，它还在运行吗？" : String(e.message || e);
   }
   if (frame) cancelAnimationFrame(frame);
   if (tFirst !== null) m.stats.ttft = (tFirst - t0) / 1000;
   if (m.reasoning) m.stats.think = ((tThinkEnd || performance.now()) - (tFirst || t0)) / 1000;
   busy = null;
+  document.body.classList.remove("busy");
   send.hidden = false; stop.hidden = true;
-  renderBot(el, m, false);
-  if (stick) toBottom();
+  if (cur === conv) { renderBot(el, m, false); markLast(); if (stick) toBottom(); }
   const cut = m.stats && m.stats.finish === "length" && !m.stats.stopped;
-  $("status").textContent = m.error ? "Error: " + m.error
-    : (cut ? "Reply cut off. " : "Answer complete. ") + statsText(m.stats);
-  if (m.error && !m.content) messages.splice(-2, 2); else save();
+  $("status").textContent = m.error ? "出错：" + m.error : (cut ? "回复被截断。" : "回答完成。") + statsText(m.stats);
+  if (m.error && !m.content) { const k = conv.messages.indexOf(m); if (k >= 0) conv.messages.splice(k - 1, 2); if (cur === conv) { showConv(); toast(m.error); } } else { if (m.stats.tps) $("sub").textContent = modelId + " · " + m.stats.tps.toFixed(0) + " tok/s"; }
+  conv.ts = Date.now();
+  saveConvs(); renderSide();
   updateSend();
-  input.focus();
+  if (cur === conv) input.focus();
 }
 
 function grow() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
-function updateSend() { send.disabled = (!input.value.trim() && !pending.length) || !!busy; }
-// the conversation in localStorage; images too while they fit (its quota is a few MB), else without them
-function save() {
-  try { localStorage.setItem("kapitsa.chat", JSON.stringify(messages)); return; } catch {}
-  store.set("chat", messages.map((x) => (x.images ? { ...x, images: undefined, content: (x.content ? x.content + "\n" : "") + "[image]" } : x)));
-}
+function updateSend() { send.disabled = (!input.value.trim() && !pending.length) || !!busy || switching; }
 // ---- images: attach, paste, drop
 function showPending() {
   const box = $("pending");
@@ -506,7 +827,7 @@ function showPending() {
   pending.forEach((u, k) => {
     const t = document.createElement("div");
     t.className = "thumb";
-    t.innerHTML = '<img alt="image to send"><button type="button" aria-label="Remove image">x</button>';
+    t.innerHTML = '<img alt="待发送的图片"><button type="button" aria-label="移除图片">×</button>';
     t.querySelector("img").src = u;
     t.querySelector("button").onclick = () => { pending.splice(k, 1); showPending(); updateSend(); };
     box.append(t);
@@ -531,11 +852,11 @@ $("form").addEventListener("dragover", (e) => { e.preventDefault(); $("form").cl
 $("form").addEventListener("dragleave", () => $("form").classList.remove("drop"));
 $("form").addEventListener("drop", (e) => { e.preventDefault(); $("form").classList.remove("drop"); addImages(e.dataTransfer.files); });
 input.addEventListener("input", () => { grow(); updateSend(); });
-input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); } });
+input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); ask(); } });
 $("form").addEventListener("submit", (e) => { e.preventDefault(); ask(); });
 stop.onclick = () => busy && busy.abort();
-$("new").onclick = () => { if (busy) busy.abort(); messages = []; pending = []; showPending(); store.set("chat", messages); renderAll(); input.focus(); };
-renderAll();
+showConv();
+paintS();
 loadModel();
 </script>
 </body>
