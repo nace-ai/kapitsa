@@ -425,8 +425,9 @@ conversions. Inside, `.kapitsa/` holds the parts of files being downloaded and t
 folder holds its GGUF file until the import replaces the folder with the conversion).
 
 - Every file is checked after download against its sha256, or its git blob id for small files; a mismatch deletes it
-  and says so. Ctrl+C keeps what has arrived (a second one quits at once) and the same command continues. A download
-  needs what is left plus 1 GB of free disk; a finished one needs no network access.
+  and says so. Ctrl+C keeps what has arrived on a first download (a second one quits at once). Run the same command to
+  continue. A download needs what is left plus 1 GB of free disk. A complete catalog download or explicit revision
+  needs no network access.
 - Files already on this Mac are used instead of downloaded, as APFS clones (no extra space; copies across volumes): the
   Hugging Face cache (`HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`), folders given to
   `kapitsa pull M --from DIR` (matched by checksum, up to 3 levels deep) and, for a catalog model, the Nace Agent app's
@@ -436,8 +437,13 @@ folder holds its GGUF file until the import replaces the folder with the convers
   as not checked yet.
 - `HF_TOKEN`, or the token `hf auth login` saved, is sent for gated or private repos; `HF_ENDPOINT` points at a mirror.
 
-To refresh a stale unpinned Hugging Face model, stop any server or pull using it. Back up your local files outside
-its model folder: `kapitsa rm` deletes the entire folder. Then replace `org/name` with the repo ID and run:
+`kapitsa pull org/name` and `kapitsa serve --model org/name` check the Hub for a newer revision. Kapitsa replaces the
+installed copy only after it has verified the new one. If a local file conflicts with an incoming file, the refresh
+stops without replacing the install. If Kapitsa cannot reach the Hub, it can still use a complete installed copy.
+Stop any server using the model before refreshing it.
+
+If the pack is still stale, stop any server or pull using it. Back up local files outside the model folder:
+`kapitsa rm` deletes the entire folder. Replace `org/name` with the repo ID and run:
 
 ```sh
 kapitsa rm org/name && kapitsa pull org/name
@@ -455,9 +461,10 @@ rm -rf -- "/absolute/path/to/models/.kapitsa-pin-repair.ABC123"
 deletes a variant (`kapitsa rm 35b`: the default one, or the only one downloaded). It says how much space it gave back: a
 model that is an APFS clone of
 another copy (Nace Agent's, a `--from` folder, the Hugging Face cache) frees nothing.
-If a repair of an installed `repo@revision` stops halfway, `kapitsa list` estimates the space its temporary files occupy
-without deleting them (`reclaimable_bytes` in JSON). Run `kapitsa pull repo@revision` again to clear those files and retry,
-or `kapitsa rm repo@revision` to remove them and the install. A first download still resumes from the bytes it saved.
+If a repair or refresh stops halfway, `kapitsa list` estimates how much space its temporary files occupy
+(`reclaimable_bytes` in JSON). Run `kapitsa pull` with the same model ID to retry and clear those files, or run
+`kapitsa rm` with the same ID to remove both the temporary files and the installed copy. A first download still resumes
+from the bytes it saved.
 
 `kapitsa doctor` counts a model it planned as downloaded once its weights are on disk, not while only their headers are:
 one shard of a split model's weights written is enough.

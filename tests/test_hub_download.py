@@ -27,6 +27,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
     size = 2 << 20
     prefix = 490012
     old, new = b"A" * size, b"B" * size
+    old_commit, new_commit = "a" * 40, "b" * 40
     full, gap = f"bytes=0-{size - 1}", f"bytes={prefix}-{size - 1}"
     weight_entry = next(e for e in listing["siblings"] if e["rfilename"] == weight)
     server.prefix = prefix
@@ -47,7 +48,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
         return subprocess.run([kapitsa, *args], env=cli_env(home, **extra), capture_output=True, text=True, timeout=timeout)
 
     def install(home, extra_pins=()):
-        offer("old", old)
+        offer(old_commit, old)
         for ref in (pin, "test/resume", *extra_pins):
             result = cli(home, "pull", ref)
             assert result.returncode == 0, result.stderr
@@ -55,7 +56,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
         neighbor = models / "test--resume"
         pinned = models / slot
         (pinned / "README.md").unlink()
-        offer("new", new)
+        offer(new_commit, new)
         return models, pinned, neighbor
 
     def interrupt(home, cut, ref=pin):
@@ -80,7 +81,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
     collision.mkdir(parents=True)
     (collision / "config.json").write_bytes(files["config.json"])
     before = snapshot(collision)
-    offer("old", old)
+    offer(old_commit, old)
     installed = cli(donor, "pull", pin)
     assert installed.returncode == 0, installed.stderr
     check("pull: leaves an existing .model-locks model folder untouched", snapshot(collision) == before)
@@ -204,7 +205,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
             if op == "pull":
                 final = pinned / weight
                 model_ok = (final.is_file() and final.read_bytes() == new
-                            and json.loads((pinned / manifest).read_bytes())["commit"] == "new")
+                            and json.loads((pinned / manifest).read_bytes())["commit"] == new_commit)
             else:
                 model_ok = not pinned.exists()
             expected_stages = {unmarked, other_stage, copied} - {None}
@@ -234,7 +235,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
 
     for run_list in (False, True):
         home = root / ("ordinary-list" if run_list else "ordinary-direct")
-        offer("new", new)
+        offer(new_commit, new)
         server.requests.clear()
         server.partial = weight
         interrupted = cli(home, "pull", pin)
@@ -431,7 +432,7 @@ def download_checks(kapitsa, check, interruptions=False):
     def blob(data):
         return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
-    listing = {"sha": "fixture-revision", "siblings": []}
+    listing = {"sha": "a" * 40, "siblings": []}
     for name, data in files.items():
         entry = {"rfilename": name, "size": len(data)}
         if name.endswith(".safetensors"):
@@ -560,7 +561,7 @@ def download_checks(kapitsa, check, interruptions=False):
                   + failed.stderr)
             check("pull: failed explicit-pin repair leaves adjacent unpinned bytes unchanged",
                   snapshot(neighbor) == neighbor_before)
-            listing["sha"] = "fixture-revision"
+            listing["sha"] = "a" * 40
             weight["lfs"]["sha256"] = old_digest
             server.missing = None
 
@@ -594,8 +595,9 @@ def download_checks(kapitsa, check, interruptions=False):
             server.unavailable = True
             server.requests.clear()
             completed = pull(home)
-            check("pull: a completed manifest is still reused offline",
-                  completed.returncode == 0 and not server.requests, completed.stderr)
+            check("pull: a completed unpinned install survives an unavailable Hub",
+                  completed.returncode == 0 and server.requests == [("/api/models/test/resume/revision/main?blobs=true", None)],
+                  completed.stderr)
 
             # A failed transfer can also leave verified final files but no manifest.
             home = root / "transfer"
@@ -712,7 +714,7 @@ def auth_checks(kapitsa, check):
                          "num_hidden_layers": 1}).encode()
     files = {"config.json": config, "tokenizer_config.json": b"{}",
              "model.safetensors": b"fixture weights"}
-    listing = json.dumps({"sha": "fixture-revision", "siblings": [
+    listing = json.dumps({"sha": "a" * 40, "siblings": [
         {"rfilename": name, "size": len(data),
          "lfs": {"sha256": hashlib.sha256(data).hexdigest()}}
         for name, data in files.items()]}).encode()

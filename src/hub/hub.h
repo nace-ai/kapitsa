@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -151,7 +152,15 @@ struct PullOptions {
 // its one pinned file the same way (no listing: offline once the file is here), then imports it over the folder (the
 // file goes, its blocks stay in the experts' clone; a stopped import starts again from the downloaded file) before the
 // manifest. Throws Error.
-std::string ensure(const ModelRef& ref, const PullOptions& opt);
+std::string ensure(const ModelRef& ref, const PullOptions& opt, bool* changed = nullptr);
+
+// Keep the lease for as long as a server or stage can read files from the model folder.
+using RevisionLease = std::shared_ptr<const void>;
+struct OpenedModel {
+  std::string dir;
+  RevisionLease lease;
+};
+OpenedModel open_for_load(const ModelRef& ref, const PullOptions& opt = {});
 // As Ctrl+C does: the download in progress stops (its parts kept) and ensure() throws Stopped, and so does every
 // download started after it. Safe from any thread.
 void stop_downloads();

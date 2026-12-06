@@ -73,10 +73,12 @@ int pair_ram_gb(const std::string& model_dir, size_t budget, int prefill_chunk) 
 }
 
 void watch_pairs(PairHead h) {
-  std::thread([h = std::move(h)] {
+  auto [alone_opt, initial_lease] = h.mgr->options();
+  const std::string model = cluster::model_base(h.me().model);
+  std::thread([h = std::move(h), alone_opt = std::move(alone_opt), initial = std::weak_ptr<const void>(initial_lease),
+               model] {
     using clock = std::chrono::steady_clock;
-    const EngineOptions alone_opt = h.mgr->options();
-    const std::string model = cluster::model_base(h.me().model), dir = alone_opt.model_dir;
+    const std::string& dir = alone_opt.model_dir;
     std::shared_ptr<cluster::Link> link;  // the split, while paired
     std::vector<cluster::MacInfo> stages;  // its stages, as they were found
     std::set<std::string> refused;        // stages that would not pair, or ran the split slower than this Mac alone
@@ -94,6 +96,11 @@ void watch_pairs(PairHead h) {
     };
     for (;;) {
       std::this_thread::sleep_for(std::chrono::seconds(2));
+      if (h.mgr->switching()) continue;
+      const auto [opt, lease] = h.mgr->options();
+      if (opt.model_dir != dir || opt.model_id != alone_opt.model_id || initial.owner_before(lease) ||
+          lease.owner_before(initial))
+        return;
       std::string lost;
       {
         const auto eng = h.mgr->current_engine();
@@ -167,7 +174,7 @@ void watch_pairs(PairHead h) {
           want = n, want_until = clock::now() + std::chrono::seconds(60), next = clock::now();
         }
         std::string err;
-        h.mgr->reload(alone_opt, [] { Qwen4Exp::set_split({}); }, nullptr, &err);
+        h.mgr->reload(alone_opt, lease, [] { Qwen4Exp::set_split({}); }, nullptr, &err);
         if (!err.empty()) h.say("Loading " + model + " again failed: " + err, true);
         link.reset();
         stages.clear();
@@ -221,7 +228,8 @@ void watch_pairs(PairHead h) {
         o.prefill_chunk_cap = int(l->rows());  // a pass wider than a stage's chunk breaks the link
         if (o.prefill_chunk > l->rows()) o.prefill_chunk = int(l->rows());
         std::string err;
-        if (!h.mgr->reload(o, [l] { Qwen4Exp::set_split({0, l->first(), l}); }, [] { Qwen4Exp::set_split({}); }, &err)) {
+        if (!h.mgr->reload(o, lease, [l] { Qwen4Exp::set_split({0, l->first(), l}); }, [] { Qwen4Exp::set_split({}); },
+                           &err)) {
           h.say("Could not pair with " + names_of(found) + ": " + err, true);
           for (const auto& s : found) refused.insert(s.id);
           continue;

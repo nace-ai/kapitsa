@@ -12,6 +12,7 @@
 #include "gguf/import.h"
 #include "hub/hub.h"
 #include "hub/http.h"
+#include "hub/refresh.h"
 #include "model/qwen4_config.h"
 #include "util/fd.h"
 #include "util/term.h"
@@ -46,6 +47,7 @@
 #include <regex>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -391,23 +393,31 @@ HttpResult get_retry(HttpClient& c, HubAuth& auth, const std::string& repo, cons
   }
 }
 
-Listing list_repo(HttpClient& c, HubAuth& auth, const std::string& repo, const std::string& revision) {
+struct HubUnavailable : Error { using Error::Error; };
+
+Listing list_repo(HttpClient& c, HubAuth& auth, const std::string& repo, const std::string& revision,
+                  bool refreshing = false) {
   const std::string rev = revision.empty() ? "main" : revision;
   const std::string url = endpoint() + "/api/models/" + repo + "/revision/" + url_encode(rev, false) + "?blobs=true";
   HttpResult r = get_retry(c, auth, repo, url);
   if (g_stop) throw Stopped("Download stopped. Run the same command again to continue where it stopped.");
-  if (!r.ok()) throw Error(failure(r, repo, rev, "the file list of " + repo));
+  if (!r.ok()) throw HubUnavailable(failure(r, repo, rev, "the file list of " + repo));
   Listing L;
   L.repo = repo;
   L.revision = rev;
   try {
     const json j = json::parse(r.body);
     L.commit = j.value("sha", rev);
+    if (refreshing && (L.commit.size() != 40 || L.commit.find_first_not_of("0123456789abcdef") != std::string::npos))
+      throw std::runtime_error("no immutable head commit");
+    if (!j.at("siblings").is_array()) throw std::runtime_error("no file list");
     for (const auto& s : j.at("siblings")) {
       RemoteFile f;
       f.path = s.at("rfilename").get<std::string>();
-      if (!s.contains("size")) throw std::runtime_error("no sizes");
-      f.size = s.at("size").get<uint64_t>();
+      const auto& size = s.at("size");
+      if (!size.is_number_integer()) throw std::runtime_error("invalid file size");
+      f.size = size.get<uint64_t>();
+      if (f.size > uint64_t(std::numeric_limits<off_t>::max())) throw std::runtime_error("invalid file size");
       f.blob = s.value("blobId", "");
       if (s.contains("lfs") && s["lfs"].is_object()) f.sha256 = s["lfs"].value("sha256", "");
       L.files.push_back(f);
@@ -856,11 +866,19 @@ struct SignalGuard {
 // One download at a time per model folder.
 struct FolderLock {
   int fd = -1;
-  explicit FolderLock(const std::string& dir) {
+  explicit FolderLock(const std::string& dir, bool strict = false) {
     mkdirs(dir + "/.kapitsa");
-    fd = open((dir + "/.kapitsa/lock").c_str(), O_RDWR | O_CREAT, 0644);
-    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0)
+    const auto path = dir + "/.kapitsa/lock";
+    fd = open(path.c_str(), O_RDWR | O_CREAT | (strict ? O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC : 0), 0644);
+    struct stat st;
+    if (strict && (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+      if (fd >= 0) close(fd);
+      throw Error("Can't open the download lock at " + tilde(path) + ".");
+    }
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      close(fd);
       throw Error("Another kapitsa is downloading into " + tilde(dir) + ". Wait for it to finish, or stop it first.");
+    }
   }
   ~FolderLock() {
     if (fd >= 0) close(fd);
@@ -1138,6 +1156,46 @@ std::string now_iso() {
 // affine 3/4/5/6/8-bit with groups of 64 (4-bit also 32, 8-bit also 128), one format or mixed per module (the engine's
 // format_supported, model/qwen35.cpp); or Recursive's Flint in MLX 4- or 8-bit group 64 (its 4-bit export, 8-bit or mixed
 // 4/8-bit packs; model/flint.h, which checks each module's format at load).
+void check_supported_config(const std::string& repo, const std::string& config) {
+  json j;
+  try {
+    j = json::parse(config);
+  } catch (...) {
+    throw Error(repo + ": its config.json is not valid JSON.");
+  }
+  const std::string runs = " Kapitsa runs Qwen3.5-family models (Qwen3.5, 3.6, 3.8) in MLX format: bf16, or MLX affine "
+                           "3/4/5/6/8-bit.";
+  const json t = j.contains("text_config") ? j["text_config"] : j;
+  // a Qwen 4 model the Qwen3.8-Flash-Next path does not run is refused here, before its weights (model/qwen4_config.h)
+  if (qwen4_family(j))
+    if (const std::string why = qwen4_refusal(j, repo); !why.empty()) throw Error(why);
+  if (j.value("model_type", std::string()) == "flint") {
+    const json q = j.value("quantization", json::object());
+    if (!q.is_object() || (q.value("bits", 0) != 4 && q.value("bits", 0) != 8) || q.value("group_size", 0) != 64)
+      throw Error(repo + " is a Flint checkpoint Kapitsa does not run: it runs Flint in MLX 4- or 8-bit group 64, "
+                           "as Recursive's 4-bit export, RecursiveSI/flint-int4 (`kapitsa pull flint`).");
+    return;
+  }
+  if (!t.contains("linear_num_value_heads") || !t.contains("num_hidden_layers"))
+    throw Error(repo + " is a " + j.value("model_type", std::string("different")) + " model." + runs);
+  const json q = j.value("quantization", json::object());
+  if (!q.is_object() || q.empty()) return;  // unquantized (bf16): runs as is
+  // the default format and every per-module one (mixed recipes)
+  auto check = [&](const json& e) {
+    const int bits = e.value("bits", q.value("bits", 0)), gs = e.value("group_size", q.value("group_size", 64));
+    const std::string mode = e.value("mode", q.value("mode", std::string("affine")));
+    // (8-bit group 128 loads as group 64: each group's scale and bias twice, exactly)
+    const bool ok = mode == "affine" && ((gs == 64 && (bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8)) ||
+                                         (gs == 32 && bits == 4) || (gs == 128 && bits == 8));
+    if (!ok)
+      throw Error(repo + " is quantized as " + mode + " " + std::to_string(bits) + "-bit, group " + std::to_string(gs) +
+                  "." + runs + " Try its MLX 4-bit, 6-bit, 8-bit or bf16 conversion.");
+  };
+  check(q);
+  for (auto& [k, v] : q.items())
+    if (v.is_object()) check(v);
+}
+
 void check_supported(HttpClient& c, HubAuth& auth, const Listing& L) {
   const RemoteFile* cfg = L.find("config.json");
   bool st = false;
@@ -1149,41 +1207,7 @@ void check_supported(HttpClient& c, HubAuth& auth, const Listing& L) {
   HttpResult r = get_retry(c, auth, L.repo, file_url(L.repo, L.commit, "config.json"));
   if (g_stop) throw Stopped("Download stopped. Run the same command again to continue where it stopped.");
   if (!r.ok()) throw Error(failure(r, L.repo, L.revision, "config.json of " + L.repo));
-  json j;
-  try {
-    j = json::parse(r.body);
-  } catch (...) {
-    throw Error(L.repo + ": its config.json is not valid JSON.");
-  }
-  const json t = j.contains("text_config") ? j["text_config"] : j;
-  // a Qwen 4 model the Qwen3.8-Flash-Next path does not run is refused here, before its weights (model/qwen4_config.h)
-  if (qwen4_family(j))
-    if (const std::string why = qwen4_refusal(j, L.repo); !why.empty()) throw Error(why);
-  if (j.value("model_type", std::string()) == "flint") {
-    const json q = j.value("quantization", json::object());
-    if (!q.is_object() || (q.value("bits", 0) != 4 && q.value("bits", 0) != 8) || q.value("group_size", 0) != 64)
-      throw Error(L.repo + " is a Flint checkpoint Kapitsa does not run: it runs Flint in MLX 4- or 8-bit group 64, "
-                           "as Recursive's 4-bit export, RecursiveSI/flint-int4 (`kapitsa pull flint`).");
-    return;
-  }
-  if (!t.contains("linear_num_value_heads") || !t.contains("num_hidden_layers"))
-    throw Error(L.repo + " is a " + j.value("model_type", std::string("different")) + " model." + runs);
-  const json q = j.value("quantization", json::object());
-  if (!q.is_object() || q.empty()) return;  // unquantized (bf16): runs as is
-  // the default format and every per-module one (mixed recipes)
-  auto check = [&](const json& e) {
-    const int bits = e.value("bits", q.value("bits", 0)), gs = e.value("group_size", q.value("group_size", 64));
-    const std::string mode = e.value("mode", q.value("mode", std::string("affine")));
-    // (8-bit group 128 loads as group 64: each group's scale and bias twice, exactly)
-    const bool ok = mode == "affine" && ((gs == 64 && (bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8)) ||
-                                         (gs == 32 && bits == 4) || (gs == 128 && bits == 8));
-    if (!ok)
-      throw Error(L.repo + " is quantized as " + mode + " " + std::to_string(bits) + "-bit, group " + std::to_string(gs) +
-                  "." + runs + " Try its MLX 4-bit, 6-bit, 8-bit or bf16 conversion.");
-  };
-  check(q);
-  for (auto& [k, v] : q.items())
-    if (v.is_object()) check(v);
+  check_supported_config(L.repo, r.body);
 }
 
 bool keep_file(const std::string& p) {  // files of a generic repo worth fetching: the top level, no other formats
@@ -1344,7 +1368,7 @@ bool store_slot(const std::string& dir) {
   return dirname_of(dir) == models_dir() && !leaf.empty() && leaf.front() != '.';
 }
 
-enum class GuardMode { Write, Check, List };
+enum class GuardMode { Write, Read, Check, List };
 
 struct SlotLock {
   static std::string path(const std::string& dir) {
@@ -1354,10 +1378,11 @@ struct SlotLock {
   static Fd open_lock(const std::string& dir, GuardMode mode) {
     const auto p = path(dir);
     const bool write = mode == GuardMode::Write;
-    if (write) mkdirs(dirname_of(p));
+    const bool create = write || mode == GuardMode::Read;
+    if (create) mkdirs(dirname_of(p));
     Fd parent(open(dirname_of(p).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     Fd f(parent.get() < 0 ? -1 : openat(parent.get(), std::filesystem::path(p).filename().c_str(),
-                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (write ? O_CREAT : 0), 0600));
+                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (create ? O_CREAT : 0), 0600));
     struct stat st;
     int err = 0;
     if (f.get() < 0 || fstat(f.get(), &st) != 0) err = errno;
@@ -1487,6 +1512,17 @@ struct PinnedRepair {
   std::string scratch;
   RepairOwner owner;
 
+  std::string create(const ModelRef& ref, const struct stat& root) {
+    const auto& dir = ref.dir;
+    std::string tmp = dirname_of(dir) + "/.kapitsa-pin-repair.XXXXXX";
+    if (!mkdtemp(tmp.data())) throw Error(disk_error(errno, tmp));
+    scratch = std::move(tmp);
+    owner = {dir, ref.name, uint64_t(root.st_ino)};
+    // Mark the scratch root before any payload exists. Its xattr survives partial deletion of the tree.
+    owner.mark(scratch);
+    return scratch + "/model";
+  }
+
   std::string stage(const ModelRef& ref) {
     const auto& dir = ref.dir;
     namespace fs = std::filesystem;
@@ -1505,13 +1541,7 @@ struct PinnedRepair {
            (!S_ISLNK(st.st_mode) || p == parts || p.starts_with(parts + "/"))))
         throw Error("Can't stage a pinned repair with " + tilde(p) + ".");
     }
-    std::string tmp = dirname_of(dir) + "/.kapitsa-pin-repair.XXXXXX";
-    if (!mkdtemp(tmp.data())) throw Error(disk_error(errno, tmp));
-    scratch = std::move(tmp);
-    owner = {dir, ref.name, uint64_t(root.st_ino)};
-    // Mark the scratch root before any payload exists. Its xattr survives partial deletion of the tree.
-    owner.mark(scratch);
-    const auto dst = scratch + "/model";
+    const auto dst = create(ref, root);
     if (copyfile(dir.c_str(), dst.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ACL | COPYFILE_RECURSIVE) != 0)
       throw Error(disk_error(errno, dst));
     const auto staged_lock = dst + "/.kapitsa/lock";
@@ -1539,7 +1569,62 @@ struct PinnedRepair {
   }
 };
 
-void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repair) {
+struct RepoInstall {
+  std::string commit;
+  std::vector<std::string> paths;
+  ojson companions;
+  bool complete = true;
+};
+
+std::optional<RepoInstall> repo_install(const ModelRef& ref) {
+  namespace fs = std::filesystem;
+  const auto root = fs::symlink_status(ref.dir);
+  if (fs::exists(root) && !fs::is_directory(root)) throw Error("Can't pull into an indirect model folder: " + tilde(ref.dir) + ".");
+  const auto meta = fs::symlink_status(ref.dir + "/.kapitsa");
+  if (!fs::exists(meta)) return std::nullopt;
+  const auto manifest = manifest_path(ref.dir);
+  try {
+    if (!fs::is_directory(meta)) throw Error("redirected metadata");
+    const auto type = fs::symlink_status(manifest);
+    if (!fs::exists(type)) return std::nullopt;
+    if (!fs::is_regular_file(type)) throw Error("redirected manifest");
+    const auto m = ojson::parse(read_text(manifest));
+    if (m.at("repo") != ref.repo || m.at("revision") != "main" || m.contains("gguf") || m.contains("variant") ||
+        !m.at("companions").is_array() || !m.at("files").is_array() || m.at("files").empty()) throw Error("foreign manifest");
+    RepoInstall old{m.at("commit").get<std::string>(), {}, m.at("companions")};
+    for (const auto& companion : old.companions)
+      if (companion.at("files") != ojson::array()) throw Error("managed companion");
+    if (old.commit.empty()) throw Error("missing commit");
+    for (const auto& item : m.at("files")) {
+      auto path = item.at("path").get<std::string>();
+      if (path.empty() || path == "." || path == ".." || path.find('/') != std::string::npos ||
+          path.find('\0') != std::string::npos) throw Error("invalid managed path");
+      struct stat st;
+      const auto listed_size = item.at("size").get<uint64_t>();
+      if (lstat((ref.dir + "/" + path).c_str(), &st) != 0 || !S_ISREG(st.st_mode) || uint64_t(st.st_size) != listed_size)
+        old.complete = false;
+      old.paths.push_back(std::move(path));
+    }
+    return old;
+  } catch (const std::exception&) {
+    throw Error("Can't refresh " + tilde(ref.dir) + ": its installed manifest does not belong to " + ref.repo + ".");
+  }
+}
+
+// A null result authorizes using the existing complete revision offline.
+std::optional<Listing> read_head(HttpClient& api, HubAuth& auth, const ModelRef& ref, bool complete) {
+  try {
+    return list_repo(api, auth, ref.repo, "", true);
+  } catch (const HubUnavailable& e) {
+    if (!complete) throw;
+    fprintf(stderr, "Using the copy of %s already here (could not check the Hub: %s)\n", ref.name.c_str(), e.what());
+    return std::nullopt;
+  }
+}
+
+bool follows_head(const ModelRef& ref) { return ref.kind == ModelRef::kRepo && ref.revision.empty(); }
+
+bool ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repair, const RepoInstall* old = nullptr) {
   for (const auto& d : opt.from) {
     uint64_t sz;
     if (!is_dir(d) && !file_size(d, sz)) throw Error("--from " + d + ": no such folder or file.");
@@ -1550,8 +1635,11 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
   // that differ are fetched.
   const bool adopt = is_dir(ref.dir) && !is_dir(ref.dir + "/.kapitsa");
   mkdirs(ref.dir);
-  FolderLock lock(ref.dir);
-  if (is_current(ref)) return;  // another kapitsa just finished it
+  std::optional<FolderLock> lock;
+  if (!old) {
+    lock.emplace(ref.dir, follows_head(ref));
+    if (!follows_head(ref) && is_current(ref)) return false;  // another kapitsa just finished it
+  }
   HubAuth auth;
   HttpClient api(30);
   // a GGUF variant: its pinned file, then the import (no file list to fetch)
@@ -1564,13 +1652,28 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
                                                 : "Fetching the file list of " + term::bold(ref.name) + term::dim(" from " + endpoint_host()));
   else if (opt.progress && !gguf) fprintf(stderr, "Fetching the file list of %s from %s...\n", ref.name.c_str(), endpoint_host().c_str());
 
-  const Listing main = gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
-  if (ref.kind == ModelRef::kRepo) check_supported(api, auth, main);
+  const auto head = old ? read_head(api, auth, ref, old->complete) : std::optional<Listing>{};
+  if (old && (!head || (old->complete && head->commit == old->commit))) return false;
+  const Listing main = head ? *head : gguf ? gguf_listing(ref) : list_repo(api, auth, ref.repo, ref.revision);
+  if (old) lock.emplace(ref.dir, true);
+  if (ref.kind == ModelRef::kRepo && !old) check_supported(api, auth, main);
 
   const bool repair_pin = pinned_ref(ref) && std::filesystem::exists(std::filesystem::symlink_status(manifest_path(ref.dir)));
-  const std::string dir = repair_pin ? repair.stage(ref) : ref.dir;
+  std::string dir = repair_pin ? repair.stage(ref) : ref.dir;
+  std::optional<refresh::Plan> txn;
+  if (old) {
+    struct stat root;
+    if (lstat(ref.dir.c_str(), &root) != 0 || !S_ISDIR(root.st_mode))
+      throw Error("Can't refresh an indirect model folder: " + tilde(ref.dir) + ".");
+    dir = repair.create(ref, root);
+    mkdirs(dir);
+    refresh::Plan::Files incoming;
+    for (const auto& f : main.files)
+      if (keep_file(f.path)) incoming.emplace_back(f.path, f.size);
+    txn.emplace(ref.dir, dir, old->paths, incoming);
+  }
   std::vector<std::unique_ptr<Target>> targets;
-  ojson mfiles = ojson::array(), mcomp = ojson::array();
+  ojson mfiles = ojson::array(), mcomp = old ? old->companions : ojson::array();
   uint64_t weights_bytes = 0;
   auto add = [&](const Listing& L, const RemoteFile& f, const std::string& subdir) {
     auto t = std::make_unique<Target>();
@@ -1580,9 +1683,12 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
     t->sha256 = f.sha256;
     t->blob = f.sha256.empty() ? f.blob : "";
     t->id = !f.sha256.empty() ? f.sha256 : f.blob;
-    if (repair_pin && (rel.empty() || rel == "." || rel == ".." || rel.find('\0') != std::string::npos))
+    if (ref.kind == ModelRef::kRepo && (rel.empty() || rel == "." || rel == ".." || rel.find('\0') != std::string::npos))
       throw Error(ref.repo + " lists an invalid filename.");
     t->final_path = dir + "/" + rel;
+    std::error_code ec;
+    if (follows_head(ref) && !old && std::filesystem::equivalent(t->final_path, dir + "/.kapitsa", ec))
+      throw Error(ref.repo + " lists a reserved filename.");
     // A relative link can refer to a different file in the stage than in the installed folder.
     if (repair_pin && std::filesystem::is_symlink(std::filesystem::symlink_status(t->final_path)))
       throw Error("Can't stage a pinned repair with the linked file " + tilde(ref.dir + "/" + rel) + ".");
@@ -1661,6 +1767,13 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
     uint64_t sz;
     if (is_dir(d)) from.scan(d, 3);
     else if (file_size(d, sz)) from.by_size.emplace(sz, d);
+  }
+  if (old) {
+    for (const auto& rel : old->paths) {
+      const auto path = ref.dir + "/" + rel;
+      struct stat st;
+      if (lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) from.by_size.emplace(uint64_t(st.st_size), path);
+    }
   }
   if (ref.kind == ModelRef::kCatalog) {
     std::string app = user_home() + "/.nace/models/" + ref.model->name + "-" + ref.variant->name;
@@ -1871,12 +1984,20 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
   for (const auto& t : targets)  // the companions' part folders (dflash/ ...), then the parts folder: empty now
     for (std::string d = dirname_of(t->part_path); d.size() > dir.size() + 15 && rmdir(d.c_str()) == 0;) d = dirname_of(d);
   rmdir((dir + "/.kapitsa/parts").c_str());  // (fails harmlessly if something is left)
-  if (repair_pin) {
-    if (!is_complete(dir)) throw Error(ref.name + ": staged repair is incomplete; keeping the installed copy.");
+  if (txn || repair_pin) {
+    if (!is_complete(dir)) throw Error(ref.name + ": staged replacement is incomplete; keeping the installed copy.");
+    if (txn) {
+      txn->preserve_and_validate();
+      const auto download_lock = dir + "/.kapitsa/lock";
+      if (link((ref.dir + "/.kapitsa/lock").c_str(), download_lock.c_str()) != 0)
+        throw Error(disk_error(errno, download_lock));
+      check_supported_config(ref.repo, read_text(dir + "/config.json"));
+    }
     if (g_stop) throw Stopped("Repair stopped. The installed copy is unchanged; run the same command again to retry.");
     repair.before_swap(dir);
     if (renamex_np(dir.c_str(), ref.dir.c_str(), RENAME_SWAP) != 0) throw Error(disk_error(errno, ref.dir));
   }
+  return true;
 }
 
 }  // namespace
@@ -1886,8 +2007,53 @@ void stop_downloads() {
   g_stop = true;
 }
 
-std::string ensure(const ModelRef& ref, const PullOptions& opt) {
+namespace {
+
+// Only Hub repo slots (org--name, optionally pinned) and legacy pin slots use revision locks.
+bool revision_slot(const std::filesystem::path& name) {
+  return name.native().find("--") != std::string::npos || name.native().find('@') != std::string::npos;
+}
+
+bool has_slot_lock(const std::string& dir) {
+  struct stat st;
+  return lstat(SlotLock::path(dir).c_str(), &st) == 0;
+}
+
+// All store mutations hold the same lock, including remove-by-path and the disk space picker.
+bool install_head(const ModelRef& ref, const PullOptions& opt) {
+  PinnedRepair repair;
+  try {
+    const auto old = repo_install(ref);
+    return ensure_impl(ref, opt, repair, old ? &*old : nullptr);
+  } catch (const std::filesystem::filesystem_error& e) {
+    throw Error(e.what());
+  } catch (const json::exception& e) {
+    throw Error("Invalid metadata for " + ref.name + ": " + e.what());
+  }
+}
+
+}  // namespace
+
+std::string ensure(const ModelRef& ref, const PullOptions& opt, bool* changed) {
+  if (changed) *changed = false;
   if (ref.kind == ModelRef::kLocal) return ref.dir;
+  if (follows_head(ref)) {
+    if (!has_slot_lock(ref.dir)) {
+      const PinLocks check(ref.dir, nullptr, GuardMode::Check);
+      if (const auto old = repo_install(ref); old && old->complete) {
+        SignalGuard sig;
+        HubAuth auth;
+        HttpClient api(30);
+        const auto head = read_head(api, auth, ref, true);
+        if ((!head || old->commit == head->commit) && check.physical.unchanged(ref.dir)) return ref.dir;
+      }
+    }
+    const PinLocks lock(ref.dir, nullptr);
+    reclaim_repairs(lock, ref.dir, nullptr);
+    const bool updated = install_head(ref, opt);
+    if (changed) *changed = updated;
+    return ref.dir;
+  }
   std::optional<PinLocks> lock;
   if (pinned_ref(ref)) {
     if (is_current(ref)) {
@@ -1906,7 +2072,8 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
   const bool existed = is_dir(ref.dir);
   PinnedRepair repair;
   try {
-    ensure_impl(ref, opt, repair);
+    const bool updated = ensure_impl(ref, opt, repair);
+    if (changed) *changed = updated;
   } catch (const Stopped&) {
     throw;
   } catch (const Error& e) {
@@ -1931,6 +2098,53 @@ std::string ensure(const ModelRef& ref, const PullOptions& opt) {
     repair.scratch.clear();
   }
   return ref.dir;
+}
+
+OpenedModel open_for_load(const ModelRef& ref, const PullOptions& opt) {
+  if (ref.kind == ModelRef::kLocal) {
+    // A cluster stage can be given a path or symlink to an already downloaded revision.
+    std::error_code ec;
+    const auto path = std::filesystem::canonical(ref.dir, ec);
+    if (!ec && revision_slot(path.filename()) && path.filename().native().front() != '.' &&
+        std::filesystem::equivalent(path.parent_path(), models_dir(), ec)) {
+      auto lease = std::make_shared<PinLocks>(path, nullptr, GuardMode::Read);
+      if (!is_dir(path)) throw Error("No folder at " + tilde(ref.dir) + ".");
+      return {path, std::move(lease)};
+    }
+    return {ref.dir, {}};
+  }
+  if (ref.kind != ModelRef::kRepo) return {ensure(ref, opt), {}};
+  const auto* pin = pinned_ref(ref) ? &ref : nullptr;
+  {
+    auto lease = std::make_shared<PinLocks>(ref.dir, pin, GuardMode::Read);
+    bool current = pin && is_current(ref);
+    if (!pin) {
+      if (const auto old = repo_install(ref); old && old->complete) {
+        SignalGuard sig;
+        HubAuth auth;
+        HttpClient api(30);
+        const auto head = read_head(api, auth, ref, true);
+        current = !head || head->commit == old->commit;
+      }
+    }
+    if (current && lease->physical.unchanged(ref.dir) &&
+        (!lease->canonical || lease->canonical->unchanged(ref.canonical_pin_dir))) return {ref.dir, std::move(lease)};
+  }
+  // There is no atomic downgrade of a flock on macOS. Check the manifest after taking the read lease.
+  std::string manifest;
+  if (pin) {
+    ensure(ref, opt);
+    manifest = read_text(manifest_path(ref.dir));
+  } else {
+    const PinLocks lock(ref.dir, nullptr);
+    reclaim_repairs(lock, ref.dir, nullptr);
+    install_head(ref, opt);
+    manifest = read_text(manifest_path(ref.dir));
+  }
+  auto lease = std::make_shared<PinLocks>(ref.dir, pin, GuardMode::Read);
+  if (manifest.empty() || read_text(manifest_path(ref.dir)) != manifest || !is_complete(ref.dir))
+    throw Error("Model changed before it could be opened: " + tilde(ref.dir) + ".");
+  return {ref.dir, std::move(lease)};
 }
 
 void build_mtp_sidecar(const std::string& src, const std::string& revision, const std::string& out,
@@ -2249,7 +2463,7 @@ CacheRemoval remove_cached_model(const std::string& dir, const ModelRef* pin) {
   if (!store_slot(dir)) throw Error("Refusing to delete " + tilde(dir) + ": not a model folder in " + tilde(models_dir()) + ".");
   std::optional<PinLocks> lock;
   CacheRemoval result;
-  if (std::filesystem::path(dir).filename().native().find('@') != std::string::npos) {
+  if (revision_slot(std::filesystem::path(dir).filename())) {
     lock.emplace(dir, pin);
     result = reclaim_repairs(*lock, dir, pin, true);
   }

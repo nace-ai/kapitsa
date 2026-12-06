@@ -19,6 +19,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace ni {
@@ -76,10 +77,11 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
   }
 
   void init(const EngineOptions& opt, const hub::ModelRef& ref, int context_req,
-            size_t budget, bool tui, time_t started, const std::string& started_at) {
+            size_t budget, bool tui, time_t started, const std::string& started_at, hub::RevisionLease lease = {}) {
     base_opt_ = opt;
     opt_ = opt;
     ref_ = ref;
+    lease_ = std::move(lease);
     context_req_ = context_req;
     budget_ = budget;
     tui_ = tui;
@@ -207,6 +209,8 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
     lk.unlock();  // resolution/download must not block the old model's request completion
 
     hub::ModelRef new_ref;
+    hub::OpenedModel opened;
+    auto code = Error::Code::NotFound;
     try {
       const hub::ModelRef named = hub::resolve(expand_home(target_model));
       new_ref = named;
@@ -214,28 +218,23 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
         bool fits = false;
         new_ref = pick_variant(*named.model, base_opt_, budget_, &fits);
       }
+      code = Error::Code::LoadFailed;
+      opened = hub::open_for_load(new_ref);
     } catch (const std::exception& e) {
-      if (error_out) *error_out = {Error::Code::NotFound, e.what()};
+      if (error_out) *error_out = {code, e.what()};
       return nullptr;
     }
 
     if (new_ref.kind == hub::ModelRef::kLocal) {
       struct stat st;
-      if (stat((new_ref.dir + "/config.json").c_str(), &st) != 0) {
-        if (error_out) *error_out = {Error::Code::NotFound, new_ref.dir + " has no config.json"};
+      if (stat((opened.dir + "/config.json").c_str(), &st) != 0) {
+        if (error_out) *error_out = {Error::Code::NotFound, opened.dir + " has no config.json"};
         return nullptr;
       }
     }
 
     EngineOptions new_opt = base_opt_;
-    try {
-      hub::PullOptions po;
-      new_opt.model_dir = hub::ensure(new_ref, po);
-    } catch (const std::exception& e) {
-      if (error_out) *error_out = {Error::Code::LoadFailed, e.what()};
-      return nullptr;
-    }
-
+    new_opt.model_dir = std::move(opened.dir);
     const int limit = model_context_limit(new_opt.model_dir);
     if (context_req_ == kContextMax) {
       new_opt.context = limit > 0 ? limit : kDefaultContext;
@@ -275,7 +274,7 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
 
     if (tui_) ui::loading_begin(new_ref.name);
     try {
-      engine_ = load_engine(new_opt);
+      engine_ = load_engine(new_opt, &opened.lease);
     } catch (const std::exception& e) {
       if (tui_) ui::loading_end(new_ref.name);
       if (error_out) *error_out = {Error::Code::LoadFailed, std::string("Engine initialization failed: ") + e.what()};
@@ -295,8 +294,9 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
     }
     if (tui_) ui::loading_end(new_ref.name);
 
-    ref_ = new_ref;
-    opt_ = new_opt;
+    ref_ = std::move(new_ref);
+    opt_ = std::move(new_opt);
+    lease_ = std::move(opened.lease);
     unloaded_ = false;
     remember_info();
     touch();
@@ -311,8 +311,8 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
   // flight finish first (those of a split whose other Macs are lost end at once); new ones get 503 while it loads.
   // `before` runs once the old engine is gone, before the new one loads (Qwen4Exp::set_split); when the new one fails,
   // `undo` runs and the model loads again as it was. False then, with *error_out.
-  bool reload(const EngineOptions& opt, const std::function<void()>& before, const std::function<void()>& undo,
-              std::string* error_out = nullptr) {
+  bool reload(const EngineOptions& opt, const hub::RevisionLease& lease, const std::function<void()>& before,
+              const std::function<void()>& undo, std::string* error_out = nullptr) {
     if (switching_.exchange(true)) {
       if (error_out) *error_out = "another model load is in progress";
       return false;
@@ -322,6 +322,10 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
       ~Clear() { f = false; }
     } clear{switching_};
     std::unique_lock<std::shared_mutex> lk(rw_mu_);
+    if (opt.model_dir != opt_.model_dir || opt.model_id != opt_.model_id || lease != lease_) {
+      if (error_out) *error_out = "the selected model changed";
+      return false;
+    }
     wait_for_requests(lk);
     stop_prefill();
     publish_state("loading");
@@ -353,9 +357,9 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
     publish_state("ready");
     return true;
   }
-  EngineOptions options() const {
+  std::pair<EngineOptions, hub::RevisionLease> options() const {
     std::shared_lock<std::shared_mutex> lk(rw_mu_);
-    return opt_;
+    return {opt_, lease_};
   }
   size_t budget() const { return budget_; }  // the GPU memory the engine may hold (set at init)
   // The options the server started with: written once in init() and never again, so it answers while a switch or a
@@ -560,15 +564,16 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
  private:
   friend class RequestGuard;
 
-  static std::shared_ptr<Engine> load_engine(const EngineOptions& opt) {
+  std::shared_ptr<Engine> load_engine(const EngineOptions& opt, const hub::RevisionLease* next_lease = nullptr) const {
     // Like the SDK, keep one allocation scope around the entire engine lifetime, including failed construction.
     // Member order destroys the engine (joining its workers) before draining and releasing its Metal buffers.
     struct LoadedEngine {
+      hub::RevisionLease lease;
       Gpu::AllocationScope allocations;
       Engine engine;
-      explicit LoadedEngine(const EngineOptions& opt) : engine(opt) {}
+      LoadedEngine(const EngineOptions& opt, hub::RevisionLease pin) : lease(std::move(pin)), engine(opt) {}
     };
-    auto loaded = std::make_shared<LoadedEngine>(opt);
+    auto loaded = std::make_shared<LoadedEngine>(opt, next_lease ? *next_lease : lease_);
     return {loaded, &loaded->engine};
   }
 
@@ -772,6 +777,7 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
   }
 
   mutable std::shared_mutex rw_mu_;
+  hub::RevisionLease lease_;
   std::shared_ptr<Engine> engine_;
   hub::ModelRef ref_;
   EngineOptions opt_;

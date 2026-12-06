@@ -937,6 +937,7 @@ static int serve_routed(std::shared_ptr<cluster::Browser> browser, const cluster
     if (!stage_port) return fail("No free port for this Mac's stage (9330-9361).");
     cluster::StageOptions so;
     so.model_dir = stage->model_dir;
+    so.lease = stage->lease;
     so.port = stage_port;
     so.name = cluster::this_mac().name;
     so.mem = stage->mem;
@@ -1351,12 +1352,6 @@ int ni::server::run_service(Options o) {
     fprintf(stderr, "%s on this Mac (%.0f GB): %s, the smallest of its variants (the default, %s, does not fit; this "
             "one starts, with less room for a conversation). --model %s:<variant> picks another.\n", model.c_str(),
             ram_gb(), ref.name.c_str(), ref.model->default_variant.c_str(), hub::short_name(*ref.model).c_str());
-  if (!route && ref.kind == hub::ModelRef::kLocal) {
-    struct stat st;
-    if (stat((ref.dir + "/config.json").c_str(), &st) != 0)
-      return fail(ref.dir + " has no config.json. --model takes a model folder (config.json, *.safetensors, "
-                  "tokenizer.json), a model name (kapitsa --help) or a Hugging Face repo.", 2);
-  }
   if (chosen && !engine_splash) ui::remember(ref);  // (a Splash folder is not a Kapitsa pick)
   // fail now, not after loading the model, when the port is taken
   if (const std::string why = port_problem(host, port); !why.empty()) return fail(why);
@@ -1367,21 +1362,27 @@ int ni::server::run_service(Options o) {
   }
   if (route && stop_when_routed()) return stop_asked();
   if (route) return serve_routed(browser, *route, model_key(ref), host, port, api_key, timing, visible, tui, log_path, budget);
+  hub::OpenedModel opened;
+  try {
+    hub::PullOptions po;
+    if (ui::can_prompt(yes)) po.make_room = ui::make_room;  // out of disk space: which models to delete, asked
+    if (g_stop_requested) return stop_asked();
+    opened = hub::open_for_load(ref, po);
+    opt.model_dir = std::move(opened.dir);
+  } catch (const hub::Stopped& e) {
+    if (g_stop_requested) return stop_asked();  // POST /stop during the download: a stop, status 0
+    return stopped(e);
+  } catch (const hub::Error& e) {
+    return fail(e.what());
+  }
+  if (ref.kind == hub::ModelRef::kLocal && access((opt.model_dir + "/config.json").c_str(), F_OK) != 0)
+    return fail(opt.model_dir + " has no config.json. --model takes a model folder (config.json, *.safetensors, "
+                "tokenizer.json), a model name (kapitsa --help) or a Hugging Face repo.", 2);
   if (pair_head) {  // the stage of its split: the model's files here too, the layers it gives loaded when it does
-    try {
-      hub::PullOptions po;
-      if (ui::can_prompt(yes)) po.make_room = ui::make_room;
-      if (g_stop_requested) return stop_asked();
-      opt.model_dir = hub::ensure(ref, po);
-    } catch (const hub::Stopped& e) {
-      if (g_stop_requested) return stop_asked();
-      return stopped(e);
-    } catch (const hub::Error& e) {
-      return fail(e.what());
-    }
     if (stop_when_routed()) return stop_asked();
     PairStage st;
     st.model_dir = opt.model_dir, st.head_id = pair_head->id, st.mem = double(budget);
+    st.lease = std::move(opened.lease);
     st.gbs = bandwidth_gbs(Gpu::get().name(), Gpu::get().core_count());
     st.chunk = prefill_chunk_room(stage_chunk);
     return serve_routed(browser, *pair_head, model_key(ref), host, port, api_key, timing, visible, tui, log_path, budget,
@@ -1389,17 +1390,6 @@ int ni::server::run_service(Options o) {
   }
   if ((tui || pairing) && visible && !browser) browser = std::make_shared<cluster::Browser>();  // the ready card; pairs
   if (!tui && !pairing) browser.reset();
-  try {
-    hub::PullOptions po;
-    if (ui::can_prompt(yes)) po.make_room = ui::make_room;  // out of disk space: which models to delete, asked
-    if (g_stop_requested) return stop_asked();
-    opt.model_dir = hub::ensure(ref, po);
-  } catch (const hub::Stopped& e) {
-    if (g_stop_requested) return stop_asked();  // POST /stop during the download: a stop, status 0
-    return stopped(e);
-  } catch (const hub::Error& e) {
-    return fail(e.what());
-  }
   if (!engine_splash)
     if (const std::string why = unsupported_model(opt.model_dir); !why.empty()) return fail(why, 2);
   // --split: the stages hold the layers after this Mac's (src/cluster/pipe.h); every plan of the model and the engine's
@@ -1505,7 +1495,7 @@ int ni::server::run_service(Options o) {
   server::publish_state("loading", nullptr);
   set_load_stop_action(end_first_load_stop);
   try {
-    model_mgr->init(opt, ref, context_req, budget, tui, started, started_at);
+    model_mgr->init(opt, ref, context_req, budget, tui, started, started_at, std::move(opened.lease));
   } catch (const std::exception& e) {
     set_load_stop_action(nullptr);
     if (tui) term::status("");
@@ -2329,9 +2319,9 @@ static int pull(int argc, char** argv) {
       else printf("%s is a folder on this Mac: nothing to download.\n", ref.dir.c_str());
       continue;
     }
-    const bool had = hub::is_current(ref);
+    bool changed = false;
     try {
-      hub::ensure(ref, po);
+      ref.dir = hub::ensure(ref, po, &changed);
     } catch (const hub::Stopped& e) {
       return stopped(e);
     } catch (const hub::Error& e) {
@@ -2339,13 +2329,13 @@ static int pull(int argc, char** argv) {
     }
     const std::string start = ref.model ? hub::short_name(*ref.model, *ref.variant) : ref.name;
     if (term::fancy()) {
-      ui::ok(term::clip(term::bold(ref.name) + (had ? " is already downloaded" : " is ready") + term::dim("  " + hub::tilde(ref.dir)),
+      ui::ok(term::clip(term::bold(ref.name) + (changed ? " is ready" : " is already downloaded") + term::dim("  " + hub::tilde(ref.dir)),
                         term::columns() - 5),
              true);
       ui::note("kapitsa serve --model " + start + " starts it", true);
     } else {
       printf("%s %s in %s. Start it: kapitsa serve --model %s\n", ref.name.c_str(),
-             had ? "is already downloaded" : "is ready", hub::tilde(ref.dir).c_str(), start.c_str());
+             changed ? "is ready" : "is already downloaded", hub::tilde(ref.dir).c_str(), start.c_str());
     }
   }
   return 0;

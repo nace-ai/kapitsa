@@ -12,6 +12,7 @@
 // weights (hc fp32): 51 KB a row for Flash-Next. A prefill's way back carries the streams alone, the injection already
 // applied: 40 KB a row.
 #pragma once
+#include "hub/hub.h"
 #include "model/remote.h"
 
 #include <functional>
@@ -108,6 +109,7 @@ struct StageOptions {
   // set: a stage that holds layers and is given others starts again in a fresh process (this, which does not return)
   // rather than loading them beside the old ones' buffers (load_share), once it has told the head kStageStartsAgain
   std::function<void()> fresh;
+  hub::RevisionLease lease;
 };
 // In a head's error when a stage it gave other layers starts again to load them: back in a few seconds, not refused
 constexpr const char* kStageStartsAgain = "starts again to load";

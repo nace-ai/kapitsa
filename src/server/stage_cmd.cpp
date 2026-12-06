@@ -101,20 +101,21 @@ int run_stage(int argc, char** argv, int first) {
   if (model.empty()) usage_error("--model is needed", help);
   if (port < 1 || port > 65535) usage_error("--port must be 1-65535", help);
   // the model, downloaded first if needed
-  std::string dir;
+  hub::OpenedModel opened;
   try {
     const hub::ModelRef ref = hub::resolve(expand_home(model));
-    hub::PullOptions po;
-    dir = hub::ensure(ref, po);
+    opened = hub::open_for_load(ref);
   } catch (const hub::Stopped&) {
     return 130;
   } catch (const hub::Error& e) {
     return fail(e.what());
   }
+  const auto& dir = opened.dir;
   if (!Qwen4Exp::is_model(dir))
     return fail(dir + " is not Qwen3.8-Flash-Next: only that model splits across Macs so far.");
   cluster::StageOptions o;
   o.model_dir = dir;
+  o.lease = opened.lease;
   o.host = host;
   o.port = port;
   o.name = mac_name();
