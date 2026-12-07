@@ -464,6 +464,8 @@ def download_checks(kapitsa, check, interruptions=False):
                     self.send_error(404)
                     return
                 data = files[name]
+                if name == "config.json" and not span and self.server.config_probe is not None:
+                    data = self.server.config_probe
                 if self.server.corrupt and name == "model.safetensors":
                     data = b"bad weights"
             else:
@@ -495,6 +497,7 @@ def download_checks(kapitsa, check, interruptions=False):
     server.missing = None
     server.partial = None
     server.observe = None
+    server.config_probe = None
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -837,6 +840,65 @@ def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
     server.unavailable = False
     check("completed PLE pull still works offline",
           result.returncode == 0 and not server.requests and snapshot(model) == before, result.stderr)
+
+    home = root / "ple-config-tmp"
+    offer("old", "disabled", {table: b"old table"})
+    result = pull(home)
+    assert result.returncode == 0, result.stderr
+    model = home / "models" / "test--resume"
+    (model / "README.md").unlink()
+    unrelated = model / "config.json.tmp"
+    unrelated.mkdir()
+    (unrelated / "note").write_bytes(b"keep me")
+    inode = unrelated.stat().st_ino
+    offer("new", "enabled", {table: b"new table"})
+    result = pull(home)
+    check("PLE pull leaves the unrelated config.json.tmp directory untouched",
+          result.returncode == 0 and unrelated.stat().st_ino == inode
+          and snapshot(unrelated) == {"note": b"keep me"}
+          and all((model / name).read_bytes() == data for name, data in files.items())
+          and [span for path, span in server.requests if path.endswith("/config.json")] == [None], result.stderr)
+
+    home = root / "ple-config-staging-fails"
+    offer("old", "disabled", {table: b"current table"})
+    result = pull(home)
+    assert result.returncode == 0, result.stderr
+    model = home / "models" / "test--resume"
+    (model / "README.md").unlink()
+    parts = model / ".kapitsa" / "parts"
+    if parts.exists():
+        parts.rmdir()
+    parts.write_bytes(b"keep me")
+    before = snapshot(model)
+    offer("new", "enabled", {table: b"current table"})
+    result = pull(home)
+    check("PLE pull leaves the model and manifest alone if it cannot stage the config",
+          result.returncode != 0 and snapshot(model) == before
+          and not any(span for _, span in server.requests), result.stderr)
+
+    for with_digest in (True, False):
+        home = root / f"config-dispatch-{with_digest}"
+        model = home / "models" / "test--resume"
+        offer("old", "disabled")
+        result = pull(home)
+        assert result.returncode == 0, result.stderr
+        (model / "README.md").unlink()
+        before = snapshot(model)
+        offer("new", "enabled", hashless=() if with_digest else ("config.json",))
+        probe = json.dumps({"model_type": "qwen3_5", "linear_num_value_heads": 1, "num_hidden_layers": 1}).encode()
+        probe = probe.ljust(len(files["config.json"]))
+        server.config_probe = probe
+        result = pull(home)
+        server.config_probe = None
+        config_requests = [span for path, span in server.requests if path.endswith("/config.json")]
+        if with_digest:
+            check("pull rejects a config probe that disagrees with the listing before family dispatch",
+                  result.returncode != 0 and "size or checksum" in result.stderr
+                  and snapshot(model) == before and not any(span for _, span in server.requests), result.stderr)
+        else:
+            check("pull installs the classified bytes when the listed config has no digest",
+                  result.returncode == 0 and (model / "config.json").read_bytes() == probe
+                  and config_requests == [None], result.stderr)
 
     home = root / "ple-unpinned"
     offer("old", "disabled")
