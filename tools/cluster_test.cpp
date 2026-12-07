@@ -1,23 +1,32 @@
-// Kapitsa on several Macs (src/cluster/), CPU only, no network: the Bonjour TXT record and GET /cluster's JSON, each
-// encoded and read back; where a Mac that would not hold a model whole sends its requests (pick_server); and the table
-// of `kapitsa cluster`, laid out from made-up servers.
+// Kapitsa on several Macs (src/cluster/), CPU only: discovery records, routing, the `kapitsa cluster` table,
+// and the split handshake over loopback.
 //   cluster_test          the checks above; exit status 1 if any fails
 //   cluster_test --live   also on this Mac's network: a server advertised over Bonjour (a stand-in HTTP server on a
 //                         free port) must be found, read and timed by a Browser within a few seconds
 #include "cluster/cluster.h"
 #include "cluster/discovery.h"
+#include "cluster/model_identity.h"
+#include "cluster/pipe.h"
+#include "cluster/wire.h"
+#include "loader/weight_files.h"
+#include "model/qwen4_exp.h"
 #include "util/log.h"
 #include "util/term.h"
 
 #include <httplib/httplib.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace ni;
@@ -31,6 +40,245 @@ int fails = 0, passes = 0;
 void check(bool ok, const std::string& name, const std::string& detail = "") {
   printf("%s %s%s\n", ok ? "PASS" : "FAIL", name.c_str(), ok || detail.empty() ? "" : ("\n     " + detail).c_str());
   ok ? ++passes : ++fails;
+}
+
+void split_companion_checks(const std::filesystem::path& dir, const char* config) {
+  std::filesystem::create_directory(dir);
+  std::ofstream(dir / "config.json") << config;
+  const std::string ix = "model.layers.0.self_attn.indexer.", norm = ix + "q_layernorm.weight";
+  auto write_tensor = [&](const char* file, const std::vector<std::pair<std::string, uint16_t>>& tensors) {
+    ojson header = ojson::object();
+    for (size_t i = 0; i < tensors.size(); ++i)
+      header[tensors[i].first] = {{"dtype", "BF16"}, {"shape", {1}}, {"data_offsets", {2 * i, 2 * (i + 1)}}};
+    const std::string text = header.dump();
+    const uint64_t len = text.size();
+    std::ofstream out(dir / file, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&len), sizeof len);
+    out << text;
+    for (const auto& [name, word] : tensors) out.write(reinterpret_cast<const char*>(&word), sizeof word);
+  };
+  write_tensor("model.safetensors", {{norm, 0}});
+  std::string why;
+  const auto trunk = ModelIdentity::read(dir.string(), &why);
+  check(Qwen4Exp::indexer_norm_mean(dir.string(), ix) == 0, "split companion: read the trunk's zero-centred norm");
+  write_tensor("mtp.safetensors", {{norm, 0x3f80}, {"mtp.fc_embedding.weight", 0x3f80}});
+  check(Qwen4Exp::indexer_norm_mean(dir.string(), ix) == 0, "split companion: MTP cannot change the trunk norm convention");
+  Qwen4Exp::LayerBytes head;
+  const auto layers = Qwen4Exp::layer_bytes(dir.string(), &head);
+  check(!layers.empty() && layers.front().weights == sizeof(uint16_t), "split companion: MTP cannot inflate trunk placement");
+  write_tensor("ple.safetensors", {{norm, 0x3f80}});
+  check(Qwen4Exp::indexer_norm_mean(dir.string(), ix) == 0, "split companion: PLE cannot change the trunk norm convention");
+  const auto joined = ModelIdentity::read(dir.string(), &why);
+  check(trunk && joined && trunk->digest() == joined->digest(), "split companion: head-only files do not affect compatibility", why);
+  const std::string mtp = "mtp.fc_embedding.weight";
+  WeightStore weights;
+  weights.open_dir(dir.string(), nullptr,
+                   [](const std::string& f) { return is_qwen4_trunk_shard(f) || f == "mtp.safetensors"; },
+                   [](const std::string&) { return true; }, qwen4_shard_accepts);
+  std::string path;
+  check(weights.deferred_place(norm, &path, nullptr, nullptr) && path == (dir / "model.safetensors").string(),
+        "split companion: WeightStore takes the duplicate trunk tensor from its hashed shard");
+  check(weights.deferred_place(mtp, &path, nullptr, nullptr) && path == (dir / "mtp.safetensors").string(),
+        "split companion: WeightStore still takes MTP tensors from the MTP shard");
+}
+
+// Test only the ring protocol. No worker ever loads the fixed layers this stand-in advertises.
+struct WireStage {
+  int listener = -1;
+  std::atomic<bool> stop{false};
+  std::thread thread;
+
+  WireStage(int proto, const std::string& digest, bool fixed = true) {
+    std::string why;
+    listener = wire::listen_on("127.0.0.1", 0, &why);
+    if (listener < 0) return;
+    thread = std::thread([this, proto, digest, fixed] {
+      while (!stop.load()) {
+        if (!wire::readable(listener, 50)) continue;
+        const int fd = accept(listener, nullptr, nullptr);
+        if (fd < 0) continue;
+        wire::Header h;
+        std::string body;
+        if (wire::readable(fd, 1000) && wire::read_all(fd, &h, sizeof h) && h.op == wire::kHello &&
+            wire::read_payload(fd, h, &body, 4096)) {
+          const ojson req = ojson::parse(body);
+          const bool query = req.value("query", false);
+          ojson reply = req;
+          if (req["proto"] != proto) {
+            h.flags |= wire::kFail;
+            reply["error"] = "old-stage: another version of Kapitsa";
+          } else if (req["digest"] != digest || (!query && (req["chain"] != ojson::array() ||
+                                                           req["assign"] != ojson::array({{1, 2}})))) {
+            h.flags |= wire::kFail;
+            reply["error"] = "unexpected digest, chain or layer assignment";
+          } else if (query) {
+            reply = {{"name", "compatible stage"}, {"fixed", fixed}, {"lo", 1}, {"hi", 2}, {"rows", 128}};
+          }
+          body = reply.dump();
+          if (wire::write_msg(fd, h, body.data(), body.size()) && !query && !(h.flags & wire::kFail)) {
+            for (int i = 0; i < 5 && wire::readable(fd, 1000) && wire::read_all(fd, &h, sizeof h) && h.op == wire::kPing; ++i)
+              if (!wire::write_msg(fd, h, nullptr, 0)) break;
+          }
+        }
+        close(fd);
+      }
+    });
+  }
+  ~WireStage() {
+    if (listener < 0) return;
+    stop.store(true);
+    thread.join();
+    close(listener);
+  }
+  std::string addr() const { return "127.0.0.1:" + std::to_string(wire::bound_port(listener)); }
+};
+
+void split_identity_checks() {
+  namespace fs = std::filesystem;
+  char tmpl[] = "/tmp/cluster_split_test.XXXXXX";
+  const char* tmp = mkdtemp(tmpl);
+  check(tmp != nullptr, "split identity: temporary directory");
+  if (!tmp) return;
+  const fs::path root(tmp), head = root / "head/model", stage = root / "stage/model", alias = root / "alias";
+  const std::string shard = "model-00002.safetensors";
+  const std::string bytes(1024 * 1024 + 17, 'A');
+  constexpr const char* config = R"({"hidden_size":16,"num_hidden_layers":2,"vocab_size":4,"eos_token_id":1,
+    "linear_num_key_heads":1,"linear_num_value_heads":1,"linear_key_head_dim":16,"linear_value_head_dim":16,
+    "num_attention_heads":1,"num_key_value_heads":1})";
+  for (const auto& dir : {head, stage}) {
+    fs::create_directories(dir);
+    std::ofstream(dir / "config.json") << config;
+    std::ofstream(dir / "model-00001.safetensors", std::ios::binary) << "weight A";
+    std::ofstream(dir / shard, std::ios::binary) << bytes;
+  }
+  std::ofstream(head / "mtp.safetensors") << "head only";
+  std::ofstream(head / "ple.safetensors") << "head only";
+  fs::create_directory_symlink(head, alias);
+  std::string why;
+  int ready[2];
+  if (pipe(ready) == 0) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+      close(ready[0]);
+      StageOptions o;
+      o.model_dir = stage.string();
+      o.host = "127.0.0.1";
+      o.port = 0;
+      o.name = "split-test-stage";
+      o.listening = [fd = ready[1]](int port) { (void)write(fd, &port, sizeof port); };
+      run_stage(o);
+    }
+    close(ready[1]);
+    int port = 0;
+    const bool listening = pid > 0 && wire::readable(ready[0], 5000) && wire::read_all(ready[0], &port, sizeof port) && port > 0;
+    check(listening, "split identity: stage ready without loading layers");
+    if (listening) {
+      const std::string addr = "127.0.0.1:" + std::to_string(port);
+      StageInfo info;
+      auto query = [&] {
+        why.clear();
+        return Link::query(addr, alias.string(), {}, &info, &why);
+      };
+      auto refused = [&](int proto, const std::string& digest, bool query_only, const std::string& error) {
+        const int fd = wire::connect_to(addr, 1000, &why);
+        if (fd < 0) return false;
+        const std::string hello = ojson{{"proto", proto}, {"digest", digest},
+                                       {"row_bytes", {256, 64, 16}}, {"query", query_only}}.dump();
+        wire::Header h;
+        h.op = wire::kHello;
+        std::string reply;
+        const bool ok = wire::write_msg(fd, h, hello.data(), hello.size()) && wire::readable(fd, 1000) &&
+                        wire::read_all(fd, &h, sizeof h) && h.op == wire::kHello && (h.flags & wire::kFail) &&
+                        wire::read_payload(fd, h, &reply, 4096);
+        close(fd);
+        return ok && reply.find(error) != std::string::npos;
+      };
+      check(query() && info.name == "split-test-stage", "split identity: byte-identical trunks behind different paths match", why);
+      const auto identical = ModelIdentity::read(alias.string(), &why);
+      check(identical && refused(1, identical->digest(), true, "another version of Kapitsa"),
+            "split identity: protocol 1 is refused even with the current digest");
+      // No layer assignment makes the stage stop after validating the identity and row shape.
+      check(identical && refused(wire::kPipeProto, identical->digest(), false, "the head gave it no layers"),
+            "split identity: a matching ring hello reaches layer assignment");
+      const auto mtime = fs::last_write_time(head / shard);
+      {
+        std::fstream out(head / shard, std::ios::binary | std::ios::in | std::ios::out);
+        out.seekp(-1, std::ios::end);
+        out.put('B');
+      }
+      fs::last_write_time(head / shard, mtime);
+      check(identical && fs::last_write_time(head / shard) == mtime && !identical->unchanged(alias.string()),
+            "split identity: an edited shard is stale even with its old modification time");
+      const bool accepted = query();
+      check(!accepted && why.find("model files differ") != std::string::npos,
+            "split identity: same-name same-size changed shard is refused", accepted ? "stage accepted the changed shard" : why);
+      why.clear();
+      check(!Link::connect({addr}, alias.string(), {}, &why) && why.find("model files differ") != std::string::npos,
+            "split identity: connect refuses the changed shard during preflight", why);
+      const auto different = ModelIdentity::read(alias.string(), &why);
+      check(different && refused(wire::kPipeProto, different->digest(), false, "model files differ"),
+            "split identity: the ring hello checks the digest too");
+      if (different) {
+        WireStage old(1, different->digest()), good(wire::kPipeProto, different->digest());
+        check(old.listener >= 0 && good.listener >= 0, "split selection: listening fixtures");
+        if (old.listener >= 0 && good.listener >= 0) {
+          const std::vector<std::string> candidates = {old.addr(), good.addr(), addr};
+          why.clear();
+          check(!Link::connect(candidates, alias.string(), {}, &why) && why.find("another version") != std::string::npos,
+                "split selection: manual connect still refuses the requested ring", why);
+          PairPreflight preflight;
+          why.clear();
+          const auto link = Link::connect(candidates, alias.string(), {}, &why, &preflight);
+          const auto& rejected = preflight.refused;
+          check(link && link->stages().size() == 1 && link->stages().front().addr == good.addr() && link->rows() == 128,
+                "split selection: auto-pair connects the compatible stage alone", why);
+          check(rejected.size() == 2 && rejected[0].candidate == 0 &&
+                    rejected[0].reason.find("another version") != std::string::npos && rejected[1].candidate == 2 &&
+                    rejected[1].reason.find("model files differ") != std::string::npos,
+                "split selection: only the old and divergent stages are marked as refused");
+        }
+      }
+      std::ofstream(head / shard, std::ios::binary) << bytes;
+      check(query(), "split identity: restoring identical bytes restores compatibility", why);
+      fs::rename(head / shard, head / "moved");
+      fs::create_symlink(head / "missing", head / shard);
+      check(!query() && why.find(shard) != std::string::npos, "split identity: dangling weight shard fails closed", why);
+      fs::rename(head / "moved", head / shard);
+      std::ofstream(stage / shard, std::ios::binary) << bytes.substr(0, bytes.size() - 1) << 'B';
+      check(!query() && why.find("restart this stage") != std::string::npos,
+            "split identity: stage refuses a change after startup", why);
+    }
+    close(ready[0]);
+    if (pid > 0) {
+      kill(pid, SIGKILL);
+      waitpid(pid, nullptr, 0);
+    }
+  } else {
+    check(false, "split identity: create the stage readiness pipe", strerror(errno));
+  }
+  const auto placement_dir = root / "companions";
+  split_companion_checks(placement_dir, config);
+  const auto placement_id = ModelIdentity::read(placement_dir.string(), &why);
+  if (placement_id) {
+    WireStage tiny(wire::kPipeProto, placement_id->digest(), false);
+    WireStage old(1, placement_id->digest());
+    const HeadInfo head_info{.may_stream = false};
+    PairPreflight preflight;
+    const std::string dir = placement_dir.string();
+    if (tiny.listener >= 0 && old.listener >= 0) {
+      const auto link = Link::connect({old.addr(), tiny.addr()}, dir, head_info, &why, &preflight);
+      check(!link && preflight.needs_memory && preflight.refused.size() == 1 && preflight.refused[0].candidate == 0,
+            "split selection: a compatible group too small to fit waits for more memory", why);
+      const auto manual = Link::connect({tiny.addr()}, dir, head_info, &why);
+      check(!manual && why.find("add a Mac") != std::string::npos,
+            "split selection: a manual ring too small to fit still explains why", why);
+    } else {
+      check(false, "split selection: start the memory wait fixtures");
+    }
+  } else {
+    check(false, "split selection: placement fixture identity", why);
+  }
+  fs::remove_all(root);
 }
 
 // `s` without its escape sequences (the table is styled when the test runs in a terminal)
@@ -465,6 +713,7 @@ void live_checks() {
 
 int main(int argc, char** argv) {
   const bool live = argc > 1 && !strcmp(argv[1], "--live");
+  split_identity_checks();
   peer_checks();
   txt_checks();
   json_checks();

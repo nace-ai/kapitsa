@@ -13,4 +13,17 @@ inline bool is_safetensors_name(std::string_view name) {
   return name.size() > ext.size() && name.substr(name.size() - ext.size()) == ext && name.substr(0, 2) != "._";
 }
 
+// The same trunk shards define split identity and the shared indexer norm convention.
+inline bool is_qwen4_trunk_shard(std::string_view name) {
+  return is_safetensors_name(name) && name != "ple.safetensors" && name != "mtp.safetensors";
+}
+
+inline bool is_qwen4_mtp_tensor(std::string_view name) {
+  return name.starts_with("mtp.") || name.starts_with("language_model.mtp.");
+}
+
+inline bool qwen4_shard_accepts(std::string_view file, std::string_view tensor) {
+  return file != "mtp.safetensors" || is_qwen4_mtp_tensor(tensor);
+}
+
 }  // namespace ni

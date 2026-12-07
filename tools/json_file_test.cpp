@@ -8,6 +8,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -112,6 +114,16 @@ int main() {
   usleep(20000);
   write(dir + "/small.json", "{\"v\": 2}");
   CHECK((*json_file(dir + "/small.json"))["v"] == 2, "a rewrite of the same size kept its old value");
+
+  const std::string preserved = dir + "/preserved.json";
+  write(preserved, "{\"v\": 3}");
+  const timespec old_times[] = {{1'600'000'000, 0}, {1'600'000'000, 0}};
+  CHECK(utimensat(AT_FDCWD, preserved.c_str(), old_times, 0) == 0, "set original file times");
+  CHECK((*json_file(preserved))["v"] == 3, "preserved.json v 3");
+  usleep(20000);
+  write(preserved, "{\"v\": 4}");
+  CHECK(utimensat(AT_FDCWD, preserved.c_str(), old_times, 0) == 0, "restore original file times");
+  CHECK((*json_file(preserved))["v"] == 4, "a rewrite with preserved modification time kept its old value");
 
   // more files than the cache keeps: the first parsed again, the same value
   for (int i = 0; i < 12; ++i) {

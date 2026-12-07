@@ -25,6 +25,8 @@ class Qwen4Exp;
 
 namespace ni::cluster {
 
+class ModelIdentity;
+
 constexpr int kStagePort = 9330;
 
 // A stage as it answers the head's handshake
@@ -47,6 +49,16 @@ struct HeadInfo {
   bool may_stream = true;  // the placement may have the Macs stream the experts their memory does not hold (place.h)
 };
 
+struct StageRefusal {
+  size_t candidate;  // index in the address list passed to connect
+  std::string reason;
+};
+
+struct PairPreflight {
+  std::vector<StageRefusal> refused;
+  bool needs_memory = false;
+};
+
 // The head's side, the Remote of its Qwen4Exp (Qwen4Exp::set_split before the engine loads the model). A sender thread
 // sends what the model posts, in order, a pass's rows once the GPU has reached them; a reader thread takes the ring's
 // returns and writes the rows back, and the pass's caller, waiting, goes on. When a stage stops answering, every
@@ -57,9 +69,10 @@ class Link final : public Remote {
   // files' digest). Stages started without --layers take the layers the placement gives them (src/cluster/place.h:
   // every Mac's share in its memory, the fastest pass, from each Mac's budget and bandwidth; the head first); those
   // started with --layers keep theirs. Either way they must hold layers [first, layers) between them without a gap.
-  // Null with *why when not.
+  // Null with *why when not. Auto-pairing supplies `preflight` to record refusals or an in-memory placement wait.
   static std::shared_ptr<Link> connect(const std::vector<std::string>& addrs, const std::string& model_dir,
-                                       const HeadInfo& me, std::string* why);
+                                       const HeadInfo& me, std::string* why,
+                                       PairPreflight* preflight = nullptr);
   // What the stage at `addr` is (its name, budget, bandwidth, rows), asked on a connection of its own, as connect does
   // first: nothing loads. False with *why when it does not answer or runs another model. A stage in a head's split
   // answers once that head lets it go.
@@ -72,6 +85,7 @@ class Link final : public Remote {
   double rtt_ms() const { return rtt_ms_; }  // an empty message around the ring, measured at connect (median of 5)
   bool streams() const { return streams_; }  // placed with the Macs streaming experts from their SSDs (place.h)
 
+  bool model_files_match(const std::string& dir) const override;
   bool pass(const Pass& p, const Rows& r) override;
   int new_seq(int limit) override;
   int grow(int seq, int need) override;
@@ -89,6 +103,7 @@ class Link final : public Remote {
  private:
   Link() = default;
   std::unique_ptr<Impl> d_;
+  std::shared_ptr<const ModelIdentity> identity_;
   std::vector<StageInfo> stages_;
   double rtt_ms_ = 0;
   bool streams_ = false;
@@ -103,6 +118,8 @@ struct StageOptions {
   double gbs = 0;     // memory bandwidth (GB/s, 0 unknown)
   int chunk = 2112;   // the most rows a pass may bring (its prefill chunk)
   int lo = -1, hi = -1;  // --layers: loaded at start and kept; -1: the layers a head gives it, loaded when it does
+  // Called with the bound port once the model identity is ready and the stage is listening.
+  std::function<void(int)> listening;
   // called once listening, and when a head connects or leaves, or layers load (for a status line)
   std::function<void(const std::string&)> status;
   // set: a stage that holds layers and is given others starts again in a fresh process (this, which does not return)
@@ -114,9 +131,5 @@ constexpr const char* kStageStartsAgain = "starts again to load";
 // Serves heads, one at a time, until the process is stopped, holding the layers it was started with or, without them,
 // the layers each head gives it (loaded when they change).
 [[noreturn]] void run_stage(const StageOptions& o);
-
-// The model's identity for the handshake: config.json's bytes and the names and sizes of its trunk's safetensors files
-// (not ple.safetensors or mtp.safetensors: the n-gram table and the MTP head stay with the head)
-std::string model_digest(const std::string& model_dir);
 
 }  // namespace ni::cluster

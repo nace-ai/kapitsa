@@ -25,6 +25,8 @@ namespace ni {
 class Remote {
  public:
   virtual ~Remote() = default;
+  // Whether the head is about to load (or just loaded) the trunk files used in this split's handshake.
+  virtual bool model_files_match(const std::string& dir) const = 0;
   enum class Kind : uint16_t { step = 1, prefill = 2, verify = 3 };
   struct Pass {
     Kind kind = Kind::step;
