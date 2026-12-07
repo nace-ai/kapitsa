@@ -38,7 +38,7 @@ static json fields(const Options& o) {
           {"suppress_tokens", e.suppress_tokens},
           {"mem_budget_gb", e.mem_budget_gb}, {"image_max_pixels", e.image_max_pixels}, {"loops", e.loops},
           {"loop_kv", e.loop_kv}, {"disk_cache", e.disk_cache}, {"splash_binary", e.splash_binary},
-          {"splash_model", e.splash_model}, {"splash_args", e.splash_args},
+          {"splash_model", o.splash_model}, {"splash_args", e.splash_args},
           {"splash_persistent_cache", e.splash_persistent_cache},
           {"splash_conversation_salt", e.splash_conversation_salt}, {"context_engine", e.context},
           {"model_dir", e.model_dir}};

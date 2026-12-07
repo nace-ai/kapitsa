@@ -142,7 +142,7 @@ Options parse_options(const json& j, Source source) {
   if (const std::string v = r.text("engine", "native"); v == "splash" || v == "native") o.engine_splash = v == "splash";
   else refuse(r.name("engine") + " takes native or splash, not \"" + v + "\"");
   e.splash_binary = r.text("splash_binary");
-  e.splash_model = r.text("splash_model");
+  o.splash_model = r.text("splash_model");
   e.splash_args = r.strings("splash_arg");
   e.splash_persistent_cache = r.flag("splash_persistent_cache");
   e.splash_conversation_salt = r.flag("splash_conversation_salt");
@@ -236,7 +236,7 @@ Options parse_options(const json& j, Source source) {
              r.name("split") + ", " + r.name("allow_switch") + " and " + r.name("suppress_tokens") + " do not apply");
     if (o.splash_kflash != "auto" && o.splash_kflash != "on" && o.splash_kflash != "off")
       refuse(r.name("splash_kflash") + " must be auto, on or off");
-  } else if (!e.splash_binary.empty() || !e.splash_model.empty() || !e.splash_args.empty() ||
+  } else if (!e.splash_binary.empty() || !o.splash_model.empty() || !e.splash_args.empty() ||
              e.splash_persistent_cache || e.splash_conversation_salt || o.splash_kflash != "auto") {
     refuse(r.name("splash_binary") + ", " + r.name("splash_model") + ", " + r.name("splash_arg") + ", " +
            r.name("splash_persistent_cache") + ", " + r.name("splash_conversation_salt") + " and " +

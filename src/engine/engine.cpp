@@ -334,9 +334,9 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     if (env_path && *env_path) suppression_path = env_path;
   }
   const bool suppress = !suppression_path.empty();
-  if (suppress && !opts_.splash_model.empty())
+  if (suppress && opts_.splash_model)
     throw std::runtime_error("token suppression: Splash does not implement --suppress-tokens");
-  if (!opts_.splash_model.empty()) {  // Splash runs the model: nothing below (plans, weights, slots) applies
+  if (opts_.splash_model) {  // Splash runs the model: nothing below (plans, weights, slots) applies
     init_splash();
     return;
   }

@@ -23,7 +23,6 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
-#include <climits>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -114,7 +113,7 @@ ChatResult refuse(const std::string& why, bool invalid = true) {
 }  // namespace
 
 void Engine::init_splash() {
-  const std::string& dir = opts_.splash_model;
+  const std::string& dir = opts_.splash_model->dir;
   if (opts_.splash_binary.empty()) throw std::runtime_error("no engine binary given (--splash-binary)");
   if (!is_file(dir + "/model.json") && !is_file(dir + "/config.json"))
     throw std::runtime_error(dir + " is not a model folder for this engine (no model.json)");
@@ -160,14 +159,10 @@ void Engine::init_splash() {
   {
     std::string note;
     const char* home = getenv("HOME");
-    // the real path of the model folder: a symlink or a trailing slash must not make the folder name another model's (or empty)
-    char resolved[PATH_MAX];
-    std::string trimmed = realpath(dir.c_str(), resolved) ? std::string(resolved) : dir;
-    while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
-    const std::string folder = trimmed.substr(trimmed.find_last_of('/') == std::string::npos ? 0 : trimmed.find_last_of('/') + 1);
+    const std::string folder = dir.substr(dir.find_last_of('/') + 1);
     // <name>-<hash of the real path>: two folders with the same name elsewhere are other models and keep apart
     char tag[17];
-    snprintf(tag, sizeof tag, "%016llx", (unsigned long long)splash::client_salt(trimmed).lo);
+    snprintf(tag, sizeof tag, "%016llx", (unsigned long long)splash::client_salt(dir).lo);
     const std::string cache_dir = home && *home && !folder.empty() ? std::string(home) + "/Library/Caches/Kapitsa/splash-prefix-cache/" + folder + "-" + tag : "";
     const auto extra = splash::default_engine_args(opts_.splash_args, q20::available_memory(), splash::model_weight_bytes_in(dir),
                                                    opts_.splash_persistent_cache, cache_dir, &note);
