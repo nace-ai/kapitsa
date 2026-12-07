@@ -275,8 +275,8 @@ bool Link::query(const std::string& addr, const std::string& dir, const HeadInfo
 bool Link::model_files_match(const std::string& dir) const { return identity_->unchanged(dir); }
 
 std::shared_ptr<Link> Link::connect(const std::vector<std::string>& candidates, const std::string& dir,
-                                    const HeadInfo& me, std::string* why, std::vector<StageRefusal>* refused) {
-  if (refused) refused->clear();
+                                    const HeadInfo& me, std::string* why, PairPreflight* preflight) {
+  if (preflight) *preflight = {};
   if (candidates.empty()) {
     *why = "no stages";
     return nullptr;
@@ -299,18 +299,18 @@ std::shared_ptr<Link> Link::connect(const std::vector<std::string>& candidates, 
     StageInfo si;
     std::string reason;
     if (!query_stage(candidates[i], q, &si, &reason)) {
-      if (!refused) {
+      if (!preflight) {
         *why = std::move(reason);
         return nullptr;
       }
-      refused->push_back({i, std::move(reason)});
+      preflight->refused.push_back({i, std::move(reason)});
       continue;
     }
     L->stages_.push_back(std::move(si));
     addrs.push_back(candidates[i]);
   }
   if (addrs.empty()) {
-    *why = refused->front().reason;
+    *why = preflight->refused.front().reason;
     return nullptr;
   }
   // 2. the layers: theirs when every stage was started with --layers, else the placement's (src/cluster/place.h)
@@ -325,6 +325,7 @@ std::shared_ptr<Link> Link::connect(const std::vector<std::string>& candidates, 
     for (const StageInfo& s : L->stages_) members.push_back({s.name, s.mem, s.gbs});
     const Placement p = plan_split(dir, members, me.chunk, me.may_stream);
     if (!p.fits) {
+      if (preflight) preflight->needs_memory = true;
       double mem = 0;
       for (const Member& m : members) mem += m.mem;
       char b[256];

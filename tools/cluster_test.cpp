@@ -15,6 +15,7 @@
 
 #include <httplib/httplib.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -84,14 +85,15 @@ void split_companion_checks(const std::filesystem::path& dir, const char* config
 // Test only the ring protocol. No worker ever loads the fixed layers this stand-in advertises.
 struct WireStage {
   int listener = -1;
-  std::jthread thread;
+  std::atomic<bool> stop{false};
+  std::thread thread;
 
-  WireStage(int proto, const std::string& digest) {
+  WireStage(int proto, const std::string& digest, bool fixed = true) {
     std::string why;
     listener = wire::listen_on("127.0.0.1", 0, &why);
     if (listener < 0) return;
-    thread = std::jthread([this, proto, digest](std::stop_token stop) {
-      while (!stop.stop_requested()) {
+    thread = std::thread([this, proto, digest, fixed] {
+      while (!stop.load()) {
         if (!wire::readable(listener, 50)) continue;
         const int fd = accept(listener, nullptr, nullptr);
         if (fd < 0) continue;
@@ -110,7 +112,7 @@ struct WireStage {
             h.flags |= wire::kFail;
             reply["error"] = "unexpected digest, chain or layer assignment";
           } else if (query) {
-            reply = {{"name", "compatible stage"}, {"fixed", true}, {"lo", 1}, {"hi", 2}, {"rows", 128}};
+            reply = {{"name", "compatible stage"}, {"fixed", fixed}, {"lo", 1}, {"hi", 2}, {"rows", 128}};
           }
           body = reply.dump();
           if (wire::write_msg(fd, h, body.data(), body.size()) && !query && !(h.flags & wire::kFail)) {
@@ -124,7 +126,7 @@ struct WireStage {
   }
   ~WireStage() {
     if (listener < 0) return;
-    thread.request_stop();
+    stop.store(true);
     thread.join();
     close(listener);
   }
@@ -198,11 +200,15 @@ void split_identity_checks() {
       // No layer assignment makes the stage stop after validating the identity and row shape.
       check(identical && refused(wire::kPipeProto, identical->digest(), false, "the head gave it no layers"),
             "split identity: a matching ring hello reaches layer assignment");
+      const auto mtime = fs::last_write_time(head / shard);
       {
         std::fstream out(head / shard, std::ios::binary | std::ios::in | std::ios::out);
         out.seekp(-1, std::ios::end);
         out.put('B');
       }
+      fs::last_write_time(head / shard, mtime);
+      check(identical && fs::last_write_time(head / shard) == mtime && !identical->unchanged(alias.string()),
+            "split identity: an edited shard is stale even with its old modification time");
       const bool accepted = query();
       check(!accepted && why.find("model files differ") != std::string::npos,
             "split identity: same-name same-size changed shard is refused", accepted ? "stage accepted the changed shard" : why);
@@ -220,9 +226,10 @@ void split_identity_checks() {
           why.clear();
           check(!Link::connect(candidates, alias.string(), {}, &why) && why.find("another version") != std::string::npos,
                 "split selection: manual connect still refuses the requested ring", why);
-          std::vector<StageRefusal> rejected;
+          PairPreflight preflight;
           why.clear();
-          const auto link = Link::connect(candidates, alias.string(), {}, &why, &rejected);
+          const auto link = Link::connect(candidates, alias.string(), {}, &why, &preflight);
+          const auto& rejected = preflight.refused;
           check(link && link->stages().size() == 1 && link->stages().front().addr == good.addr() && link->rows() == 128,
                 "split selection: auto-pair connects the compatible stage alone", why);
           check(rejected.size() == 2 && rejected[0].candidate == 0 &&
@@ -249,7 +256,28 @@ void split_identity_checks() {
   } else {
     check(false, "split identity: create the stage readiness pipe", strerror(errno));
   }
-  split_companion_checks(root / "companions", config);
+  const auto placement_dir = root / "companions";
+  split_companion_checks(placement_dir, config);
+  const auto placement_id = ModelIdentity::read(placement_dir.string(), &why);
+  if (placement_id) {
+    WireStage tiny(wire::kPipeProto, placement_id->digest(), false);
+    WireStage old(1, placement_id->digest());
+    const HeadInfo head_info{.may_stream = false};
+    PairPreflight preflight;
+    const std::string dir = placement_dir.string();
+    if (tiny.listener >= 0 && old.listener >= 0) {
+      const auto link = Link::connect({old.addr(), tiny.addr()}, dir, head_info, &why, &preflight);
+      check(!link && preflight.needs_memory && preflight.refused.size() == 1 && preflight.refused[0].candidate == 0,
+            "split selection: a compatible group too small to fit waits for more memory", why);
+      const auto manual = Link::connect({tiny.addr()}, dir, head_info, &why);
+      check(!manual && why.find("add a Mac") != std::string::npos,
+            "split selection: a manual ring too small to fit still explains why", why);
+    } else {
+      check(false, "split selection: start the memory wait fixtures");
+    }
+  } else {
+    check(false, "split selection: placement fixture identity", why);
+  }
   fs::remove_all(root);
 }
 

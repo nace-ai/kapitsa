@@ -87,6 +87,8 @@ void watch_pairs(PairHead h) {
     auto next = clock::now();                     // no pairing before (after a stage was lost)
     size_t want = 0;                              // stages to wait for (some start again to load their layers)...
     auto want_until = clock::now();               // ...until then
+    std::set<std::string> waiting;
+    bool wait_for_new_stage = false;
     const auto not_until = clock::now() + std::chrono::minutes(10);  // (h.not_with)
     const auto placed = [&](const std::vector<cluster::Member>& m) {
       return cluster::plan_split(dir, m, h.head.chunk, false);
@@ -184,12 +186,22 @@ void watch_pairs(PairHead h) {
       for (const auto& s : cluster::stages_for(peers, me.model, me.id))
         if (!refused.count(s.id)) found.push_back(s);
       const auto now = clock::now();
+      if (found.empty()) {
+        waiting.clear();
+        wait_for_new_stage = false;
+      }
       if (!found.empty() && now >= next && (found.size() >= want || now >= want_until)) {
+        std::set<std::string> candidates;
         std::vector<std::string> addrs;
-        for (const auto& s : found) addrs.push_back(s.host + ":" + std::to_string(s.stage_port));
+        for (const auto& s : found) {
+          candidates.insert(s.id);
+          addrs.push_back(s.host + ":" + std::to_string(s.stage_port));
+        }
+        if (wait_for_new_stage && waiting == candidates) continue;
         std::string why;
-        std::vector<cluster::StageRefusal> rejected;
-        auto l = cluster::Link::connect(addrs, dir, h.head, &why, &rejected);
+        cluster::PairPreflight preflight;
+        auto l = cluster::Link::connect(addrs, dir, h.head, &why, &preflight);
+        const auto& rejected = preflight.refused;
         // Keep failures and membership tied to the precise peer that answered, not its advertised model name.
         for (auto it = rejected.rbegin(); it != rejected.rend(); ++it) {
           const auto& s = found[it->candidate];
@@ -197,8 +209,22 @@ void watch_pairs(PairHead h) {
             refused.insert(s.id);
             h.say("Could not pair with " + s.name + ": " + it->reason, true);
           }
+          candidates.erase(s.id);
           found.erase(found.begin() + it->candidate);
         }
+        if (preflight.needs_memory) {
+          if (waiting != candidates)
+            h.say(names_of(found) + (found.size() > 1 ? " wait" : " waits") + " to pair: with this Mac they do not "
+                  "hold " + model + " in memory yet, and another Mac that runs it would make it.",
+                  false);
+          waiting = std::move(candidates);
+          wait_for_new_stage = rejected.empty();
+          // A stage that did not pass preflight may still come back with the same ID after a transient failure.
+          if (!wait_for_new_stage) next = now + std::chrono::seconds(10);
+          continue;
+        }
+        waiting.clear();
+        wait_for_new_stage = false;
         if (!l && why.find(cluster::kStageStartsAgain) != std::string::npos) {
           // a stage loads its new layers in a fresh process (a new id): pairing again once every stage is back
           h.say(why + ": pairing again once it is back.", false);
