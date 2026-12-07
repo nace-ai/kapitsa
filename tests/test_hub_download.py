@@ -1219,6 +1219,35 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
           and snapshot(model) == before,
           f"exit={refused.returncode}, Hub={server.requests!r}\n{refused.stderr}")
 
+    # Start again from unedited weights, then edit a template without a recorded installed_size.
+    weight.write_bytes(new.encode())
+    template = model / "chat_template.jinja"
+    template.write_bytes(template.read_bytes() + b"\n{# Local customization #}\n")
+    before = snapshot(model)
+    files["chat_template.jinja"] += b"\n{# Upstream customization #}\n"
+    offer("3" * 40, causal=True)
+    refused = native()
+    check("serve: warn and use the installed copy on a longer template conflict",
+          refused.returncode == 2 and "Warning: using the installed copy" in refused.stderr
+          and "Can't replace" in refused.stderr and "chat_template.jinja" in refused.stderr
+          and "does not state the context" in refused.stderr
+          and snapshot(model) == before and model.stat().st_ino == inode, refused.stderr)
+
+    server.unavailable = True
+    try:
+        offline = native()
+        check("serve: use the installed copy offline with a longer local template",
+              offline.returncode == 2 and "could not check for updates" in offline.stderr
+              and "does not state the context" in offline.stderr and snapshot(model) == before, offline.stderr)
+        weight.write_bytes(b"short")
+        incomplete = native()
+        check("serve: don't fall back to a truncated weight file offline",
+              incomplete.returncode == 1 and "was not found on Hugging Face" in incomplete.stderr
+              and "Using the installed copy" not in incomplete.stderr, incomplete.stderr)
+    finally:
+        weight.write_bytes(new.encode())
+        server.unavailable = False
+
 
 def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
     pin = "test/resume@refs/pr/123"

@@ -1801,6 +1801,12 @@ std::set<std::string> entries(const std::string& dir) {
   return names;
 }
 
+bool can_keep_local_edit(std::string name) {
+  for (auto& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return !name.ends_with(".safetensors") && !name.ends_with(".safetensors.index.json") &&
+         name != "tokenizer.json" && name != kPleMerged;
+}
+
 // Plan with exact directory entries, and let the destination filesystem detect aliasing between incoming names.
 RefreshFiles prepare_refresh(const Listing& main, const ManagedFiles& managed,
                              const std::string& stage, const std::string& scratch, bool keep_local_edits) {
@@ -1832,13 +1838,7 @@ RefreshFiles prepare_refresh(const Listing& main, const ManagedFiles& managed,
   }
   if (keep_local_edits) {
     for (const auto& f : main.files) {
-      if (!incoming.contains(f.path) || !names.contains(f.path)) continue;
-      std::string name = f.path;
-      for (auto& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
-      // These inputs must still match the published bytes. The config itself is validated below.
-      if (name.ends_with(".safetensors") || name.ends_with(".safetensors.index.json") ||
-          name == "tokenizer.json" || name == kPleMerged)
-        continue;
+      if (!incoming.contains(f.path) || !names.contains(f.path) || !can_keep_local_edit(f.path)) continue;
       const auto old = managed.find(f.path);
       uint64_t size;
       if (old != managed.end() && same_upstream_bytes(old->second, f) && file_size(stage + "/" + f.path, size))
@@ -1942,7 +1942,7 @@ void check_replacement(HttpClient& api, HubAuth& auth, const ModelRef& ref, cons
     throw Error(conflicts + "Back up all local edits before retrying with kapitsa pull --force " + ref.name + ".");
 }
 
-void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repair) {
+void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repair, bool cached_unpinned = false) {
   for (const auto& d : opt.from) {
     uint64_t sz;
     if (!is_dir(d) && !file_size(d, sz)) throw Error("--from " + d + ": no such folder or file.");
@@ -1955,7 +1955,7 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
   mkdirs(ref.dir);
   FolderLock lock(ref.dir);
   const bool unpinned = unpinned_ref(ref);
-  const bool complete = is_current(ref);
+  const bool complete = cached_unpinned || is_current(ref);
   if (complete && (!unpinned || opt.refresh == Refresh::None)) return;
   HubAuth auth;
   HttpClient api(30);
@@ -2393,7 +2393,7 @@ void check_repo_slot(const std::string& dir) {
   }
 }
 
-bool cached_repo(const ModelRef& ref) {
+bool cached_repo(const ModelRef& ref, bool allow_local_edits) {
   check_repo_slot(ref.dir);
   const auto path = manifest_path(ref.dir);
   const auto status = std::filesystem::symlink_status(path);
@@ -2408,6 +2408,7 @@ bool cached_repo(const ModelRef& ref) {
       const auto entry = ref.dir + "/" + name;
       struct stat st;
       if (lstat(entry.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+      if (allow_local_edits && can_keep_local_edit(name)) continue;
       const auto sz = uint64_t(st.st_size);
       if (sz != file.installed_size && (sz != file.size || !matches_digest(entry, file.sha256, file.blob, true)))
         return false;
@@ -2421,26 +2422,27 @@ bool cached_repo(const ModelRef& ref) {
 // Keep cache-only readers on the shared lease. Only pull and named serve try to move a complete revision.
 Fd ensure_unpinned(const ModelRef& ref, const PullOptions& opt, bool load) {
   if (opt.refreshed) *opt.refreshed = false;
+  const bool serve = opt.refresh == Refresh::Serve;
   if (opt.refresh == Refresh::None) {
     auto read = SlotLock::open_lock(ref.dir, GuardMode::Read);
-    if (cached_repo(ref)) return read;
+    if (cached_repo(ref, false)) return read;
   }
-  auto lock = PinLocks(ref.dir, nullptr, opt.refresh == Refresh::Serve ? GuardMode::TryWrite : GuardMode::Write);
+  auto lock = PinLocks(ref.dir, nullptr, serve ? GuardMode::TryWrite : GuardMode::Write);
   if (lock.physical.fd.get() < 0) {
     auto read = SlotLock::open_lock(ref.dir, GuardMode::Read);
-    if (cached_repo(ref)) {
+    if (cached_repo(ref, serve)) {
       if (opt.progress) fprintf(stderr, "%s is in use; keeping its installed revision.\n", ref.name.c_str());
       return read;
     }
     throw Error("Another kapitsa is using " + tilde(ref.dir) + ". Try again when it finishes.");
   }
-  const bool complete = cached_repo(ref);
+  const bool complete = cached_repo(ref, serve);
   reclaim_repairs(lock, ref.dir, nullptr);
   if (!complete || opt.refresh != Refresh::None) {
     const bool existed = is_dir(ref.dir);
     PinnedRepair repair;
     try {
-      ensure_impl(ref, opt, repair);
+      ensure_impl(ref, opt, repair, complete);
     } catch (const ListingUnavailable& e) {
       if (!complete) {
         if (!existed) remove_if_empty(ref.dir);
@@ -2452,7 +2454,7 @@ Fd ensure_unpinned(const ModelRef& ref, const PullOptions& opt, bool load) {
       throw;
     } catch (const Error& e) {
       if (!existed) remove_if_empty(ref.dir);
-      if (!complete || opt.refresh != Refresh::Serve) throw;
+      if (!complete || !serve) throw;
       fprintf(stderr, "Warning: using the installed copy of %s because refresh failed.\n%s\n", ref.name.c_str(), e.what());
     } catch (...) {
       if (!existed) remove_if_empty(ref.dir);
@@ -2466,7 +2468,7 @@ Fd ensure_unpinned(const ModelRef& ref, const PullOptions& opt, bool load) {
   lock.physical.fd = Fd();
   auto read = SlotLock::open_lock(ref.dir, GuardMode::Read);
   if (lstat(ref.dir.c_str(), &after) != 0 || before.st_dev != after.st_dev ||
-      RepairOwner::identity(before) != RepairOwner::identity(after) || !cached_repo(ref))
+      RepairOwner::identity(before) != RepairOwner::identity(after) || !cached_repo(ref, serve))
     throw Error(tilde(ref.dir) + " changed before it could be opened. Try again.");
   return read;
 }
