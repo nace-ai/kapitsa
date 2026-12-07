@@ -34,6 +34,7 @@ class NgramTable {
   struct Part {
     std::string file;         // safetensors file
     std::string w, s, b;      // tensor names: codes (or bf16 / fp8 values), scales, biases (Affine)
+    std::string s_file, b_file;  // files holding s / b when not `file` (a model's own shards may split a part); empty = file
   };
   ~NgramTable();
   // fmt Affine: MLX affine `bits`-bit codes with bf16 scale and bias per group of `gs` (0: from the shapes);

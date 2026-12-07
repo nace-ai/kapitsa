@@ -1,7 +1,8 @@
 #pragma once
-// Pure helpers of the MLX affine loader (no GPU): the bit width of a packed tensor from its shapes, and the float
-// parameter -> bf16 conversion with the count of values that are not exactly representable. Checked on the CPU by
-// tools/affine_pack_test.cpp.
+// Pure helpers of the MLX affine loader (no GPU): the bit width of a packed tensor from its shapes, a packed matrix
+// dequantized to bf16, and the float parameter -> bf16 conversion with the count of values that are not exactly
+// representable. Checked on the CPU by tools/affine_pack_test.cpp (affine_to_bf16: tools/qwen4_layout_test.cpp, on
+// a Qwen 4 injection's shapes).
 #include "util/bf16.h"
 
 #include <cstddef>
@@ -38,6 +39,29 @@ inline bool affine_matrix_shape(std::span<const int64_t> w, std::span<const int6
     if (i + 1 < w.size() && (w[i] != s[i] || w[i] > limit)) return false;
   }
   return s.back() <= limit / gs && affine_bits(w.back(), s.back(), gs) != 0;
+}
+
+// An MLX affine matrix [rows, K] as bf16 bits: code i of a row is bits [i * bits, (i + 1) * bits) of the row's words
+// (least significant first, a code may straddle two words), value s * q + b with the bf16 scale and bias of its group
+// of gs, computed in fp32 (one fused multiply-add) and rounded once to bf16. False, nothing written, for a width outside
+// 2-8 bits or K not a whole number of groups and words.
+inline bool affine_to_bf16(const uint32_t* codes, const uint16_t* scales, const uint16_t* biases, int bits, int gs,
+                           size_t rows, size_t K, uint16_t* out) {
+  if (bits < 2 || bits > 8 || gs <= 0 || K == 0 || K % size_t(gs) || (K * size_t(bits)) % 32) return false;
+  const size_t words = K * size_t(bits) / 32, groups = K / size_t(gs);
+  const uint32_t mask = (1u << bits) - 1;
+  for (size_t r = 0; r < rows; ++r) {
+    const uint32_t* q = codes + r * words;
+    for (size_t i = 0; i < K; ++i) {
+      const size_t bit = i * size_t(bits);
+      uint64_t word = q[bit / 32];
+      if (bit % 32 + size_t(bits) > 32) word |= uint64_t(q[bit / 32 + 1]) << 32;
+      const float c = float(uint32_t(word >> (bit % 32)) & mask);
+      const size_t g = r * groups + i / size_t(gs);
+      out[r * K + i] = f32_to_bf16(__builtin_fmaf(bf16_to_f32(scales[g]), c, bf16_to_f32(biases[g])));
+    }
+  }
+  return true;
 }
 
 // float32 / float16 values -> bf16 bits (round to nearest even); returns how many values changed. Every float16 value,
