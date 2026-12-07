@@ -410,7 +410,8 @@ static void print_pull_help() {
          "%s/<name>-<variant>, verifies every file, and continues an interrupted download.\n\n"
          "  --from DIR   take files that are already on this Mac from DIR (a folder from `hf download --local-dir`,\n"
          "               another app's models): only exact matches of the pinned checksums, as APFS clones\n"
-         "  --dry-run    show what MODEL resolves to, without downloading (--json for programs)\n\n"
+         "  --dry-run    show what MODEL resolves to, without downloading (--json for programs)\n"
+         "  --force      allow a pinned repair to replace local edits if the revision moved\n\n"
          "Files already in the Hugging Face cache (~/.cache/huggingface/hub) are reused the same way.\n\n"
          "Each name's default variant is this Hugging Face repo, where it fits this Mac (%s take a\n"
          "smaller variant where it does not; 27b:8bit names another one). Revisions, drafters, MTP heads and sizes:\n"
@@ -2300,6 +2301,8 @@ static int pull(int argc, char** argv) {
     } else if (a == "--from") {
       if (i + 1 >= argc) usage_error("--from needs a folder", help);
       po.from.push_back(expand_home(argv[++i]));
+    } else if (a == "--force") {
+      po.replace_local_edits = true;
     } else if (a == "--dry-run") {
       dry = true;
     } else if (a == "--json") {

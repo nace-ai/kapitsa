@@ -47,7 +47,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
         return subprocess.run([kapitsa, *args], env=cli_env(home, **extra), capture_output=True, text=True, timeout=timeout)
 
     def install(home, extra_pins=()):
-        offer("old", old)
+        offer("c" * 40, old)
         for ref in (pin, "test/resume", *extra_pins):
             result = cli(home, "pull", ref)
             assert result.returncode == 0, result.stderr
@@ -55,7 +55,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
         neighbor = models / "test--resume"
         pinned = models / slot
         (pinned / "README.md").unlink()
-        offer("new", new)
+        offer("d" * 40, new)
         return models, pinned, neighbor
 
     def interrupt(home, cut, ref=pin):
@@ -80,7 +80,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
     collision.mkdir(parents=True)
     (collision / "config.json").write_bytes(files["config.json"])
     before = snapshot(collision)
-    offer("old", old)
+    offer("c" * 40, old)
     installed = cli(donor, "pull", pin)
     assert installed.returncode == 0, installed.stderr
     check("pull: leaves an existing .model-locks model folder untouched", snapshot(collision) == before)
@@ -204,7 +204,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
             if op == "pull":
                 final = pinned / weight
                 model_ok = (final.is_file() and final.read_bytes() == new
-                            and json.loads((pinned / manifest).read_bytes())["commit"] == "new")
+                            and json.loads((pinned / manifest).read_bytes())["commit"] == "d" * 40)
             else:
                 model_ok = not pinned.exists()
             expected_stages = {unmarked, other_stage, copied} - {None}
@@ -234,7 +234,7 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
 
     for run_list in (False, True):
         home = root / ("ordinary-list" if run_list else "ordinary-direct")
-        offer("new", new)
+        offer("d" * 40, new)
         server.requests.clear()
         server.partial = weight
         interrupted = cli(home, "pull", pin)
@@ -431,7 +431,7 @@ def download_checks(kapitsa, check, interruptions=False):
     def blob(data):
         return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
-    listing = {"sha": "fixture-revision", "siblings": []}
+    listing = {"sha": "c" * 40, "siblings": []}
     for name, data in files.items():
         entry = {"rfilename": name, "size": len(data)}
         if name.endswith(".safetensors"):
@@ -454,7 +454,9 @@ def download_checks(kapitsa, check, interruptions=False):
                 self.send_error(404)
                 return
             path = self.path.replace("/Test/resume/", "/test/resume/", 1)
-            if path in ("/api/models/test/resume/revision/main?blobs=true",
+            if path == f"/api/models/test/resume/revision/{self.server.old_commit}?blobs=true" and self.server.old_listing:
+                data = self.server.old_listing
+            elif path in ("/api/models/test/resume/revision/main?blobs=true",
                         "/api/models/test/resume/revision/refs%2Fpr%2F123?blobs=true",
                         "/api/models/test/resume/revision/refs%2Fpr%2F124?blobs=true"):
                 data = json.dumps(listing).encode()
@@ -495,6 +497,8 @@ def download_checks(kapitsa, check, interruptions=False):
     server.missing = None
     server.partial = None
     server.observe = None
+    server.old_commit = "a" * 40
+    server.old_listing = None
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -511,8 +515,8 @@ def download_checks(kapitsa, check, interruptions=False):
                 interrupted_pin_checks(root, env, server, listing, files, kapitsa, check)
                 return
 
-            def pull(home, model_ref="test/resume"):
-                return subprocess.run([kapitsa, "pull", model_ref],
+            def pull(home, model_ref="test/resume", *flags):
+                return subprocess.run([kapitsa, "pull", model_ref, *flags],
                                       env=dict(env, KAPITSA_HOME=str(home)),
                                       capture_output=True, text=True, timeout=30)
 
@@ -544,14 +548,14 @@ def download_checks(kapitsa, check, interruptions=False):
 
             (pinned / "README.md").unlink()
             before = snapshot(pinned)
-            listing["sha"] = "replacement-revision"
+            listing["sha"] = "d" * 40
             weight = next(e for e in listing["siblings"] if e["rfilename"] == "model.safetensors")
             old_digest = weight["lfs"]["sha256"]
             weight["lfs"]["sha256"] = hashlib.sha256(b"bad weights").hexdigest()
             server.missing = "model.safetensors"
             server.requests.clear()
             failed = pull(revision_home, "test/resume@refs/pr/123")
-            requested = any(path.endswith("/replacement-revision/model.safetensors") and span
+            requested = any(path.endswith(f"/{listing['sha']}/model.safetensors") and span
                             for path, span in server.requests)
             after = snapshot(pinned)
             check("pull: failed explicit-pin repair preserves old manifest and surviving files",
@@ -560,9 +564,101 @@ def download_checks(kapitsa, check, interruptions=False):
                   + failed.stderr)
             check("pull: failed explicit-pin repair leaves adjacent unpinned bytes unchanged",
                   snapshot(neighbor) == neighbor_before)
-            listing["sha"] = "fixture-revision"
+            listing["sha"] = "c" * 40
             weight["lfs"]["sha256"] = old_digest
             server.missing = None
+
+            pin = "test/resume@refs/pr/123"
+            home = root / "edited-pin"
+            installed = pull(home, pin)
+            assert installed.returncode == 0, installed.stderr
+            model = home / "models" / pinned.name
+            name = "tokenizer.json"
+            original, edited, incoming = files[name], b"localedit", b"upstream!"
+            assert len(original) == len(edited) == len(incoming)
+            (model / name).write_bytes(edited)
+            (model / "README.md").unlink()  # an incomplete install revisits the named revision
+            before = snapshot(model)
+            entry = next(e for e in listing["siblings"] if e["rfilename"] == name)
+            listing["sha"] = "d" * 40
+            files[name], entry["blobId"] = incoming, blob(incoming)
+            try:
+                commit = listing.pop("sha")
+                try:
+                    no_sha = pull(home, pin, "--force")
+                    check("pull: a repair with no incoming commit leaves the old install unchanged",
+                          no_sha.returncode != 0 and snapshot(model) == before, no_sha.stderr)
+                finally:
+                    listing["sha"] = commit
+                refused = pull(home, pin)
+                check("pull: a moving revision refuses to replace a same-size local edit and names it",
+                      refused.returncode != 0 and name in refused.stderr and "--force" in refused.stderr
+                      and snapshot(model) == before,
+                      f"exit={refused.returncode}, local edit preserved={(model / name).read_bytes() == edited}\n"
+                      + refused.stderr)
+                # Reinstall the edit if testing against an older binary which already replaced it.
+                (model / name).write_bytes(edited)
+                (model / "README.md").unlink(missing_ok=True)
+                forced = pull(home, pin, "--force")
+                check("pull: --force installs the moving revision over the named edit",
+                      forced.returncode == 0 and (model / name).read_bytes() == incoming
+                      and json.loads((model / ".kapitsa/manifest.json").read_bytes())["commit"] == "d" * 40,
+                      forced.stderr)
+            finally:
+                listing["sha"] = "c" * 40
+                files[name], entry["blobId"] = original, blob(original)
+
+            # Use an older receipt that has no Git blob IDs. The previous commit is still available.
+            home = root / "legacy-digest"
+            model = home / "models" / pinned.name
+            receipt = model / ".kapitsa/manifest.json"
+            listing["sha"] = server.old_commit
+            installed = pull(home, pin)
+            assert installed.returncode == 0, installed.stderr
+            old = json.loads(receipt.read_bytes())
+            for f in old["files"]:
+                f.pop("blob", None)
+            receipt.write_text(json.dumps(old))
+            server.old_listing = json.dumps(listing).encode()
+            listing["sha"] = "b" * 40
+            files[name], entry["blobId"] = incoming, blob(incoming)
+            (model / "README.md").unlink()
+            note = model / "README.md.kapitsa-tmp"
+            note.write_bytes(b"keep my note")
+            donor = root / "donor"
+            donor.mkdir()
+            (donor / "README.md").write_bytes(files["README.md"])
+            before = snapshot(model)
+            server.requests.clear()
+
+            def edit_during_repair(path, span):
+                if span and path.endswith("/" + name):
+                    (model / name).write_bytes(edited)
+
+            try:
+                server.observe = edit_during_repair
+                refused = pull(home, pin, "--from", str(donor))
+                server.observe = None
+                check("pull: a local edit during transfer is not lost at the swap",
+                      refused.returncode != 0 and name in refused.stderr and snapshot(model) == dict(before, **{name: edited}),
+                      refused.stderr)
+                (model / name).write_bytes(original)
+                (model / "README.md").unlink(missing_ok=True)
+                receipt.write_text(json.dumps(old))
+                note.write_bytes(b"keep my note")
+                server.requests.clear()
+                updated = pull(home, pin, "--from", str(donor))
+                check("pull: a clean legacy Git file is verified at the previous commit before replacement",
+                      updated.returncode == 0 and (model / name).read_bytes() == incoming
+                      and any(f"/revision/{server.old_commit}?" in path for path, _ in server.requests), updated.stderr)
+                check("pull: reuse does not consume a local file named like a transfer temporary",
+                      note.exists() and note.read_bytes() == b"keep my note"
+                      and (model / "README.md").read_bytes() == files["README.md"], updated.stderr)
+            finally:
+                server.observe = None
+                server.old_listing = None
+                listing["sha"] = "c" * 40
+                files[name], entry["blobId"] = original, blob(original)
 
             home = root / "adopt"
             model = home / "models" / "test--resume"
