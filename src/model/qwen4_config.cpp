@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <set>
 
 namespace ni {
@@ -74,6 +75,15 @@ bool qwen4_family(const json& c) {
   if (!c.is_object()) return false;
   return (type_of(c).rfind("qwen4", 0) == 0 || type_of(text_of(c)).rfind("qwen4", 0) == 0) &&
          qwen_layout(c) != QwenLayout::qwen35;
+}
+
+int qwen4_ple_layer(const json& c) {
+  const auto& t = text_of(c);
+  const auto it = t.find("ple_layer_ids");
+  if (it == t.end() || !it->is_array() || it->size() != 1) return -1;
+  const auto& id = it->front();
+  if (!id.is_number_integer() || id < 1 || id > std::numeric_limits<int>::max()) return -1;
+  return id.get<int>() - 1;
 }
 
 std::vector<std::string> qwen4_unsupported(const json& c) {
@@ -168,6 +178,8 @@ std::vector<std::string> qwen4_unsupported(const json& c) {
   // the n-gram embedding (PLE)
   if (t.contains("ple_layer_ids") && t["ple_layer_ids"].is_array() && !t["ple_layer_ids"].empty()) {
     if (t["ple_layer_ids"].size() > 1) v.push_back("ple_layer_ids " + t["ple_layer_ids"].dump() + ": one n-gram layer");
+    else if (const int layer = qwen4_ple_layer(c); layer < 0 || layer >= num(t, "num_hidden_layers", 0))
+      v.push_back("ple_layer_ids " + t["ple_layer_ids"].dump() + ": a one-indexed decoder layer");
     if (const long long k = num(t, "ple_conv_kernel_size", 4); k != 4)
       v.push_back(fmt("ple_conv_kernel_size %lld: 4", k));
     if (const long long d = num(t, "ple_embed_dim", hidden); d != hidden)
