@@ -451,6 +451,7 @@ def pin_metadata_checks(root, env, server, listing, files, blob, kapitsa, check)
             subprocess.run(["xattr", "-wx", attr, "00ff" + rel.encode().hex(), path], check=True)
             subprocess.run(["xattr", "-w", empty_attr, "", path], check=True)
             path.chmod(mode)
+        subprocess.run(["chmod", "-N", model / "tokenizer.json"], check=True)
         subprocess.run(["chmod", "-N", models], check=True)
         return model
 
@@ -472,10 +473,10 @@ def pin_metadata_checks(root, env, server, listing, files, blob, kapitsa, check)
     updated = {weight: b"bad weights", tokenizer: b"new tokenizer"}
     donor = root / "donor-tokenizer"
     donor.write_bytes(updated[tokenizer])
-    donor.chmod(0o644)
     subprocess.run(["xattr", "-w", attr, "donor metadata", donor], check=True)
     subprocess.run(["xattr", "-w", attr + ".donor-only", "wrong install", donor], check=True)
     subprocess.run(["chmod", "+a", "everyone allow readextattr", donor], check=True)
+    donor.chmod(0o444)
     previous_commit = listing["sha"]
     listing["sha"] = "metadata-revision"
     entries = {entry["rfilename"]: entry for entry in listing["siblings"]}

@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/acl.h>
 #include <sys/attr.h>
 #include <sys/clonefile.h>
 #include <sys/file.h>
@@ -47,10 +48,12 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 
 #ifndef KAPITSA_VERSION
 #define KAPITSA_VERSION "0.2.44"
@@ -1483,6 +1486,96 @@ CacheRemoval reclaim_repairs(const PinLocks& lock, const std::string& dir, const
   return result;
 }
 
+[[noreturn]] void repair_metadata_error(const std::string& path, int error = errno) {
+  throw Error("Can't preserve pinned repair metadata at " + tilde(path) + ": " + strerror(error) + ".");
+}
+
+std::map<std::string, std::string> repair_xattrs(const std::string& path) {
+  const ssize_t size = listxattr(path.c_str(), nullptr, 0, XATTR_NOFOLLOW);
+  if (size < 0) repair_metadata_error(path);
+  std::vector<char> names(size);
+  const ssize_t listed = listxattr(path.c_str(), names.data(), names.size(), XATTR_NOFOLLOW);
+  if (listed < 0) repair_metadata_error(path);
+  if (listed != size) repair_metadata_error(path, EBUSY);
+  std::map<std::string, std::string> attrs;
+  for (size_t pos = 0; pos < names.size();) {
+    const std::string name(names.data() + pos);
+    pos += name.size() + 1;
+    const ssize_t length = getxattr(path.c_str(), name.c_str(), nullptr, 0, 0, XATTR_NOFOLLOW);
+    if (length < 0) repair_metadata_error(path);
+    std::string value(length, '\0');
+    const ssize_t got = getxattr(path.c_str(), name.c_str(), value.data(), value.size(), 0, XATTR_NOFOLLOW);
+    if (got < 0) repair_metadata_error(path);
+    if (got != length) repair_metadata_error(path, EBUSY);
+    attrs.emplace(name, std::move(value));
+  }
+  return attrs;
+}
+
+using RepairAcl = std::unique_ptr<std::remove_pointer_t<acl_t>, decltype(&acl_free)>;
+
+RepairAcl repair_acl(const std::string& path) {
+  RepairAcl acl(acl_get_link_np(path.c_str(), ACL_TYPE_EXTENDED), acl_free);
+  if (!acl && errno != ENOENT) repair_metadata_error(path);
+  return acl;
+}
+
+std::vector<char> acl_bytes(const std::string& path, acl_t acl) {
+  if (!acl) return {};
+  const ssize_t size = acl_size(acl);
+  if (size < 0) repair_metadata_error(path);
+  std::vector<char> bytes(size);
+  if (acl_copy_ext(bytes.data(), acl, size) < 0) repair_metadata_error(path);
+  return bytes;
+}
+
+void preserve_repair_metadata(const std::string& installed, const std::string& staged) {
+  struct stat src, dst;
+  if (lstat(staged.c_str(), &dst) != 0) repair_metadata_error(staged);
+  if (lstat(installed.c_str(), &src) != 0) {
+    if (errno == ENOENT) return;
+    repair_metadata_error(installed);
+  }
+  if ((src.st_mode & S_IFMT) != (dst.st_mode & S_IFMT) || (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino)) return;
+
+  if (S_ISDIR(src.st_mode)) {
+    for (const auto& e : std::filesystem::directory_iterator(staged))
+      preserve_repair_metadata(installed + "/" + e.path().filename().native(), e.path().native());
+  }
+
+  const auto old_attrs = repair_xattrs(installed), new_attrs = repair_xattrs(staged);
+  const auto old_acl = repair_acl(installed);
+  const auto new_acl = repair_acl(staged);
+  const bool replace_acl = acl_bytes(installed, old_acl.get()) != acl_bytes(staged, new_acl.get());
+  if (replace_acl && new_acl) {
+    const RepairAcl empty(acl_init(0), acl_free);
+    if (!empty || acl_set_link_np(staged.c_str(), ACL_TYPE_EXTENDED, empty.get()) != 0) repair_metadata_error(staged);
+  }
+
+  const mode_t mode = src.st_mode & ALLPERMS;
+  mode_t staged_mode = dst.st_mode & ALLPERMS;
+  if (old_attrs != new_attrs && !S_ISLNK(src.st_mode) && !(staged_mode & S_IWUSR)) {
+    staged_mode |= S_IWUSR;
+    if (lchmod(staged.c_str(), staged_mode) != 0) repair_metadata_error(staged);
+  }
+  for (const auto& [name, value] : new_attrs)
+    if (!old_attrs.contains(name) && removexattr(staged.c_str(), name.c_str(), XATTR_NOFOLLOW) != 0)
+      repair_metadata_error(staged);
+  for (const auto& [name, value] : old_attrs) {
+    const auto it = new_attrs.find(name);
+    if ((it == new_attrs.end() || it->second != value) &&
+        setxattr(staged.c_str(), name.c_str(), value.data(), value.size(), 0, XATTR_NOFOLLOW) != 0)
+      repair_metadata_error(staged);
+  }
+  if (mode != staged_mode && lchmod(staged.c_str(), mode) != 0) repair_metadata_error(staged);
+  if (replace_acl && old_acl && acl_set_link_np(staged.c_str(), ACL_TYPE_EXTENDED, old_acl.get()) != 0)
+    repair_metadata_error(staged);
+  if (mode != staged_mode || replace_acl) {
+    if (lstat(staged.c_str(), &dst) != 0) repair_metadata_error(staged);
+    if ((dst.st_mode & ALLPERMS) != mode) repair_metadata_error(staged, EPERM);
+  }
+}
+
 struct PinnedRepair {
   std::string scratch;
   RepairOwner owner;
@@ -1872,6 +1965,7 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
     for (std::string d = dirname_of(t->part_path); d.size() > dir.size() + 15 && rmdir(d.c_str()) == 0;) d = dirname_of(d);
   rmdir((dir + "/.kapitsa/parts").c_str());  // (fails harmlessly if something is left)
   if (repair_pin) {
+    preserve_repair_metadata(ref.dir, dir);
     if (!is_complete(dir)) throw Error(ref.name + ": staged repair is incomplete; keeping the installed copy.");
     if (g_stop) throw Stopped("Repair stopped. The installed copy is unchanged; run the same command again to retry.");
     repair.before_swap(dir);
