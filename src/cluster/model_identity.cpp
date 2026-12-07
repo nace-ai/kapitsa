@@ -34,8 +34,7 @@ std::vector<ModelIdentity::File> ModelIdentity::inventory(const std::string& dir
       return {};
     }
     const std::string name = e->d_name;
-    // These two companions stay on the head; the stage need not have them.
-    if (is_safetensors_name(name) && name != "ple.safetensors" && name != "mtp.safetensors") names.push_back(name);
+    if (is_qwen4_trunk_shard(name)) names.push_back(name);
   }
   if (names.empty()) {
     *why = "No split model weight shards in " + dir;

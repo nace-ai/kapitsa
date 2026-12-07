@@ -135,6 +135,26 @@ bool Qwen4Exp::is_model(const std::string& dir) {
 
 float Qwen4Exp::norm_offset(double m) { return m <= 0.25 ? 1.0f : m >= 0.75 ? 0.0f : -1.0f; }
 
+std::optional<double> Qwen4Exp::indexer_norm_mean(const std::string& dir, const std::string& ix) {
+  const SafetensorsIndex idx(dir, [&](const std::string& n) { return n.rfind(ix, 0) != 0; }, is_qwen4_trunk_shard);
+  double sum = 0;
+  size_t cnt = 0;
+  for (const char* w : {"q_layernorm.weight", "k_layernorm.weight"}) {
+    const SafetensorsIndex::Entry* t = idx.find(ix + w);
+    if (!t || (t->dtype != DType::BF16 && t->dtype != DType::F16)) continue;
+    std::vector<uint16_t> v(size_t(t->numel()));
+    idx.read(*t, 0, v.data(), v.size() * 2);
+    for (uint16_t h : v) {
+      _Float16 f;
+      memcpy(&f, &h, 2);
+      sum += t->dtype == DType::BF16 ? bf16_to_f32(h) : float(f);
+    }
+    cnt += v.size();
+  }
+  if (!cnt) return std::nullopt;
+  return sum / double(cnt);
+}
+
 bool Qwen4Exp::q20_pack(const std::string& dir) {
   if (!is_model(dir)) return false;
   try {
@@ -310,8 +330,8 @@ void Qwen4Exp::load(const std::string& dir) {
         return n.find("vision_tower") == std::string::npos && n.find("visual.") == std::string::npos &&
                n.find(".ngram_embedding.") == std::string::npos && !(no_mtp && is_mtp(n)) && split_holds(n, lo, hi);
       },
-      [no_mtp](const std::string& f) { return f != "ple.safetensors" && !(no_mtp && f == "mtp.safetensors"); },
-      defer);
+      [no_mtp](const std::string& f) { return is_qwen4_trunk_shard(f) || (!no_mtp && f == "mtp.safetensors"); },
+      defer, qwen4_shard_accepts);
   {
     // the naming from a tensor every share holds: its first layer's input mix
     const std::string probe = "model.layers." + std::to_string(lo_) + ".attn_hyper_connection.hc_norm.weight";
@@ -328,23 +348,9 @@ void Qwen4Exp::load(const std::string& dir) {
     int a0 = 0;
     while (a0 < cfg_.layers - 1 && cfg_.is_linear[size_t(a0)]) ++a0;
     const std::string ix = tname("model.layers." + std::to_string(a0) + ".self_attn.indexer.");
-    const SafetensorsIndex idx(dir, [&](const std::string& n) { return n.rfind(ix, 0) != 0; });
-    double sum = 0;
-    size_t cnt = 0;
-    for (const char* w : {"q_layernorm.weight", "k_layernorm.weight"}) {
-      const SafetensorsIndex::Entry* t = idx.find(ix + w);
-      if (!t || (t->dtype != DType::BF16 && t->dtype != DType::F16)) continue;
-      std::vector<uint16_t> v(size_t(t->numel()));
-      idx.read(*t, 0, v.data(), v.size() * 2);
-      for (uint16_t h : v) {
-        _Float16 f;
-        memcpy(&f, &h, 2);
-        sum += t->dtype == DType::BF16 ? bf16_to_f32(h) : float(f);
-      }
-      cnt += v.size();
-    }
-    if (!cnt) fatal("qwen4_exp: no bf16 / f16 indexer layernorms in layer %d, which tell the RMSNorm convention", a0);
-    const double m = sum / double(cnt);
+    const auto mean = indexer_norm_mean(dir, ix);
+    if (!mean) fatal("qwen4_exp: no bf16 / f16 indexer layernorms in layer %d, which tell the RMSNorm convention", a0);
+    const double m = *mean;
     norm1_ = norm_offset(m);
     if (norm1_ < 0)
       fatal("qwen4_exp: layer %d's indexer layernorms average %.2f, between Qwen's zero-centred RMSNorm weights (near "
@@ -2067,7 +2073,7 @@ std::vector<Qwen4Exp::LayerBytes> Qwen4Exp::layer_bytes(const std::string& dir, 
       for (auto& [name, v] : j.items()) {
         if (name == "__metadata__" || name.find("vision_tower") != std::string::npos ||
             name.find("visual.") != std::string::npos || name.find(".ngram_embedding.") != std::string::npos ||
-            (!mtp && is_mtp(name)))
+            (!mtp && is_mtp(name)) || !qwen4_shard_accepts(f, name))
           continue;
         const double b = double(v["data_offsets"][1].get<size_t>() - v["data_offsets"][0].get<size_t>());
         const int l = trunk_layer(name);
@@ -2126,7 +2132,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
       continue;
     }
     for (auto& [name, v] : j.items()) {
-      if (name == "__metadata__") continue;
+      if (name == "__metadata__" || !qwen4_shard_accepts(f, name)) continue;
       if (name.find("vision_tower") != std::string::npos || name.find("visual.") != std::string::npos) continue;
       const size_t b = v["data_offsets"][1].get<size_t>() - v["data_offsets"][0].get<size_t>();
       if (name.find(".ngram_embedding.") != std::string::npos) {

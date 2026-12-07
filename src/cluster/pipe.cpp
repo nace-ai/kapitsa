@@ -274,9 +274,10 @@ bool Link::query(const std::string& addr, const std::string& dir, const HeadInfo
 
 bool Link::model_files_match(const std::string& dir) const { return identity_->unchanged(dir); }
 
-std::shared_ptr<Link> Link::connect(const std::vector<std::string>& addrs, const std::string& dir, const HeadInfo& me,
-                                    std::string* why) {
-  if (addrs.empty()) {
+std::shared_ptr<Link> Link::connect(const std::vector<std::string>& candidates, const std::string& dir,
+                                    const HeadInfo& me, std::string* why, std::vector<StageRefusal>* refused) {
+  if (refused) refused->clear();
+  if (candidates.empty()) {
     *why = "no stages";
     return nullptr;
   }
@@ -291,12 +292,26 @@ std::shared_ptr<Link> Link::connect(const std::vector<std::string>& addrs, const
     *why = "Split model files changed while preparing the handshake: " + dir;
     return nullptr;
   }
-  for (const std::string& a : addrs) {
-    json q = hello;
-    q["query"] = true;
+  json q = hello;
+  q["query"] = true;
+  std::vector<std::string> addrs;
+  for (size_t i = 0; i < candidates.size(); ++i) {
     StageInfo si;
-    if (!query_stage(a, q, &si, why)) return nullptr;
-    L->stages_.push_back(si);
+    std::string reason;
+    if (!query_stage(candidates[i], q, &si, &reason)) {
+      if (!refused) {
+        *why = std::move(reason);
+        return nullptr;
+      }
+      refused->push_back({i, std::move(reason)});
+      continue;
+    }
+    L->stages_.push_back(std::move(si));
+    addrs.push_back(candidates[i]);
+  }
+  if (addrs.empty()) {
+    *why = refused->front().reason;
+    return nullptr;
   }
   // 2. the layers: theirs when every stage was started with --layers, else the placement's (src/cluster/place.h)
   size_t fixed = 0;

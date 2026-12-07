@@ -151,7 +151,8 @@ bool read_uncached(int fd, uint8_t* dst, size_t len, size_t off, Staging& st) {
 }
 } // namespace
 
-void WeightStore::open_dir(const std::string& dir, const Filter& keep, const Filter& file_filter, const Filter& defer) {
+void WeightStore::open_dir(const std::string& dir, const Filter& keep, const Filter& file_filter, const Filter& defer,
+                           const FileTensorFilter& accepts) {
   std::unique_ptr<DIR, decltype(&closedir)> d(opendir(dir.c_str()), closedir);
   if (!d) fatal("cannot open model dir %s", dir.c_str());
   std::vector<std::string> files;
@@ -183,9 +184,9 @@ void WeightStore::open_dir(const std::string& dir, const Filter& keep, const Fil
     };
     std::vector<Item> items;
     size_t total = 0;
+    const std::string base = path.substr(path.find_last_of('/') + 1);
     for (auto& [name, v] : j.items()) {
-      if (name == "__metadata__") continue;
-      if (keep && !keep(name)) continue;
+      if (name == "__metadata__" || (keep && !keep(name)) || (accepts && !accepts(base, name))) continue;
       Item it;
       it.name = name;
       it.t.dtype = checked_dtype(v["dtype"].get<std::string>(), path, name);
@@ -208,7 +209,6 @@ void WeightStore::open_dir(const std::string& dir, const Filter& keep, const Fil
     }
     // Read in file order for sequential I/O.
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.src < b.src; });
-    std::string base = path.substr(path.find_last_of('/') + 1);
     Buffer fb = Gpu::get().alloc(total, base.c_str(), /*tracked=*/false);
     files_.push_back(fb);
     total_ += total;
@@ -295,13 +295,14 @@ const Tensor& WeightStore::get(const std::string& name) const {
   return *t;
 }
 
-SafetensorsIndex::SafetensorsIndex(const std::string& dir, const std::function<bool(const std::string&)>& skip)
+SafetensorsIndex::SafetensorsIndex(const std::string& dir, const WeightStore::Filter& skip,
+                                   const WeightStore::Filter& files)
     : dir_(dir) {
   std::unique_ptr<DIR, decltype(&closedir)> d(opendir(dir.c_str()), closedir);
   if (!d) fatal("cannot open model dir %s", dir.c_str());
   while (dirent* e = readdir(d.get())) {
     std::string n = e->d_name;
-    if (is_safetensors_name(n)) paths_.push_back(dir + "/" + n);
+    if (is_safetensors_name(n) && (!files || files(n))) paths_.push_back(dir + "/" + n);
   }
   d.reset();
   std::sort(paths_.begin(), paths_.end());

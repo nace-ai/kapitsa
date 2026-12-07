@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,7 @@ class Qwen4Exp : public Qwen35 {
   // What load adds to the RMSNorm weights, from the mean of the first attention layer's indexer layernorms: 1 for
   // Qwen's zero-centred weights (a mean of at most 0.25), 0 where a converter added the 1 (at least 0.75), -1 between
   static float norm_offset(double indexer_norm_mean);
+  static std::optional<double> indexer_norm_mean(const std::string& dir, const std::string& indexer);
   // Whether the prefill sparse attention runs on the matrix units (qattn_t_sparse_g12d2), the decision enc_attn_sparse
   // makes: NI_QSA_TATTN=1 or the fast profile (off in precise since #585), 12 query heads per KV head, head dim 256,
   // an Apple10 GPU and macOS 26.

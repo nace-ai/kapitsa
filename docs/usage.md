@@ -1232,8 +1232,9 @@ Use the same `config.json` and trunk weight shards on every Mac. The head and ea
 these files. A stage does not need the separate `mtp.safetensors` or `ple.safetensors` files, which only the head uses.
 Each stage reads every trunk shard before it starts listening. The head reads them on its first connection attempt
 and reuses the hash while the same files remain unchanged. Wait for each stage to say it is listening before starting
-a manual split. Stop the split before replacing or editing its files, then restart it. Update every Mac before
-reconnecting: the old and new split protocols cannot mix.
+a manual split. Stop the split before replacing or editing its files, then restart it. A manual `--split` refuses the
+requested ring if any stage has different weights or speaks the old protocol. Automatic pairing skips that stage and
+uses the compatible stages if they have enough memory.
 
 The head asks each stage for its GPU memory budget and its memory bandwidth, and gives each Mac the run of layers that
 fits its memory with the fastest pass (`src/cluster/place.h`: a Mac's layers cost their decode bytes over its bandwidth,

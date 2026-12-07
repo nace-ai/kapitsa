@@ -33,12 +33,12 @@ struct Tensor {
 class WeightStore {
  public:
   using Filter = std::function<bool(const std::string&)>;
+  using FileTensorFilter = std::function<bool(const std::string&, const std::string&)>;
   // Loads every *.safetensors in `dir` (follows HF snapshot symlinks).
-  // `files` limits which *.safetensors are read (by file name); `keep` filters tensors. Tensors `defer` accepts are
-  // not read: they are listed with dtype and shape but no buffer, and read_deferred() fetches their bytes later (a
-  // model converting them at load then never holds both forms).
+  // `files` filters file names, `keep` filters tensor names, and `accepts` filters (file name, tensor name) pairs.
+  // Tensors `defer` accepts are listed with dtype and shape but no buffer. read_deferred() fetches their bytes later.
   void open_dir(const std::string& dir, const Filter& keep = nullptr, const Filter& files = nullptr,
-                const Filter& defer = nullptr);
+                const Filter& defer = nullptr, const FileTensorFilter& accepts = nullptr);
   bool deferred(const std::string& name) const { return deferred_.count(name) != 0; }
   // the deferred tensor's bytes into dst (its byte size: dtype size x numel)
   void read_deferred(const std::string& name, void* dst) const;
@@ -78,8 +78,9 @@ class SafetensorsIndex {
       return n;
     }
   };
-  // every *.safetensors in dir (follows symlinks); `skip` leaves tensors out of the directory (a vision tower)
-  explicit SafetensorsIndex(const std::string& dir, const std::function<bool(const std::string&)>& skip = nullptr);
+  // `skip` leaves tensors out of the index. `files` selects shards by name before reading their headers.
+  explicit SafetensorsIndex(const std::string& dir, const WeightStore::Filter& skip = nullptr,
+                            const WeightStore::Filter& files = nullptr);
   ~SafetensorsIndex();
   SafetensorsIndex(const SafetensorsIndex&) = delete;
   SafetensorsIndex& operator=(const SafetensorsIndex&) = delete;
