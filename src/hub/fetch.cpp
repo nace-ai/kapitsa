@@ -1352,20 +1352,23 @@ bool store_slot(const std::string& dir) {
   return dirname_of(dir) == models_dir() && !leaf.empty() && leaf.front() != '.';
 }
 
-enum class GuardMode { Write, Check, List };
+enum class GuardMode { Write, Read, Check, List };
+
+bool pinned_slot(const std::filesystem::path& dir) { return dir.filename().native().find('@') != std::string::npos; }
 
 struct SlotLock {
-  static std::string path(const std::string& dir) {
-    return models_dir() + "/.kapitsa-model-locks/" + std::filesystem::path(dir).filename().native();
+  static std::string path(const std::string& dir, const std::string& root = models_dir()) {
+    return root + "/.kapitsa-model-locks/" + std::filesystem::path(dir).filename().native();
   }
 
-  static Fd open_lock(const std::string& dir, GuardMode mode) {
-    const auto p = path(dir);
+  static Fd open_lock(const std::string& dir, GuardMode mode, const std::string& root = models_dir()) {
+    const auto p = path(dir, root);
     const bool write = mode == GuardMode::Write;
-    if (write) mkdirs(dirname_of(p));
+    const bool create = write || mode == GuardMode::Read;
+    if (create) mkdirs(dirname_of(p));
     Fd parent(open(dirname_of(p).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     Fd f(parent.get() < 0 ? -1 : openat(parent.get(), std::filesystem::path(p).filename().c_str(),
-                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (write ? O_CREAT : 0), 0600));
+                                      O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (create ? O_CREAT : 0), 0600));
     struct stat st;
     int err = 0;
     if (f.get() < 0 || fstat(f.get(), &st) != 0) err = errno;
@@ -2336,11 +2339,29 @@ uint64_t freeable_bytes(const std::string& dir) {
   return total;
 }
 
+OpenedModel open_for_load(const std::string& dir) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path target = fs::canonical(dir, ec);
+  if (ec) throw Error("Can't resolve " + tilde(dir) + ": " + ec.message() + ".");
+  OpenedModel opened{target.string(), Fd()};
+  if (pinned_slot(target) && target.filename().native().front() != '.') {
+    const fs::path root = fs::canonical(models_dir(), ec);
+    if (!ec && target.parent_path() == root)
+      opened.lease = SlotLock::open_lock(opened.dir, GuardMode::Read, root.string());
+  }
+  // A writer may have removed the folder between canonical() and the lock.
+  struct stat st;
+  if (lstat(opened.dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+    throw Error(tilde(opened.dir) + " is not a model folder.");
+  return opened;
+}
+
 CacheRemoval remove_cached_model(const std::string& dir, const ModelRef* pin) {
   if (!store_slot(dir)) throw Error("Refusing to delete " + tilde(dir) + ": not a model folder in " + tilde(models_dir()) + ".");
   std::optional<PinLocks> lock;
   CacheRemoval result;
-  if (std::filesystem::path(dir).filename().native().find('@') != std::string::npos) {
+  if (pinned_slot(dir)) {
     lock.emplace(dir, pin);
     result = reclaim_repairs(*lock, dir, pin, true);
   }

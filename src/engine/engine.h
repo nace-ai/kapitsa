@@ -82,13 +82,13 @@ struct EngineOptions {
   // serve`'s default: a quarter of the free space beyond 10 GiB, at most 32 GiB), "0" off, or a size ("16G"). "" =
   // NI_DISK_CACHE if set, else off (tools that construct an engine write nothing unless asked).
   std::string disk_cache;
-  // Splash as the engine: a non-empty splash_model is a Splash model folder (the one `splash
-  // serve-native` takes), and the engine runs text generation in a Splash child process from splash_binary instead of
-  // loading a model here. Only the tokenizer, chat template and stop ids are read from that folder; model_dir is unused.
+  // With splash_model set, text generation runs in a Splash child process from splash_binary. The child and
+  // this engine read the same resolved folder; this engine only reads its tokenizer, chat template and stop ids.
   // `context` is the child's context (tokens); splash_args follow the positional arguments of serve-native (e.g.
   // "--verify-rows", "2"). Requests that need what Splash's native protocol does not carry here (images, structured
   // output) are refused as invalid, never run elsewhere.
-  std::string splash_model, splash_binary;
+  std::shared_ptr<const hub::OpenedModel> splash_model;  // the resolved target and its lease, kept through child recovery
+  std::string splash_binary;
   std::vector<std::string> splash_args;
   std::vector<std::string> splash_env;  // "NAME=value" for the child: KFlash's switches (splash::pick_engine), else none
   bool splash_conversation_salt = false;  // a cache_salt per conversation: requests share cached prompts only within one
