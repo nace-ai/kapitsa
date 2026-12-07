@@ -410,7 +410,8 @@ static void print_pull_help() {
          "%s/<name>-<variant>, verifies every file, and continues an interrupted download.\n\n"
          "  --from DIR   take files that are already on this Mac from DIR (a folder from `hf download --local-dir`,\n"
          "               another app's models): only exact matches of the pinned checksums, as APFS clones\n"
-         "  --dry-run    show what MODEL resolves to, without downloading (--json for programs)\n\n"
+         "  --dry-run    show what MODEL resolves to, without downloading (--json for programs)\n"
+         "  --force      allow a pinned repair to replace local edits if the revision moved\n\n"
          "Files already in the Hugging Face cache (~/.cache/huggingface/hub) are reused the same way.\n\n"
          "Each name's default variant is this Hugging Face repo, where it fits this Mac (%s take a\n"
          "smaller variant where it does not; 27b:8bit names another one). Revisions, drafters, MTP heads and sizes:\n"
@@ -1070,7 +1071,7 @@ static int serve(int argc, char** argv, int first) {
 int ni::server::run_service(Options o) {
   EngineOptions opt = std::move(o.engine);
   opt.splash_binary = expand_home(opt.splash_binary);
-  opt.splash_model = expand_home(opt.splash_model);
+  std::string splash_model = expand_home(o.splash_model);
   int context_req = o.context;  // 0 none (default_context), kContextMax, or tokens
   std::string host = o.host, api_key = o.api_key, model = o.model;  // host "": every address, 127.0.0.1 with --private
   const std::vector<std::string> split = o.split;  // the stages' addresses, in the order of their layers
@@ -1096,7 +1097,7 @@ int ni::server::run_service(Options o) {
     if (check_only) {  // what would be run, and what is missing: nothing is started
       const char* sh = getenv("SPLASH_HOME");
       const char* path = getenv("PATH");
-      const splash::Check c = splash::check(home ? home : "", sh ? sh : "", path ? path : "", opt.splash_binary, opt.splash_model, last);
+      const splash::Check c = splash::check(home ? home : "", sh ? sh : "", path ? path : "", opt.splash_binary, splash_model, last);
       fputs(c.text.c_str(), stdout);
       const splash::KFlash kf = splash::find_kflash(hub::home_dir());
       printf("\nKFlash engine: %s\n", kf.binary.empty() ? "not built (packaging/splash/README.md)" : kf.binary.c_str());
@@ -1114,26 +1115,30 @@ int ni::server::run_service(Options o) {
       opt.splash_binary = f.path;
     }
     struct stat st;  // a folder is used as given; anything else is a name (which may hold a '/': a source such as org/Model:Q2_0)
-    if (stat(opt.splash_model.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-      splash::Found f = splash::find_model(home ? home : "", opt.splash_model, last.model);  // empty: the only one, the last run's, else the most recently resolved; else a name
+    if (stat(splash_model.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+      splash::Found f = splash::find_model(home ? home : "", splash_model, last.model);  // empty: the only one, the last run's, else the most recently resolved; else a name
       if (!f.ok()) usage_error(f.error, help);
       if (!f.note.empty()) fprintf(stderr, "kapitsa: %s\n", f.note.c_str());
-      opt.splash_model = f.path;
+      splash_model = f.path;
     }
-    if (struct stat st2; stat(opt.splash_model.c_str(), &st2) != 0 || !S_ISDIR(st2.st_mode))
-      usage_error("--splash-model " + opt.splash_model + " is not a folder", help);
+    try {
+      opt.splash_model = std::make_shared<const hub::OpenedModel>(hub::open_for_load(splash_model));
+    } catch (const hub::Error& e) {
+      return fail(e.what());
+    }
     {
       const bool given = !splash_found_binary.empty();
       splash_found_binary = opt.splash_binary;
       const splash::KFlashMode mode = splash_kflash == "on" ? splash::KFlashMode::on
                                       : splash_kflash == "off" ? splash::KFlashMode::off : splash::KFlashMode::automatic;
-      const splash::EnginePick pick = splash::pick_engine(mode, opt.splash_binary, given, splash::find_kflash(hub::home_dir()), opt.splash_model);
+      const splash::EnginePick pick = splash::pick_engine(mode, opt.splash_binary, given, splash::find_kflash(hub::home_dir()),
+                                                       opt.splash_model->dir);
       if (!pick.error.empty()) usage_error(pick.error, help);
       if (!pick.note.empty()) fprintf(stderr, "kapitsa: %s\n", pick.note.c_str());
       opt.splash_binary = pick.binary;
       opt.splash_env = pick.env;
     }
-    model = opt.splash_model;
+    while (splash_model.size() > 1 && splash_model.back() == '/') splash_model.pop_back();
     local = true;
     opt.disk_cache = "0";
   }
@@ -1211,7 +1216,7 @@ int ni::server::run_service(Options o) {
   // none named, in a terminal: which one, asked under the header (picker.h); a busy port fails before the question
   bool header = false;
   std::shared_ptr<cluster::Browser> browser;  // the other Macs running Kapitsa (route.h)
-  if (model.empty() && ui::can_prompt(yes)) {
+  if (!engine_splash && model.empty() && ui::can_prompt(yes)) {
     if (const std::string why = port_problem(host, port); !why.empty()) return fail(why);
     ui::serve_header(KAPITSA_VERSION);
     header = true;
@@ -1235,8 +1240,13 @@ int ni::server::run_service(Options o) {
   bool last_fallback = false;
   try {
     // nobody asked: the model picked last when it is downloaded, rather than the best for this Mac downloaded again
-    const std::optional<hub::ModelRef> last = model.empty() && !yes ? ui::last_pick_here() : std::nullopt;
-    if (last) {
+    const std::optional<hub::ModelRef> last = !engine_splash && model.empty() && !yes ? ui::last_pick_here() : std::nullopt;
+    if (engine_splash) {
+      ref.kind = hub::ModelRef::kLocal;
+      ref.dir = opt.splash_model->dir;
+      ref.name = splash_model;
+      ref.id = std::filesystem::path(splash_model).filename().native();
+    } else if (last) {
       ref = *last;
       if (tui)
         notes.push_back(bold_name(ref.name) + ", the model picked last. --model picks another.");
@@ -1522,7 +1532,7 @@ int ni::server::run_service(Options o) {
   if (engine_splash) {  // (absolute: the next run may start in another folder)
     std::error_code abs_ec;
     const std::filesystem::path bin = std::filesystem::absolute(splash_found_binary, abs_ec);
-    splash::write_last(hub::home_dir() + "/splash.json", {abs_ec ? splash_found_binary : bin.string(), opt.splash_model});
+    splash::write_last(hub::home_dir() + "/splash.json", {abs_ec ? splash_found_binary : bin.string(), splash_model});
   }
   if (tui) term::guard_signals();  // the status block's signal handlers, which the stop handlers pass the signal on to
   SaveOnStop save_on_stop(*model_mgr);
@@ -2300,6 +2310,8 @@ static int pull(int argc, char** argv) {
     } else if (a == "--from") {
       if (i + 1 >= argc) usage_error("--from needs a folder", help);
       po.from.push_back(expand_home(argv[++i]));
+    } else if (a == "--force") {
+      po.replace_local_edits = true;
     } else if (a == "--dry-run") {
       dry = true;
     } else if (a == "--json") {
