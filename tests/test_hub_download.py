@@ -701,10 +701,153 @@ def download_checks(kapitsa, check, interruptions=False):
                 check("pull: a different ref cannot reuse the legacy revision " + saved,
                       other.returncode != 0 and server.requests and (legacy / "model.safetensors").read_bytes() == data
                       and json.loads(meta.read_bytes())["revision"] == saved, other.stderr)
+            server.unavailable = False
+            ple_checks(root, pull, snapshot, server, listing, files, blob, check)
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
+    pin = "test/resume@refs/pr/123"
+    table = "ngram_table.bin"
+    shard_table = "ple.safetensors"
+    text = {"linear_num_value_heads": 1, "num_hidden_layers": 1, "hidden_size": 256,
+            "num_attention_heads": 1, "num_key_value_heads": 1, "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128, "num_experts": 32, "num_experts_per_tok": 1,
+            "moe_intermediate_size": 64, "indexer_n_heads": 1, "indexer_head_dim": 128,
+            "indexer_budget": 4, "indexer_compress_ratio": 4}
+    configs = {
+        "disabled": dict(text, model_type="qwen4_exp", ple_layer_ids=[]),
+        "enabled": {"model_type": "qwen4_exp", "text_config": dict(text, model_type="qwen4_exp_text", ple_layer_ids=[1])},
+    }
+
+    def offer(commit, ple, tables=None, hashless=()):
+        files.clear()
+        files.update({"config.json": json.dumps(configs[ple]).encode(), "model.safetensors": commit.encode(),
+                      "README.md": commit.encode()})
+        files.update(tables or {})
+        listing.update(sha=commit, siblings=[
+            {"rfilename": name, "size": len(data), **({} if name in hashless else {"blobId": blob(data)})}
+            for name, data in files.items()])
+        server.requests.clear()
+
+    for i, (label, tables, hashless) in enumerate([
+        ("missing", {}, ()),
+        ("nested only", {"other/" + table: b"incoming"}, ()),
+        ("GGUF only", {"ple.gguf": b"incoming"}, ()),
+        ("empty", {table: b""}, ()),
+        ("no checksum", {table: b"incoming"}, (table,)),
+    ]):
+        offer("incoming", "enabled", tables, hashless)
+        home = root / f"ple-generic-{i}"
+        model = home / "models" / "test--resume"
+        (model / ".kapitsa").mkdir(parents=True)
+        (model / ".kapitsa" / "lock").touch()
+        (model / "config.json").write_text(json.dumps(configs["disabled"]))
+        (model / table).write_bytes(b"stale123")
+        before = snapshot(model)
+        result = pull(home)
+        check(f"PLE generic pull rejects {label} and keeps old files",
+              result.returncode != 0 and "n-gram table" in result.stderr and snapshot(model) == before
+              and not any(span for _, span in server.requests),
+              f"exit={result.returncode}, unchanged={snapshot(model) == before}\n{result.stderr}")
+
+    for i, (label, old_tables, incoming, expected) in enumerate([
+        ("unlisted stale table", {table: b"old table"}, {}, False),
+        ("hashless stale table", {table: b"old table"}, {table: b"new table"}, False),
+        ("unlisted table shadows incoming table", {shard_table: b"old table"}, {table: b"new table"}, False),
+        ("incoming table replaces same-size old bytes", {table: b"old table"}, {table: b"new table"}, True),
+        ("incoming table matches existing bytes", {table: b"new table"}, {table: b"new table"}, True),
+        ("incoming sharded table", {}, {shard_table: b"new table"}, True),
+    ]):
+        home = root / f"ple-pin-{i}"
+        model = home / "models" / "test--resume@refs%2Fpr%2F123"
+        offer("old", "disabled", old_tables)
+        result = pull(home, pin)
+        assert result.returncode == 0, result.stderr
+        (model / "README.md").unlink()
+        before = snapshot(model)
+        inode = model.stat().st_ino
+        offer("new", "enabled", incoming, (table,) if label.startswith("hashless") else ())
+        if expected and i == 3:
+            server.missing = table
+            result = pull(home, pin)
+            server.missing = None
+            check("PLE pin repair keeps old files when the listed table cannot be fetched",
+                  result.returncode != 0 and "404" in result.stderr and snapshot(model) == before
+                  and model.stat().st_ino == inode, result.stderr)
+        result = pull(home, pin)
+        if expected:
+            published = result.returncode == 0 and model.stat().st_ino != inode
+            check(f"PLE pin repair commits {label}", published
+                  and all((model / name).read_bytes() == data for name, data in files.items()), result.stderr)
+        else:
+            check(f"PLE pin repair rejects {label} and keeps installed files",
+                  result.returncode != 0 and "n-gram table" in result.stderr and snapshot(model) == before
+                  and model.stat().st_ino == inode and not list(model.parent.glob(".kapitsa-pin-repair.*")),
+                  f"exit={result.returncode}, unchanged={snapshot(model) == before}\n{result.stderr}")
+
+    home = root / "ple-incomplete-unpinned"
+    offer("old", "disabled", {table: b"old table"})
+    result = pull(home)
+    assert result.returncode == 0, result.stderr
+    model = home / "models" / "test--resume"
+    (model / "README.md").unlink()
+    before = snapshot(model)
+    offer("new", "enabled", {table: b"new table"})
+    server.missing = table
+    result = pull(home)
+    server.missing = None
+    result_files = {name: data for name, data in snapshot(model).items() if not name.startswith(".kapitsa/parts/")}
+    check("PLE generic pull keeps old model and manifest if the listed table is unavailable",
+          result.returncode != 0 and "404" in result.stderr and result_files == before, result.stderr)
+    files[table] = b"bad table"
+    result = pull(home)
+    check("PLE generic pull keeps old model and manifest if the fetched table fails its checksum",
+          result.returncode != 0 and "checksum mismatch" in result.stderr and snapshot(model) == before, result.stderr)
+    files[table] = b"new table"
+    cache = root / "hf" / "hub" / "models--test--resume"
+    target = cache / "blobs" / blob(files[table])
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"bad table")
+    cached = cache / "snapshots" / "new" / table
+    cached.parent.mkdir(parents=True)
+    cached.symlink_to(target)
+    server.requests.clear()
+    result = pull(home)
+    check("PLE generic pull downloads the incoming table instead of reusing a corrupt HF blob",
+          result.returncode == 0 and all((model / name).read_bytes() == data for name, data in files.items())
+          and any(path.endswith("/" + table) and span for path, span in server.requests), result.stderr)
+    target.write_bytes(files[table])
+    home = root / "ple-hf-cache"
+    model = home / "models" / "test--resume"
+    server.requests.clear()
+    result = pull(home)
+    config_requests = [span for path, span in server.requests if path.endswith("/config.json")]
+    check("PLE generic pull reuses a verified HF blob and the checked config response",
+          result.returncode == 0 and all((model / name).read_bytes() == data for name, data in files.items())
+          and not any(path.endswith("/" + table) for path, _ in server.requests) and config_requests == [None],
+          result.stderr)
+    before = snapshot(model)
+    server.requests.clear()
+    server.unavailable = True
+    result = pull(home)
+    server.unavailable = False
+    check("completed PLE pull still works offline",
+          result.returncode == 0 and not server.requests and snapshot(model) == before, result.stderr)
+
+    home = root / "ple-unpinned"
+    offer("old", "disabled")
+    result = pull(home)
+    assert result.returncode == 0, result.stderr
+    model = home / "models" / "test--resume"
+    before = snapshot(model)
+    offer("new", "enabled")
+    result = pull(home)
+    check("completed unpinned pull still does not check for refreshes",
+          result.returncode == 0 and not server.requests and snapshot(model) == before, result.stderr)
 
 
 def auth_checks(kapitsa, check):

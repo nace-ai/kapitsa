@@ -76,11 +76,7 @@ void parse4(const json& root, Qwen4ExpConfig& c) {
   c.ix_dim = t.value("indexer_head_dim", 128);
   c.ix_budget = t.value("indexer_budget", 2048);
   c.ix_ratio = t.value("indexer_compress_ratio", 4);
-  c.ple_layer = -1;
-  if (t.contains("ple_layer_ids") && t["ple_layer_ids"].is_array() && !t["ple_layer_ids"].empty()) {
-    if (t["ple_layer_ids"].size() > 1) fatal("qwen4_exp: more than one n-gram embedding layer is not supported");
-    c.ple_layer = t["ple_layer_ids"][0].get<int>() - 1;  // one-indexed in the config
-  }
+  c.ple_layer = qwen4_ple_layer(root);
   c.ngram = t.value("ngram_size", 3);
   c.per_ngram = t.value("heads_per_ngram", 8);
   c.seed = t.value("seed", 1234);
@@ -436,7 +432,7 @@ void Qwen4Exp::load(const std::string& dir) {
       for (int i = 0; i < std::min<int>(hash_.heads, int(hs->numel())); ++i)
         if (hs->buf.as<int64_t>()[i] != hash_.mod[size_t(i)]) fatal("qwen4_exp: the n-gram head sizes differ from the config's");
     std::vector<NgramTable::Part> parts;
-    const std::string file = dir + "/ple.safetensors", gfile = dir + "/ple.gguf", merged = dir + "/ngram_table.bin";
+    const std::string file = dir + "/" + kPleShards, gfile = dir + "/" + kPleGguf, merged = dir + "/" + kPleMerged;
     if (std::ifstream(gfile)) {
       table_.open_gguf(gfile, "per_layer_token_embd.weight", cfg_.hidden / hash_.heads);
     } else if (!std::ifstream(file) && std::ifstream(merged)) {

@@ -20,6 +20,12 @@ QwenLayout qwen_layout(const nlohmann::json& config);
 // Qwen3.5 one (a qwen4* name in the table with that layout runs as the Qwen3.5 family)
 bool qwen4_family(const nlohmann::json& config);
 
+int qwen4_ple_layer(const nlohmann::json& config);  // zero-based, or -1 when disabled
+inline constexpr char kPleGguf[] = "ple.gguf";
+inline constexpr char kPleShards[] = "ple.safetensors";
+inline constexpr char kPleMerged[] = "ngram_table.bin";
+inline constexpr const char* kPleTableOrder[] = {kPleGguf, kPleShards, kPleMerged};
+
 // What in a Qwen 4-family config the qwen4_exp path does not run, one line each; empty: it runs. A model_type not
 // mapped to QwenLayout::qwen4exp in qwen4_config.cpp (e.g. outside qwen4_exp / qwen4_moe) is such a line, so a new
 // Qwen 4 architecture runs only once its differences have been read.
