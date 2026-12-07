@@ -10,7 +10,7 @@
 namespace ni {
 
 // The file at `path` parsed: null if it is missing or not valid JSON. Kept for the last few files read, keyed by the
-// file's device, inode, size and modification time, so a file written again is read again. Thread-safe; the value
+// file's device, inode, size, modification time and change time. Thread-safe; the value
 // lives as long as the pointer does.
 std::shared_ptr<const nlohmann::json> json_file(const std::string& path);
 

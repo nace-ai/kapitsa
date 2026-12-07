@@ -23,7 +23,7 @@
 namespace ni::cluster::wire {
 
 inline constexpr uint32_t kMagic = 0x5049504Bu;  // "KPIP"
-inline constexpr int kPipeProto = 1;
+inline constexpr int kPipeProto = 2;  // model identity covers the trunk's bytes
 
 // Messages. A pass's op is its Remote::Kind + 1.
 enum Op : uint16_t {
