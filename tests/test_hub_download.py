@@ -1298,6 +1298,54 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
         server.unavailable = False
 
     template.write_bytes(original_template)
+    receipt = manifest.read_bytes()
+    upper_weight = model / "model.SAFETENSORS"
+    server.unavailable = True
+    try:
+        outside_template = root / template.name
+        outside_template.write_bytes(original_template)
+        template.unlink()
+        template.symlink_to(outside_template)
+        before = snapshot(model)
+        refusal = native()
+        check("serve: refuse a symlinked template offline even when its target matches",
+              refusal.returncode == 1 and "was not found on Hugging Face" in refusal.stderr
+              and "using the installed copy" not in refusal.stderr.lower() and snapshot(model) == before
+              and template.is_symlink() and template.readlink() == outside_template, refusal.stderr)
+        template.unlink()
+        template.write_bytes(original_template)
+
+        manifest.write_text(json.dumps(dict(json.loads(receipt), files=[])))
+        before = snapshot(model)
+        refusal = native()
+        check("serve: don't treat a manifest with no files as a complete offline install",
+              refusal.returncode == 1 and "installed manifest does not match" in refusal.stderr
+              and "using the installed copy" not in refusal.stderr.lower() and snapshot(model) == before,
+              refusal.stderr)
+
+        upper_receipt = json.loads(receipt)
+        entry = next(f for f in upper_receipt["files"] if f["path"] == weight.name)
+        entry["path"] = upper_weight.name
+        manifest.write_text(json.dumps(upper_receipt))
+        weight.rename(upper_weight)
+        offline = native()
+        assert offline.returncode == 2 and "could not check for updates" in offline.stderr, offline.stderr
+        upper_weight.write_bytes(b"short")
+        before = snapshot(model)
+        refusal = native()
+        check("serve: don't fall back to a truncated upper-case .SAFETENSORS file offline",
+              refusal.returncode == 1 and "was not found on Hugging Face" in refusal.stderr
+              and "using the installed copy" not in refusal.stderr.lower() and snapshot(model) == before,
+              refusal.stderr)
+    finally:
+        if template.is_symlink():
+            template.unlink()
+            template.write_bytes(original_template)
+        upper_weight.unlink(missing_ok=True)
+        weight.write_bytes(new.encode())
+        manifest.write_bytes(receipt)
+        server.unavailable = False
+
     offer("3" * 40, causal=True, weights=new.encode())
     protected = ("tokenizer.json", "model.safetensors", "model.safetensors.index.json", "ngram_table.bin")
     for name in protected:
