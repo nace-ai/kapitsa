@@ -25,6 +25,8 @@ class Qwen4Exp;
 
 namespace ni::cluster {
 
+class ModelIdentity;
+
 constexpr int kStagePort = 9330;
 
 // A stage as it answers the head's handshake
@@ -72,6 +74,7 @@ class Link final : public Remote {
   double rtt_ms() const { return rtt_ms_; }  // an empty message around the ring, measured at connect (median of 5)
   bool streams() const { return streams_; }  // placed with the Macs streaming experts from their SSDs (place.h)
 
+  bool model_files_match(const std::string& dir) const override;
   bool pass(const Pass& p, const Rows& r) override;
   int new_seq(int limit) override;
   int grow(int seq, int need) override;
@@ -89,6 +92,7 @@ class Link final : public Remote {
  private:
   Link() = default;
   std::unique_ptr<Impl> d_;
+  std::shared_ptr<const ModelIdentity> identity_;
   std::vector<StageInfo> stages_;
   double rtt_ms_ = 0;
   bool streams_ = false;
@@ -103,6 +107,8 @@ struct StageOptions {
   double gbs = 0;     // memory bandwidth (GB/s, 0 unknown)
   int chunk = 2112;   // the most rows a pass may bring (its prefill chunk)
   int lo = -1, hi = -1;  // --layers: loaded at start and kept; -1: the layers a head gives it, loaded when it does
+  // Called with the bound port once the model identity is ready and the stage is listening.
+  std::function<void(int)> listening;
   // called once listening, and when a head connects or leaves, or layers load (for a status line)
   std::function<void(const std::string&)> status;
   // set: a stage that holds layers and is given others starts again in a fresh process (this, which does not return)
@@ -114,9 +120,5 @@ constexpr const char* kStageStartsAgain = "starts again to load";
 // Serves heads, one at a time, until the process is stopped, holding the layers it was started with or, without them,
 // the layers each head gives it (loaded when they change).
 [[noreturn]] void run_stage(const StageOptions& o);
-
-// The model's identity for the handshake: config.json's bytes and the names and sizes of its trunk's safetensors files
-// (not ple.safetensors or mtp.safetensors: the n-gram table and the MTP head stay with the head)
-std::string model_digest(const std::string& model_dir);
 
 }  // namespace ni::cluster

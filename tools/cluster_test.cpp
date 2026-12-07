@@ -5,6 +5,7 @@
 //                         free port) must be found, read and timed by a Browser within a few seconds
 #include "cluster/cluster.h"
 #include "cluster/discovery.h"
+#include "cluster/model_identity.h"
 #include "cluster/pipe.h"
 #include "cluster/wire.h"
 #include "util/log.h"
@@ -45,6 +46,8 @@ void split_identity_checks() {
   check(tmp != nullptr, "split identity: temporary directory");
   if (!tmp) return;
   const fs::path root(tmp), head = root / "head/model", stage = root / "stage/model", alias = root / "alias";
+  const std::string shard = "model-00002.safetensors";
+  const std::string bytes(1024 * 1024 + 17, 'A');
   constexpr const char* config = R"({"hidden_size":16,"num_hidden_layers":2,"vocab_size":4,"eos_token_id":1,
     "linear_num_key_heads":1,"linear_num_value_heads":1,"linear_key_head_dim":16,"linear_value_head_dim":16,
     "num_attention_heads":1,"num_key_value_heads":1})";
@@ -52,43 +55,80 @@ void split_identity_checks() {
     fs::create_directories(dir);
     std::ofstream(dir / "config.json") << config;
     std::ofstream(dir / "model-00001.safetensors", std::ios::binary) << "weight A";
-    std::ofstream(dir / "model-00002.safetensors", std::ios::binary) << "weight B";
+    std::ofstream(dir / shard, std::ios::binary) << bytes;
   }
   std::ofstream(head / "mtp.safetensors") << "head only";
   std::ofstream(head / "ple.safetensors") << "head only";
   fs::create_directory_symlink(head, alias);
   std::string why;
-  const int probe = wire::listen_on("127.0.0.1", 0, &why);
-  sockaddr_in bound{};
-  socklen_t len = sizeof bound;
   int ready[2];
-  if (probe >= 0 && getsockname(probe, reinterpret_cast<sockaddr*>(&bound), &len) == 0 && pipe(ready) == 0) {
+  if (pipe(ready) == 0) {
     const pid_t pid = fork();
-    close(probe);
     if (pid == 0) {
       close(ready[0]);
       StageOptions o;
       o.model_dir = stage.string();
       o.host = "127.0.0.1";
-      o.port = ntohs(bound.sin_port);
+      o.port = 0;
       o.name = "split-test-stage";
-      o.status = [fd = ready[1]](const std::string&) { (void)write(fd, "R", 1); };
+      o.listening = [fd = ready[1]](int port) { (void)write(fd, &port, sizeof port); };
       run_stage(o);
     }
     close(ready[1]);
-    char started = 0;
-    const bool listening = pid > 0 && wire::readable(ready[0], 5000) && read(ready[0], &started, 1) == 1;
+    int port = 0;
+    const bool listening = pid > 0 && wire::readable(ready[0], 5000) && wire::read_all(ready[0], &port, sizeof port) && port > 0;
     check(listening, "split identity: stage ready without loading layers");
     if (listening) {
-      const std::string addr = "127.0.0.1:" + std::to_string(ntohs(bound.sin_port));
+      const std::string addr = "127.0.0.1:" + std::to_string(port);
       StageInfo info;
-      check(Link::query(addr, alias.string(), {}, &info, &why) && info.name == "split-test-stage",
-            "split identity: byte-identical trunks behind different paths match", why);
-      std::ofstream(head / "model-00002.safetensors", std::ios::binary) << "weight C";
-      why.clear();
-      const bool accepted = Link::query(addr, alias.string(), {}, &info, &why);
+      auto query = [&] {
+        why.clear();
+        return Link::query(addr, alias.string(), {}, &info, &why);
+      };
+      auto refused = [&](int proto, const std::string& digest, bool query_only, const std::string& error) {
+        const int fd = wire::connect_to(addr, 1000, &why);
+        if (fd < 0) return false;
+        const std::string hello = ojson{{"proto", proto}, {"digest", digest},
+                                       {"row_bytes", {256, 64, 16}}, {"query", query_only}}.dump();
+        wire::Header h;
+        h.op = wire::kHello;
+        std::string reply;
+        const bool ok = wire::write_msg(fd, h, hello.data(), hello.size()) && wire::readable(fd, 1000) &&
+                        wire::read_all(fd, &h, sizeof h) && h.op == wire::kHello && (h.flags & wire::kFail) &&
+                        wire::read_payload(fd, h, &reply, 4096);
+        close(fd);
+        return ok && reply.find(error) != std::string::npos;
+      };
+      check(query() && info.name == "split-test-stage", "split identity: byte-identical trunks behind different paths match", why);
+      const auto identical = ModelIdentity::read(alias.string(), &why);
+      check(identical && refused(1, identical->digest(), true, "another version of Kapitsa"),
+            "split identity: protocol 1 is refused even with the current digest");
+      // No layer assignment makes the stage stop after validating the identity and row shape.
+      check(identical && refused(wire::kPipeProto, identical->digest(), false, "the head gave it no layers"),
+            "split identity: a matching ring hello reaches layer assignment");
+      {
+        std::fstream out(head / shard, std::ios::binary | std::ios::in | std::ios::out);
+        out.seekp(-1, std::ios::end);
+        out.put('B');
+      }
+      const bool accepted = query();
       check(!accepted && why.find("model files differ") != std::string::npos,
             "split identity: same-name same-size changed shard is refused", accepted ? "stage accepted the changed shard" : why);
+      why.clear();
+      check(!Link::connect({addr}, alias.string(), {}, &why) && why.find("model files differ") != std::string::npos,
+            "split identity: connect refuses the changed shard during preflight", why);
+      const auto different = ModelIdentity::read(alias.string(), &why);
+      check(different && refused(wire::kPipeProto, different->digest(), false, "model files differ"),
+            "split identity: the ring hello checks the digest too");
+      std::ofstream(head / shard, std::ios::binary) << bytes;
+      check(query(), "split identity: restoring identical bytes restores compatibility", why);
+      fs::rename(head / shard, head / "moved");
+      fs::create_symlink(head / "missing", head / shard);
+      check(!query() && why.find(shard) != std::string::npos, "split identity: dangling weight shard fails closed", why);
+      fs::rename(head / "moved", head / shard);
+      std::ofstream(stage / shard, std::ios::binary) << bytes.substr(0, bytes.size() - 1) << 'B';
+      check(!query() && why.find("restart this stage") != std::string::npos,
+            "split identity: stage refuses a change after startup", why);
     }
     close(ready[0]);
     if (pid > 0) {
@@ -96,8 +136,7 @@ void split_identity_checks() {
       waitpid(pid, nullptr, 0);
     }
   } else {
-    check(false, "split identity: reserve a loopback port and readiness pipe", why);
-    if (probe >= 0) close(probe);
+    check(false, "split identity: create the stage readiness pipe", strerror(errno));
   }
   fs::remove_all(root);
 }

@@ -1228,6 +1228,13 @@ default is Metal's working set less a margin) so the head can give it the layers
 rows one pass may bring, 2112 by default, the room the head's 2048-row chunks can take; the head's own chunk must not
 exceed a stage's, and when it does the head stops and names this flag.
 
+Use the same `config.json` and trunk weight shards on every Mac. The head and each stage compare a SHA-256 hash of
+these files. A stage does not need the separate `mtp.safetensors` or `ple.safetensors` files, which only the head uses.
+Each stage reads every trunk shard before it starts listening. The head reads them on its first connection attempt
+and reuses the hash while the same files remain unchanged. Wait for each stage to say it is listening before starting
+a manual split. Stop the split before replacing or editing its files, then restart it. Update every Mac before
+reconnecting: the old and new split protocols cannot mix.
+
 The head asks each stage for its GPU memory budget and its memory bandwidth, and gives each Mac the run of layers that
 fits its memory with the fastest pass (`src/cluster/place.h`: a Mac's layers cost their decode bytes over its bandwidth,
 one Mac after another; a layer's weights count with two conversations' states on a linear-attention layer and two

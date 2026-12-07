@@ -1,13 +1,11 @@
 #include "cluster/pipe.h"
-#include "loader/weight_files.h"
+#include "cluster/model_identity.h"
 #include "cluster/place.h"
 #include "cluster/wire.h"
 #include "model/qwen4_exp.h"
 #include "util/log.h"
 
 #include <nlohmann/json.hpp>
-
-#include <dirent.h>
 
 #include <algorithm>
 #include <atomic>
@@ -16,7 +14,6 @@
 #include <deque>
 #include <fstream>
 #include <future>
-#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -24,37 +21,6 @@ namespace ni::cluster {
 
 using json = nlohmann::json;
 using namespace wire;
-
-std::string model_digest(const std::string& dir) {
-  uint64_t h = 1469598103934665603ull;  // FNV-1a
-  auto mix = [&](const std::string& s) {
-    for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
-  };
-  {
-    std::ifstream f(dir + "/config.json", std::ios::binary);
-    mix(std::string(std::istreambuf_iterator<char>(f), {}));
-  }
-  std::vector<std::string> files;
-  if (DIR* d = opendir(dir.c_str())) {
-    while (dirent* e = readdir(d)) {
-      const std::string n = e->d_name;
-      // the trunk's files: not the n-gram table or the MTP head, which only the head reads (a stage's folder may
-      // lack them)
-      if (is_safetensors_name(n) && n != "ple.safetensors" &&
-          n != "mtp.safetensors")
-        files.push_back(n);
-    }
-    closedir(d);
-  }
-  std::sort(files.begin(), files.end());
-  for (const std::string& f : files) {
-    std::ifstream in(dir + "/" + f, std::ios::binary | std::ios::ate);
-    mix(f + ":" + std::to_string(in ? int64_t(in.tellg()) : -1) + "\n");
-  }
-  char b[20];
-  snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
-  return b;
-}
 
 // ---- the head's side ----
 
@@ -270,14 +236,24 @@ std::string random_token() {
 }  // namespace
 
 namespace {
+std::shared_ptr<const ModelIdentity> head_identity(const std::string& dir, std::string* why) {
+  // Pairing can query several stages or retry a setup. Do not reread the shards while the same files are present.
+  static std::mutex mu;
+  static std::shared_ptr<const ModelIdentity> last;
+  std::lock_guard lk(mu);
+  if (last && last->unchanged(dir)) return last;
+  logi("split: hashing model files in %s", dir.c_str());
+  return last = ModelIdentity::read(dir, why);
+}
+
 // The head's handshake: the protocol, the model's files, the rows' shapes
-json hello_for(const std::string& dir, const HeadInfo& me) {
+json hello_for(const std::string& dir, const HeadInfo& me, const ModelIdentity& identity) {
   const Qwen35Config c = Qwen35::read_config(dir);
   const json root = json::parse(std::ifstream(dir + "/config.json"), nullptr, false);
   const json t = root.is_object() && root.contains("text_config") ? root["text_config"] : root;
   const int hc = t.is_object() ? t.value("hc_count", 4) : 4;
   return {{"proto", kPipeProto},
-          {"digest", model_digest(dir)},
+          {"digest", identity.digest()},
           {"head", me.name},
           {"row_bytes", {size_t(hc) * c.hidden * 4, size_t(c.hidden) * 4, size_t(hc) * 4}}};
 }
@@ -285,10 +261,18 @@ json hello_for(const std::string& dir, const HeadInfo& me) {
 
 bool Link::query(const std::string& addr, const std::string& dir, const HeadInfo& me, StageInfo* out,
                  std::string* why) {
-  json q = hello_for(dir, me);
+  const auto identity = head_identity(dir, why);
+  if (!identity) return false;
+  json q = hello_for(dir, me, *identity);
+  if (!identity->unchanged(dir)) {
+    *why = "Split model files changed while preparing the handshake: " + dir;
+    return false;
+  }
   q["query"] = true;
   return query_stage(addr, q, out, why);
 }
+
+bool Link::model_files_match(const std::string& dir) const { return identity_->unchanged(dir); }
 
 std::shared_ptr<Link> Link::connect(const std::vector<std::string>& addrs, const std::string& dir, const HeadInfo& me,
                                     std::string* why) {
@@ -296,10 +280,17 @@ std::shared_ptr<Link> Link::connect(const std::vector<std::string>& addrs, const
     *why = "no stages";
     return nullptr;
   }
+  const auto identity = head_identity(dir, why);
+  if (!identity) return nullptr;
   const Qwen35Config c = Qwen35::read_config(dir);
-  json hello = hello_for(dir, me);
+  json hello = hello_for(dir, me, *identity);
   // 1. each stage, on its own: what it is, and the layers it was started with, if any
   std::shared_ptr<Link> L(new Link());
+  L->identity_ = identity;
+  if (!L->model_files_match(dir)) {
+    *why = "Split model files changed while preparing the handshake: " + dir;
+    return nullptr;
+  }
   for (const std::string& a : addrs) {
     json q = hello;
     q["query"] = true;

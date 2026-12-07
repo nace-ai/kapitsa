@@ -30,6 +30,7 @@ struct FakeStage : Remote {
   std::vector<int> asked;
   int cap = 0, step = 256;
   bool fail_next = false, gone = false;
+  bool model_files_match(const std::string&) const override { return true; }
   bool pass(const Pass&, const Rows&) override { return true; }
   int new_seq(int) override { return 0; }
   int grow(int, int need) override {

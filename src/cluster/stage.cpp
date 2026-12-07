@@ -1,5 +1,6 @@
 // A stage of a split model (src/cluster/pipe.h): `kapitsa stage`'s server.
 #include "cluster/pipe.h"
+#include "cluster/model_identity.h"
 #include "cluster/wire.h"
 #include "model/qwen4_exp.h"
 #include "util/log.h"
@@ -74,7 +75,7 @@ bool load_share(Share& sh, const StageOptions& o, int lo, int hi, std::string* w
 
 // One head's session: its handshake (a query, answered and done; or the ring's, with the layers to hold), then its
 // messages until it leaves
-void serve_head(Share& sh, const std::string& digest, int up, const std::string& peer, const StageOptions& o) {
+void serve_head(Share& sh, const ModelIdentity& identity, int up, const std::string& peer, const StageOptions& o) {
   Header h;
   std::string body;
   if (!readable(up, 10000) || !read_all(up, &h, sizeof h) || h.magic != kMagic || h.op != kHello ||
@@ -82,19 +83,24 @@ void serve_head(Share& sh, const std::string& digest, int up, const std::string&
     return;
   json hello = json::parse(body, nullptr, false);
   if (!hello.is_object()) return;
-  const Qwen35Config c = Qwen35::read_config(o.model_dir);
-  const json root = json::parse(std::ifstream(o.model_dir + "/config.json"), nullptr, false);
-  const json tc = root.is_object() && root.contains("text_config") ? root["text_config"] : root;
-  const size_t hc = size_t(tc.is_object() ? tc.value("hc_count", 4) : 4);
-  const size_t xb = hc * c.hidden * 4, yb = size_t(c.hidden) * 4, ib = hc * 4;
   const std::string head = hello.value("head", peer);
+  const std::string changed = o.name + ": split model files changed; restart this stage";
+  size_t xb = 0, yb = 0, ib = 0;
   std::string err;
   if (h.flags & kFail) err = "-";  // an earlier stage refused: passed on as it is
-  else if (hello.value("proto", 0) != kPipeProto) err = o.name + ": another version of Kapitsa (update both Macs)";
-  else if (hello.value("digest", std::string()) != digest)
+  else if (hello["proto"] != kPipeProto) err = o.name + ": another version of Kapitsa (update both Macs)";
+  else if (!identity.unchanged(o.model_dir)) err = changed;
+  else if (hello["digest"] != identity.digest())
     err = o.name + ": its model files differ from the head's (the same model and variant on both Macs)";
-  else if (hello.value("row_bytes", std::vector<size_t>{}) != std::vector<size_t>{xb, yb, ib})
-    err = o.name + ": the rows' shapes differ";
+  else {
+    const Qwen35Config c = Qwen35::read_config(o.model_dir);
+    const json root = json::parse(std::ifstream(o.model_dir + "/config.json"), nullptr, false);
+    const json tc = root.is_object() && root.contains("text_config") ? root["text_config"] : root;
+    const size_t hc = size_t(tc.is_object() ? tc.value("hc_count", 4) : 4);
+    xb = hc * c.hidden * 4, yb = size_t(c.hidden) * 4, ib = hc * 4;
+    if (!identity.unchanged(o.model_dir)) err = changed;
+    else if (hello["row_bytes"] != json::array({xb, yb, ib})) err = o.name + ": the rows' shapes differ";
+  }
   if (hello.value("query", false)) {  // what this stage is, on this connection, then done
     json info = {{"name", o.name}, {"mem", o.mem}, {"gbs", o.gbs}, {"rows", o.chunk}, {"fixed", o.lo >= 0}};
     if (o.lo >= 0) info["lo"] = o.lo, info["hi"] = o.hi;
@@ -127,7 +133,7 @@ void serve_head(Share& sh, const std::string& digest, int up, const std::string&
     else if (again)
       err = o.name + " " + kStageStartsAgain + " layers " + std::to_string(lo + 1) + "-" + std::to_string(hi) +
             " (it held " + std::to_string(sh.lo + 1) + "-" + std::to_string(sh.hi) + ")";
-    else load_share(sh, o, lo, hi, &err);
+    else if (load_share(sh, o, lo, hi, &err) && !identity.unchanged(o.model_dir)) err = changed;
   }
   // where this stage's messages go: the next stage, else the head (its return port, or back the way they came)
   int down = up;
@@ -274,13 +280,18 @@ void serve_head(Share& sh, const std::string& digest, int up, const std::string&
 
 void run_stage(const StageOptions& o) {
   std::string why;
+  if (o.status) o.status("hashing model files in " + o.model_dir);
+  const auto identity = ModelIdentity::read(o.model_dir, &why);
+  if (!identity) fatal("kapitsa stage: %s", why.c_str());
   Share sh;
   if (o.lo >= 0 && !load_share(sh, o, o.lo, o.hi, &why)) fatal("kapitsa stage: %s", why.c_str());
+  if (!identity->unchanged(o.model_dir)) fatal("kapitsa stage: split model files changed at startup");
   const int lfd = listen_on(o.host, o.port, &why);
   if (lfd < 0) fatal("kapitsa stage: %s", why.c_str());
-  const std::string digest = model_digest(o.model_dir);
+  const int port = bound_port(lfd);
+  if (o.listening) o.listening(port);
   if (o.status)
-    o.status("listening on port " + std::to_string(o.port) +
+    o.status("listening on port " + std::to_string(port) +
              (o.lo >= 0 ? "" : "; the head that connects says which layers to load"));
   for (;;) {
     sockaddr_storage a{};
@@ -288,7 +299,7 @@ void run_stage(const StageOptions& o) {
     const int up = accept(lfd, reinterpret_cast<sockaddr*>(&a), &len);
     if (up < 0) continue;
     tune(up);
-    serve_head(sh, digest, up, peer_addr(a), o);
+    serve_head(sh, *identity, up, peer_addr(a), o);
     close(up);
   }
 }

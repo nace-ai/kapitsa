@@ -929,9 +929,10 @@ static int serve_routed(std::shared_ptr<cluster::Browser> browser, const cluster
                         const std::string& host, int port, const std::string& api_key, const std::string& timing,
                         bool visible, bool tui, const std::string& log_path, size_t budget,
                         const PairStage* stage = nullptr) {
-  int stage_port = 0;
+  auto listening_stage = std::make_shared<std::atomic<int>>(0);
   const std::string head_id = stage ? stage->head_id : "";
   if (stage) {
+    int stage_port = 0;
     for (int p = cluster::kStagePort; p < cluster::kStagePort + 32 && !stage_port; ++p)
       if (port_problem("0.0.0.0", p).empty()) stage_port = p;
     if (!stage_port) return fail("No free port for this Mac's stage (9330-9361).");
@@ -942,18 +943,19 @@ static int serve_routed(std::shared_ptr<cluster::Browser> browser, const cluster
     so.mem = stage->mem;
     so.gbs = stage->gbs;
     so.chunk = stage->chunk;
+    so.listening = [listening_stage](int p) { listening_stage->store(p); };
     so.status = [](const std::string& s) { logi("stage: %s", s.c_str()); };
     so.fresh = [] { restart_server(); };  // other layers: loaded in a fresh process (it pairs again at its start)
     std::thread([so] { cluster::run_stage(so); }).detach();
   }
   auto router = std::make_shared<Router>(browser, key, head_id);
   router->peer();
-  auto info = server_info(port, budget, [router, route, key, stage_port, head_id](cluster::MacInfo& m) {
+  auto info = server_info(port, budget, [router, route, key, listening_stage, head_id](cluster::MacInfo& m) {
     const auto p = router->peer();
     m.model = key;
     m.routes_to = p ? p->name : route.name;
     m.tok_s = p ? p->tok_s : 0;
-    m.stage_port = stage_port, m.stage_of = head_id;
+    m.stage_port = listening_stage->load(), m.stage_of = head_id;
   });
   httplib::Server srv;
   srv.set_payload_max_length(256u << 20);

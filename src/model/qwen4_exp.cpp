@@ -207,7 +207,9 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, int prefill_chunk, size_t mem_budget,
   // arm of the eligibility (a complete store) is answered at runtime, after init_store sizes the store
   // (prefill_group(), q20::group_chunks); the slot allocation waits for the same answer (alloc4_group).
   prefill_group_ = remote_ || lo_ != 0 ? 1 : prefill_group_env();
+  if (remote_ && !remote_->model_files_match(dir)) fatal("Split model files changed before load: %s", dir.c_str());
   load(dir);
+  if (remote_ && !remote_->model_files_match(dir)) fatal("Split model files changed during load: %s", dir.c_str());
 }
 
 std::unique_ptr<Qwen35> load_qwen(const std::string& dir, int prefill_chunk, bool allow_noncausal) {

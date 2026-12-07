@@ -17,7 +17,7 @@ struct Entry {
   dev_t dev;
   ino_t ino;
   off_t size;
-  timespec mtime;
+  timespec mtime, ctime;
   std::shared_ptr<const nlohmann::json> value;
 };
 
@@ -40,7 +40,8 @@ std::shared_ptr<const nlohmann::json> json_file(const std::string& path) {
   }
   auto same = [&](const Entry& e) {
     return e.path == path && e.dev == st.st_dev && e.ino == st.st_ino && e.size == st.st_size &&
-           e.mtime.tv_sec == st.st_mtimespec.tv_sec && e.mtime.tv_nsec == st.st_mtimespec.tv_nsec;
+           e.mtime.tv_sec == st.st_mtimespec.tv_sec && e.mtime.tv_nsec == st.st_mtimespec.tv_nsec &&
+           e.ctime.tv_sec == st.st_ctimespec.tv_sec && e.ctime.tv_nsec == st.st_ctimespec.tv_nsec;
   };
   {
     std::lock_guard<std::mutex> lk(mu);
@@ -63,7 +64,7 @@ std::shared_ptr<const nlohmann::json> json_file(const std::string& path) {
   auto value = std::make_shared<const nlohmann::json>(std::move(j));
   std::lock_guard<std::mutex> lk(mu);
   cache.remove_if([&](const Entry& e) { return e.path == path; });
-  cache.push_front(Entry{path, st.st_dev, st.st_ino, st.st_size, st.st_mtimespec, value});
+  cache.push_front(Entry{path, st.st_dev, st.st_ino, st.st_size, st.st_mtimespec, st.st_ctimespec, value});
   if (cache.size() > kKeep) cache.pop_back();
   return value;
 }
