@@ -938,7 +938,6 @@ static int serve_routed(std::shared_ptr<cluster::Browser> browser, const cluster
       if (port_problem("0.0.0.0", p).empty()) stage_port = p;
     if (!stage_port) return fail("No free port for this Mac's stage (9330-9361).");
     cluster::StageOptions so;
-    so.model_dir = stage->model_dir;
     so.port = stage_port;
     so.name = cluster::this_mac().name;
     so.mem = stage->mem;
@@ -947,7 +946,10 @@ static int serve_routed(std::shared_ptr<cluster::Browser> browser, const cluster
     so.listening = [listening_stage](int p) { listening_stage->store(p); };
     so.status = [](const std::string& s) { logi("stage: %s", s.c_str()); };
     so.fresh = [] { restart_server(); };  // other layers: loaded in a fresh process (it pairs again at its start)
-    std::thread([so] { cluster::run_stage(so); }).detach();
+    std::thread([so = std::move(so), model = stage->model]() mutable {
+      so.model_dir = model->dir;
+      cluster::run_stage(so);
+    }).detach();
   }
   auto router = std::make_shared<Router>(browser, key, head_id);
   router->peer();
@@ -1077,11 +1079,15 @@ int ni::server::run_service(Options o) {
   int context_req = o.context;  // 0 none (default_context), kContextMax, or tokens
   std::string host = o.host, api_key = o.api_key, model = o.model;  // host "": every address, 127.0.0.1 with --private
   const std::vector<std::string> split = o.split;  // the stages' addresses, in the order of their layers
+  const bool declared_model = !model.empty();
   const int port = o.port;
   const double idle_unload_min = o.idle_unload_min;  // -1 auto (10 min idle and macOS short of memory), 0 off, else minutes
   const bool verbose = o.verbose, yes = o.yes, allow_switch = o.allow_switch, priv = o.priv, engine_splash = o.engine_splash,
              check_only = o.check_only;
   bool local = o.local;
+  // Without an API key or explicit host, --allow-switch keeps the server on this Mac.
+  const bool switch_here = allow_switch && api_key.empty() && host.empty() && !priv;
+  if (host.empty()) host = priv || switch_here ? "127.0.0.1" : "0.0.0.0";
   const std::string splash_kflash = o.splash_kflash;  // splash::pick_engine
   std::string splash_found_binary;  // the stock engine given or found, which the next run starts from (splash.json)
   const std::string timing = o.timing;  // what the request log and the chat page show of the time before the first token
@@ -1089,8 +1095,7 @@ int ni::server::run_service(Options o) {
   for (const std::string& peer : o.peers) cluster::add_peer(peer);  // where Bonjour does not reach
   ui::set_timing(timing);
   const char* help = "kapitsa serve --help";
-  // Splash's engine: the model runs in its child, so nothing below plans this Mac's memory for it, picks, downloads or
-  // routes a model: the folder given is the model, served here and nowhere else
+  // Splash's engine runs its own model in the child. Kapitsa neither plans its memory nor routes it.
   if (engine_splash) {  // (parse_options refused --model, --split and --allow-switch with it)
     // not given: where Splash installs them (src/splash/discover.h), else an error that says what is missing
     const char* home = getenv("HOME");
@@ -1116,15 +1121,32 @@ int ni::server::run_service(Options o) {
       if (!f.ok()) usage_error(f.error, help);
       opt.splash_binary = f.path;
     }
-    struct stat st;  // a folder is used as given; anything else is a name (which may hold a '/': a source such as org/Model:Q2_0)
-    if (stat(splash_model.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-      splash::Found f = splash::find_model(home ? home : "", splash_model, last.model);  // empty: the only one, the last run's, else the most recently resolved; else a name
-      if (!f.ok()) usage_error(f.error, help);
-      if (!f.note.empty()) fprintf(stderr, "kapitsa: %s\n", f.note.c_str());
-      splash_model = f.path;
-    }
+    struct stat st;  // a folder is used as given; only a named complete Hub install can refresh
     try {
-      opt.splash_model = std::make_shared<const hub::OpenedModel>(hub::open_for_load(splash_model));
+      if (stat(splash_model.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        hub::ModelRef candidate;
+        try {
+          if (!splash_model.empty()) candidate = hub::resolve(splash_model);
+        } catch (const hub::Error&) {
+          // Splash has its own names, e.g. org/Model:Q2_0.
+        }
+        if (candidate.kind == hub::ModelRef::kRepo && candidate.revision.empty() && hub::is_current(candidate)) {
+          if (const std::string why = port_problem(host, port); !why.empty()) return fail(why);
+          hub::PullOptions po;
+          po.refresh = hub::Refresh::Serve;
+          opt.splash_model = std::make_shared<const hub::OpenedModel>(hub::open_for_load(candidate, po));
+          splash_model = candidate.dir;
+        } else {
+          splash::Found f = splash::find_model(home ? home : "", splash_model, last.model);
+          if (!f.ok()) usage_error(f.error, help);
+          if (!f.note.empty()) fprintf(stderr, "kapitsa: %s\n", f.note.c_str());
+          splash_model = f.path;
+        }
+      }
+      if (!opt.splash_model)
+        opt.splash_model = std::make_shared<const hub::OpenedModel>(hub::open_for_load(splash_model));
+    } catch (const hub::Stopped& e) {
+      return stopped(e);
     } catch (const hub::Error& e) {
       return fail(e.what());
     }
@@ -1158,12 +1180,7 @@ int ni::server::run_service(Options o) {
     if (!opt.loop_kv.empty()) parse_loop_kv(opt.loop_kv, &kv);
     Dory::set_serving(opt.loops, kv);
   }
-  // on the network by default (several Macs, docs/usage.md): visible to Kapitsa on the other Macs, with no password,
-  // and sending its requests to one that runs the model whole when this Mac would not. --private (or a loopback --host,
-  // as scripts give it) keeps the server to this Mac; --local keeps the model here. --allow-switch lets any client
-  // load models, so without --api-key it keeps the server to this Mac as well (a network --host then needs the key).
-  const bool switch_here = allow_switch && api_key.empty() && host.empty() && !priv;
-  if (host.empty()) host = priv || switch_here ? "127.0.0.1" : "0.0.0.0";
+  // --private and a loopback address disable discovery; --local allows discovery without routing or pairing.
   const bool loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
   const bool visible = !priv && !loopback, may_route = visible && !local;
   const bool tui = term::fancy();  // a terminal: the styled screen, the engine's log in a file
@@ -1288,8 +1305,19 @@ int ni::server::run_service(Options o) {
   // several Macs: one that would not hold the model whole sends its requests to a Mac on the network that runs it whole
   // (route.h), before anything downloads or loads here; NI_CLUSTER_ROUTE=1 does whenever one serves it (tests: two
   // servers on one Mac)
+  std::optional<hub::OpenedModel> routing_model;
+  if (may_route && split.empty()) {
+    try {
+      std::error_code ec;
+      if (std::filesystem::is_directory(ref.dir, ec)) routing_model.emplace(hub::open_for_load(ref.dir));
+    } catch (const hub::Error& e) {
+      return fail(e.what());
+    }
+  }
+  hub::ModelRef routing_ref = ref;
+  if (routing_model) routing_ref.dir = routing_model->dir;
   std::optional<cluster::MacInfo> route;
-  if (may_route && split.empty() && (env_on("NI_CLUSTER_ROUTE") || !runs_whole_here(ref, opt, budget))) {
+  if (may_route && split.empty() && (env_on("NI_CLUSTER_ROUTE") || !runs_whole_here(routing_ref, opt, budget))) {
     if (!browser) browser = std::make_shared<cluster::Browser>();
     std::unique_ptr<term::Spinner> sp;
     if (tui) sp = std::make_unique<term::Spinner>("Looking for a Mac on this network that runs " +
@@ -1302,7 +1330,7 @@ int ni::server::run_service(Options o) {
   // (rather than only sending its requests there), or of one that runs it alone and started first (and sends its own
   // requests there), when they all hold it in memory between them
   const bool pairing = may_route && split.empty() && (!route || cluster::splits(browser->peers(), *route)) &&
-                       pairs_for(ref, opt, budget);
+                       pairs_for(routing_ref, opt, budget);
   const std::string not_with = alone_from();
   const int stage_chunk = opt.prefill_chunk > 0 ? opt.prefill_chunk : 2048;
   std::optional<cluster::MacInfo> pair_head;
@@ -1317,8 +1345,9 @@ int ni::server::run_service(Options o) {
     cluster::MacInfo me;  // this server, about to start
     me.model = model_key(ref), me.since = double(time(nullptr));
     const std::vector<cluster::MacInfo> group = cluster::join_group(peers, me);
-    if (!group.empty() && group_fits(hub::plan_dir(ref), group, budget, stage_chunk)) pair_head = group[0], route.reset();
+    if (!group.empty() && group_fits(hub::plan_dir(routing_ref), group, budget, stage_chunk)) pair_head = group[0], route.reset();
   }
+  routing_model.reset();  // a local start may refresh this slot before it takes the serving lease
   const std::string nobody = !browser ? ""
                              : browser->error().empty()
                                  ? " No Mac on this network runs it whole either (kapitsa cluster lists them)."
@@ -1363,12 +1392,6 @@ int ni::server::run_service(Options o) {
     fprintf(stderr, "%s on this Mac (%.0f GB): %s, the smallest of its variants (the default, %s, does not fit; this "
             "one starts, with less room for a conversation). --model %s:<variant> picks another.\n", model.c_str(),
             ram_gb(), ref.name.c_str(), ref.model->default_variant.c_str(), hub::short_name(*ref.model).c_str());
-  if (!route && ref.kind == hub::ModelRef::kLocal) {
-    struct stat st;
-    if (stat((ref.dir + "/config.json").c_str(), &st) != 0)
-      return fail(ref.dir + " has no config.json. --model takes a model folder (config.json, *.safetensors, "
-                  "tokenizer.json), a model name (kapitsa --help) or a Hugging Face repo.", 2);
-  }
   if (chosen && !engine_splash) ui::remember(ref);  // (a Splash folder is not a Kapitsa pick)
   // fail now, not after loading the model, when the port is taken
   if (const std::string why = port_problem(host, port); !why.empty()) return fail(why);
@@ -1379,21 +1402,36 @@ int ni::server::run_service(Options o) {
   }
   if (route && stop_when_routed()) return stop_asked();
   if (route) return serve_routed(browser, *route, model_key(ref), host, port, api_key, timing, visible, tui, log_path, budget);
-  if (pair_head) {  // the stage of its split: the model's files here too, the layers it gives loaded when it does
+  if (g_stop_requested) return stop_asked();
+  if (engine_splash) {
+    opt.model_dir = opt.splash_model->dir;
+  } else {
     try {
       hub::PullOptions po;
-      if (ui::can_prompt(yes)) po.make_room = ui::make_room;
-      if (g_stop_requested) return stop_asked();
-      opt.model_dir = hub::ensure(ref, po);
+      if (ui::can_prompt(yes)) po.make_room = ui::make_room;  // out of disk space: which models to delete, asked
+      if (declared_model && ref.kind == hub::ModelRef::kRepo) {
+        po.refresh = hub::Refresh::Serve;
+        po.reject_staged = unsupported_model;
+      }
+      opt.opened_model = std::make_shared<const hub::OpenedModel>(hub::open_for_load(ref, po));
+      opt.model_dir = opt.opened_model->dir;
     } catch (const hub::Stopped& e) {
-      if (g_stop_requested) return stop_asked();
+      if (g_stop_requested) return stop_asked();  // POST /stop during the download: a stop, status 0
       return stopped(e);
     } catch (const hub::Error& e) {
       return fail(e.what());
     }
+  }
+  if (ref.kind == hub::ModelRef::kLocal) {
+    struct stat st;
+    if (stat((opt.model_dir + "/config.json").c_str(), &st) != 0)
+      return fail(ref.dir + " has no config.json. --model takes a model folder (config.json, *.safetensors, "
+                  "tokenizer.json), a model name (kapitsa --help) or a Hugging Face repo.", 2);
+  }
+  if (pair_head) {  // the stage of its split: the model's files here too, the layers it gives loaded when it does
     if (stop_when_routed()) return stop_asked();
     PairStage st;
-    st.model_dir = opt.model_dir, st.head_id = pair_head->id, st.mem = double(budget);
+    st.model = opt.opened_model, st.head_id = pair_head->id, st.mem = double(budget);
     st.gbs = bandwidth_gbs(Gpu::get().name(), Gpu::get().core_count());
     st.chunk = prefill_chunk_room(stage_chunk);
     return serve_routed(browser, *pair_head, model_key(ref), host, port, api_key, timing, visible, tui, log_path, budget,
@@ -1401,17 +1439,6 @@ int ni::server::run_service(Options o) {
   }
   if ((tui || pairing) && visible && !browser) browser = std::make_shared<cluster::Browser>();  // the ready card; pairs
   if (!tui && !pairing) browser.reset();
-  try {
-    hub::PullOptions po;
-    if (ui::can_prompt(yes)) po.make_room = ui::make_room;  // out of disk space: which models to delete, asked
-    if (g_stop_requested) return stop_asked();
-    opt.model_dir = hub::ensure(ref, po);
-  } catch (const hub::Stopped& e) {
-    if (g_stop_requested) return stop_asked();  // POST /stop during the download: a stop, status 0
-    return stopped(e);
-  } catch (const hub::Error& e) {
-    return fail(e.what());
-  }
   if (!engine_splash)
     if (const std::string why = unsupported_model(opt.model_dir); !why.empty()) return fail(why, 2);
   // --split: the stages hold the layers after this Mac's (src/cluster/pipe.h); every plan of the model and the engine's
@@ -1525,6 +1552,7 @@ int ni::server::run_service(Options o) {
     return fail(e.what());
   }
   set_load_stop_action(nullptr);  // (a later load, a switch, is the stop thread's: it saves first)
+  opt.opened_model.reset();  // the manager owns the native lease now, and releases it on a switch
   if (!engine_splash && idle_unload_min != 0)
     model_mgr->set_idle_unload(idle_unload_min < 0 ? idle_unload_auto_s() : int(idle_unload_min * 60 + 0.5), idle_unload_min < 0,
                                [] { return split_now(); });
@@ -2302,7 +2330,9 @@ static void print_plan(const hub::ModelRef& r, bool as_json) {
 static int pull(int argc, char** argv) {
   std::vector<std::string> models;
   hub::PullOptions po;
-  bool dry = false, as_json = false;
+  bool dry = false, as_json = false, refreshed = false;
+  po.refresh = hub::Refresh::Pull;
+  po.refreshed = &refreshed;
   const char* help = "kapitsa pull --help";
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -2344,6 +2374,7 @@ static int pull(int argc, char** argv) {
       continue;
     }
     const bool had = hub::is_current(ref);
+    refreshed = false;
     try {
       hub::ensure(ref, po);
     } catch (const hub::Stopped& e) {
@@ -2352,14 +2383,14 @@ static int pull(int argc, char** argv) {
       return fail(e.what());
     }
     const std::string start = ref.model ? hub::short_name(*ref.model, *ref.variant) : ref.name;
+    const char* status = refreshed ? "was updated" : had ? "is already downloaded" : "is ready";
     if (term::fancy()) {
-      ui::ok(term::clip(term::bold(ref.name) + (had ? " is already downloaded" : " is ready") + term::dim("  " + hub::tilde(ref.dir)),
-                        term::columns() - 5),
+      ui::ok(term::clip(term::bold(ref.name) + " " + status + term::dim("  " + hub::tilde(ref.dir)), term::columns() - 5),
              true);
       ui::note("kapitsa serve --model " + start + " starts it", true);
     } else {
-      printf("%s %s in %s. Start it: kapitsa serve --model %s\n", ref.name.c_str(),
-             had ? "is already downloaded" : "is ready", hub::tilde(ref.dir).c_str(), start.c_str());
+      printf("%s %s in %s. Start it: kapitsa serve --model %s\n", ref.name.c_str(), status, hub::tilde(ref.dir).c_str(),
+             start.c_str());
     }
   }
   return 0;

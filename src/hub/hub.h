@@ -136,6 +136,8 @@ struct SpaceShort {
   uint64_t free = 0;  // bytes free beyond the spare
 };
 
+enum class Refresh { None, Pull, Serve };
+
 struct PullOptions {
   std::vector<std::string> from;  // folders to take files from that match the pinned files' checksums
   bool progress = true;           // progress line on stderr
@@ -143,6 +145,9 @@ struct PullOptions {
   // models); true when it freed space, and the check runs again
   std::function<bool(const SpaceShort&)> make_room;
   bool replace_local_edits = false;  // only an explicit pull may discard changes during a revision move
+  Refresh refresh = Refresh::None;
+  std::function<std::string(const std::string&)> reject_staged;  // optional loader check before exchange
+  bool* refreshed = nullptr;  // set when a moving unpinned revision is installed
 };
 
 // Makes sure everything the model needs is in ref.dir and returns it. A finished download (its manifest, written
@@ -225,6 +230,7 @@ struct OpenedModel {
 };
 // Resolve a folder once. A pinned slot in the model store shares its repair and rm lock until the lease closes.
 OpenedModel open_for_load(const std::string& dir);
+OpenedModel open_for_load(const ModelRef& ref, const PullOptions& opt);
 
 struct CacheRemoval {
   bool removed = false;

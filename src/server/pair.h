@@ -35,7 +35,8 @@ int pair_ram_gb(const std::string& model_dir, size_t budget, int prefill_chunk);
 
 // A server that is the stage of another's split (main.cpp's serve_routed): what its stage loads, and whose it is
 struct PairStage {
-  std::string model_dir, head_id;
+  std::shared_ptr<const hub::OpenedModel> model;
+  std::string head_id;
   double mem = 0;  // its GPU budget (bytes)
   double gbs = 0;  // its memory bandwidth (GB/s, 0 unknown)
   int chunk = 0;   // the most rows a pass may bring

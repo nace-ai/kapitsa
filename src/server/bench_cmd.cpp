@@ -726,12 +726,34 @@ int run(const Options& o) {
   } catch (const hub::Error& e) {
     return fail(e.what(), 2);
   }
+  // tests (tests/test_bench.py): measure an existing server without downloading, taking the GPU lock or waiting for quiet.
+  const char* ext_env = getenv("KAPITSA_BENCH_SERVER");
+  const int external = ext_env ? atoi(ext_env) : 0;
+  hub::OpenedModel opened;
+  try {
+    if (!external) {
+      hub::PullOptions po;
+      if (!o.json && ui::can_prompt(o.yes)) po.make_room = ui::make_room;
+      opened = hub::open_for_load(ref, po);
+    } else {
+      struct stat st;
+      if (stat(ref.dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) opened = hub::open_for_load(ref.dir);
+    }
+    if (!opened.dir.empty()) ref.dir = opened.dir;
+  } catch (const hub::Stopped& e) {
+    if (g_tui) term::status(""), ui::warning(e.what());
+    else fprintf(stderr, "\n%s\n", e.what());
+    return 130;
+  } catch (const hub::Error& e) {
+    return fail(e.what());
+  }
   if (ref.kind == hub::ModelRef::kLocal) {
     struct stat st;
     if (stat((ref.dir + "/config.json").c_str(), &st) != 0)
       return fail(ref.dir + " has no config.json. --model takes a model folder, a model name (kapitsa --help) or a Hugging Face repo.", 2);
-    if (const std::string why = unsupported_model(ref.dir); !why.empty()) return fail(why, 2);
   }
+  if (!external || ref.kind == hub::ModelRef::kLocal)
+    if (const std::string why = unsupported_model(ref.dir); !why.empty()) return fail(why, 2);
   if (const std::string why = dflash_model_problem(o.dflash, ref.model ? ref.model->name : "", ref.dir); !why.empty())
     return fail(why, 2);
   ModelInfo mi = model_info(ref);
@@ -756,34 +778,10 @@ int run(const Options& o) {
   }
   if (sha256_hex(corpus()) != kCorpusSha256)
     return fail("This build's prompt corpus is not the frozen one (bench/harness/corpus): its results would not compare.");
-  // tests (tests/test_bench.py): KAPITSA_BENCH_SERVER=<port> measures a server already listening on 127.0.0.1:<port>
-  // instead of starting one (no download, lock or quiet wait); its result is invalid, as nothing about that server is known
-  const char* ext_env = getenv("KAPITSA_BENCH_SERVER");
-  const int external = ext_env ? atoi(ext_env) : 0;
   // its process, so that its GPU work is the bench's own and not another app's, and it is not "another Kapitsa"
   const int ext_pid = external ? listening_pid(external) : 0;
   for (int p : other_kapitsas(ext_pid))
     warn_line("Another Kapitsa is running (pid " + std::to_string(p) + "): its model's memory and any requests it serves skew the numbers.");
-
-  // ---- the download, before the GPU lock (it needs no GPU)
-  try {
-    if (ref.kind != hub::ModelRef::kLocal && !external) {
-      hub::PullOptions po;
-      if (!o.json && ui::can_prompt(o.yes)) po.make_room = ui::make_room;  // out of disk space: what to delete, asked
-      ref.dir = hub::ensure(ref, po);
-    }
-  } catch (const hub::Stopped& e) {
-    if (g_tui) term::status(""), ui::warning(e.what());
-    else fprintf(stderr, "\n%s\n", e.what());
-    return 130;
-  } catch (const hub::Error& e) {
-    return fail(e.what());
-  }
-  if (!external) {  // a repo already downloaded is not checked again by the download
-    if (const std::string why = unsupported_model(ref.dir); !why.empty()) return fail(why, 2);
-    if (const std::string why = dflash_model_problem(o.dflash, ref.model ? ref.model->name : "", ref.dir); !why.empty())
-      return fail(why, 2);
-  }
 
   if (o.context) {
     const int limit = model_context_limit(ref.dir);
