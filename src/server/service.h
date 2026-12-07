@@ -27,6 +27,7 @@ struct Options {
   std::vector<std::string> split;      // the stages' host:port, in the order of their layers
   std::vector<std::string> peers;      // other Macs' servers where Bonjour does not reach
   bool engine_splash = false, check_only = false;
+  std::string splash_model;           // a Splash name or the path as given, before opening it for the engine
   std::string splash_kflash = "auto";  // auto, on or off
   bool priv = false, local = false, allow_switch = false, verbose = false, yes = false;
   nlohmann::json given = nlohmann::json::object();  // the validated JSON without api_key: the control socket's `config`

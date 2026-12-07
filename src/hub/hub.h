@@ -3,6 +3,8 @@
 // cache and folders the user names), the companions that make a model faster (MTP head, DFlash2 drafter), and
 // the MTP sidecar builder (a port of tools/mtp_sidecar.py with byte-identical output).
 #pragma once
+#include "util/fd.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -215,6 +217,13 @@ struct Installed {
   bool repair_only = false;         // an abandoned repair with no matching install
 };
 std::vector<Installed> installed(bool report_repairs = false);
+
+struct OpenedModel {
+  std::string dir;
+  Fd lease;
+};
+// Resolve a folder once. A pinned slot in the model store shares its repair and rm lock until the lease closes.
+OpenedModel open_for_load(const std::string& dir);
 
 struct CacheRemoval {
   bool removed = false;
