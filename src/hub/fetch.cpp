@@ -955,11 +955,15 @@ struct FromIndex {
   }
 };
 
-bool matches_target(const Target& t, const std::string& path, bool no_follow = false) {
-  if (t.sha256.empty() && t.blob.empty()) return false;
+bool matches_digest(const std::string& path, const std::string& sha256, const std::string& git_blob, bool no_follow) {
+  if (sha256.empty() && git_blob.empty()) return false;
   std::string sha, blob;
-  return hash_file(path, t.sha256.empty() ? nullptr : &sha, t.sha256.empty() ? &blob : nullptr, no_follow) &&
-         (t.sha256.empty() ? blob == t.blob : sha == t.sha256);
+  return hash_file(path, sha256.empty() ? nullptr : &sha, sha256.empty() ? &blob : nullptr, no_follow) &&
+         (sha256.empty() ? blob == git_blob : sha == sha256);
+}
+
+bool matches_target(const Target& t, const std::string& path, bool no_follow = false) {
+  return matches_digest(path, t.sha256, t.blob, no_follow);
 }
 
 // The path of a file with the target's content, from the Hugging Face cache or the --from folders; "" if none.
@@ -1230,7 +1234,8 @@ const RemoteFile& required_ple_table(const Listing& L, const std::string& dir) {
 // affine 3/4/5/6/8-bit with groups of 64 (4-bit also 32, 8-bit also 128), one format or mixed per module (the engine's
 // format_supported, model/qwen35.cpp); or Recursive's Flint in MLX 4- or 8-bit group 64 (its 4-bit export, 8-bit or mixed
 // 4/8-bit packs; model/flint.h, which checks each module's format at load).
-RepoCheck check_supported(HttpClient& c, HubAuth& auth, const Listing& L, const std::string& dir, bool refresh = false) {
+RepoCheck check_supported(HttpClient& c, HubAuth& auth, const Listing& L, const std::string& dir,
+                          bool refresh = false, bool keep_local_config = false) try {
   const RemoteFile* cfg = L.find("config.json");
   bool st = false;
   for (const auto& f : L.files)
@@ -1245,8 +1250,8 @@ RepoCheck check_supported(HttpClient& c, HubAuth& auth, const Listing& L, const 
                                                           : cfg->blob.empty() || git_blob_of(data) == cfg->blob);
   };
   std::string config;
-  if (refresh && (!cfg->sha256.empty() || !cfg->blob.empty())) config = read_text(dir + "/config.json");
-  if (config.empty() || !matches(config)) {
+  if (refresh && (keep_local_config || !cfg->sha256.empty() || !cfg->blob.empty())) config = read_text(dir + "/config.json");
+  if (!keep_local_config && (config.empty() || !matches(config))) {
     HttpResult r = get_retry(c, auth, L.repo, file_url(L.repo, L.commit, "config.json"));
     if (g_stop) throw Stopped("Download stopped. Run the same command again to continue where it stopped.");
     if (!r.ok()) throw Error(failure(r, L.repo, L.revision, "config.json of " + L.repo));
@@ -1294,6 +1299,8 @@ RepoCheck check_supported(HttpClient& c, HubAuth& auth, const Listing& L, const 
   for (auto& [k, v] : q.items())
     if (v.is_object()) check(v);
   return checked;
+} catch (const json::exception&) {
+  throw Error(L.repo + ": its config.json has fields with invalid types or values.");
 }
 
 bool keep_file(const std::string& p) {  // files of a generic repo worth fetching: the top level, no other formats
@@ -1328,12 +1335,20 @@ std::string sha256_file(const std::string& path) {
   return s;
 }
 
+static uint64_t installed_file_size(const json& file) {
+  return file.value("installed_size", file.at("size").get<uint64_t>());
+}
+
 bool is_complete(const std::string& dir) {
   try {
     const json m = json::parse(read_text(manifest_path(dir)));
     for (const auto& f : m.at("files")) {
+      const auto path = dir + "/" + f.at("path").get<std::string>();
       uint64_t sz;
-      if (!file_size(dir + "/" + f.at("path").get<std::string>(), sz) || sz != f.at("size").get<uint64_t>()) return false;
+      if (!file_size(path, sz)) return false;
+      if (sz != installed_file_size(f) &&
+          (sz != f.at("size").get<uint64_t>() || !matches_digest(path, f.value("sha256", ""), f.value("blob", ""), true)))
+        return false;
     }
     return true;
   } catch (...) {
@@ -1747,7 +1762,21 @@ struct PinnedRepair {
   }
 };
 
-using ManagedFiles = std::map<std::string, RemoteFile>;
+struct ManagedFile : RemoteFile {
+  uint64_t installed_size;
+};
+using ManagedFiles = std::map<std::string, ManagedFile>;
+
+bool same_upstream_bytes(const RemoteFile& old, const RemoteFile& incoming) {
+  if (old.size != incoming.size) return false;
+  if (!old.sha256.empty() && !incoming.sha256.empty()) return old.sha256 == incoming.sha256;
+  return !old.blob.empty() && !incoming.blob.empty() && old.blob == incoming.blob;
+}
+
+struct RefreshFiles {
+  std::set<std::string> removed;
+  std::map<std::string, uint64_t> retained;
+};
 
 bool safe_repo_filename(const std::string& name) {
   return !name.empty() && name != "." && name != ".." && name.find('/') == name.npos &&
@@ -1757,8 +1786,8 @@ bool safe_repo_filename(const std::string& name) {
 ManagedFiles managed_files(const json& receipt) {
   ManagedFiles managed;
   for (const auto& f : receipt.at("files")) {
-    RemoteFile file{f.at("path").get<std::string>(), f.at("size").get<uint64_t>(),
-                    f.value("sha256", ""), f.value("blob", "")};
+    ManagedFile file{{f.at("path").get<std::string>(), f.at("size").get<uint64_t>(),
+                      f.value("sha256", ""), f.value("blob", "")}, installed_file_size(f)};
     const auto name = file.path;
     if (!safe_repo_filename(name) || !managed.emplace(name, std::move(file)).second)
       throw Error("Invalid or duplicate installed filename: " + name + ".");
@@ -1772,9 +1801,15 @@ std::set<std::string> entries(const std::string& dir) {
   return names;
 }
 
+bool can_keep_local_edit(std::string name) {
+  for (auto& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return !name.ends_with(".safetensors") && !name.ends_with(".safetensors.index.json") &&
+         name != "tokenizer.json" && name != kPleMerged;
+}
+
 // Plan with exact directory entries, and let the destination filesystem detect aliasing between incoming names.
-std::set<std::string> prepare_refresh(const Listing& main, const ManagedFiles& managed,
-                                      const std::string& stage, const std::string& scratch) {
+RefreshFiles prepare_refresh(const Listing& main, const ManagedFiles& managed,
+                             const std::string& stage, const std::string& scratch, bool keep_local_edits) {
   const auto probe = scratch + "/names";
   mkdirs(probe + "/.kapitsa");
   std::set<std::string> incoming;
@@ -1785,10 +1820,10 @@ std::set<std::string> prepare_refresh(const Listing& main, const ManagedFiles& m
     incoming.insert(f.path);
   }
   const auto names = entries(stage);
-  std::set<std::string> removed;
+  RefreshFiles plan;
   for (const auto& [name, _] : managed) {
     if (incoming.contains(name)) continue;
-    removed.insert(name);
+    plan.removed.insert(name);
     if (!names.contains(name)) continue;  // never prune an alternate spelling or an unmanaged entry
     const auto path = stage + "/" + name;
     if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
@@ -1801,7 +1836,16 @@ std::set<std::string> prepare_refresh(const Listing& main, const ManagedFiles& m
         (!std::filesystem::is_regular_file(status) || !names.contains(name) || !managed.contains(name)))
       throw Error("Can't replace " + name + ": not a regular file from the installed revision. Move it aside and try again.");
   }
-  return removed;
+  if (keep_local_edits) {
+    for (const auto& f : main.files) {
+      if (!incoming.contains(f.path) || !names.contains(f.path) || !can_keep_local_edit(f.path)) continue;
+      const auto old = managed.find(f.path);
+      uint64_t size;
+      if (old != managed.end() && same_upstream_bytes(old->second, f) && file_size(stage + "/" + f.path, size))
+        plan.retained.emplace(f.path, size);
+    }
+  }
+  return plan;
 }
 
 // Fingerprint the live tree that was cloned, including untracked files. Linking the download guard changes its ctime.
@@ -1837,11 +1881,12 @@ void require_same_tree(const TreeStamp& before, const std::string& dir) {
 // Compare anything the exchange would replace or remove to the installed revision, not to the incoming listing.
 void check_replacement(HttpClient& api, HubAuth& auth, const ModelRef& ref, const json& old,
                        const ManagedFiles& managed, const std::string& stage, const ojson& files,
-                       const std::set<std::string>& removed, bool force, bool refresh) {
+                       const RefreshFiles& plan, bool force, bool refresh) {
   const auto names = entries(ref.dir);
   const auto old_commit = old.value("commit", "");
   std::optional<Listing> legacy;
   bool tried_legacy = false;
+  std::string conflicts;
   auto check = [&](const std::string& name, bool remove) {
     if (g_stop) throw Stopped("Refresh stopped. The installed copy is unchanged.");
     if (refresh && !names.contains(name)) return;  // new target, missing file, or a checked case-only rename
@@ -1886,14 +1931,18 @@ void check_replacement(HttpClient& api, HubAuth& auth, const ModelRef& ref, cons
           return;
       }
     }
-    throw Error("Can't " + action + " " + named + ": its bytes have changed or can't be verified against the installed revision.\n"
-                "Back up the file, then run kapitsa pull --force " + ref.name + " to " + action + " it.");
+    conflicts += "Can't " + action + " " + named + ": its bytes have changed or can't be verified against the installed revision.\n";
   };
-  for (const auto& name : removed) check(name, true);
-  for (const auto& f : files) check(f.at("path").get_ref<const std::string&>(), false);
+  for (const auto& name : plan.removed) check(name, true);
+  for (const auto& f : files) {
+    const auto& name = f.at("path").get_ref<const std::string&>();
+    if (!plan.retained.contains(name)) check(name, false);
+  }
+  if (!conflicts.empty())
+    throw Error(conflicts + "Back up all local edits before retrying with kapitsa pull --force " + ref.name + ".");
 }
 
-void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repair) {
+void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repair, bool cached_unpinned = false) {
   for (const auto& d : opt.from) {
     uint64_t sz;
     if (!is_dir(d) && !file_size(d, sz)) throw Error("--from " + d + ": no such folder or file.");
@@ -1906,7 +1955,7 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
   mkdirs(ref.dir);
   FolderLock lock(ref.dir);
   const bool unpinned = unpinned_ref(ref);
-  const bool complete = is_current(ref);
+  const bool complete = cached_unpinned || is_current(ref);
   if (complete && (!unpinned || opt.refresh == Refresh::None)) return;
   HubAuth auth;
   HttpClient api(30);
@@ -1946,7 +1995,7 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
   const auto tree = refresh ? snapshot_tree(ref.dir) : TreeStamp{};
   const std::string dir = replace ? repair.stage(ref) : ref.dir;
   ManagedFiles managed;
-  std::set<std::string> removed;
+  RefreshFiles plan;
   if (refresh || moved) {
     try {
       managed = managed_files(*previous);
@@ -1954,8 +2003,10 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
       throw Error("Can't read the installed manifest at " + tilde(receipt) + ".");
     }
   }
-  if (refresh) removed = prepare_refresh(main, managed, dir, repair.scratch);
-  const RepoCheck checked = ref.kind == ModelRef::kRepo ? check_supported(api, auth, main, refresh ? dir : ref.dir, refresh)
+  if (refresh) plan = prepare_refresh(main, managed, dir, repair.scratch, !opt.replace_local_edits);
+  const bool keep_config = plan.retained.contains("config.json");
+  const RepoCheck checked = ref.kind == ModelRef::kRepo ? check_supported(api, auth, main, refresh ? dir : ref.dir, refresh,
+                                                                        keep_config)
                                                       : RepoCheck{};
   std::vector<std::unique_ptr<Target>> targets;
   ojson mfiles = ojson::array(), mcomp = ojson::array();
@@ -1988,8 +2039,10 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
     ojson e{{"path", rel}, {"size", f.size}};
     if (!f.sha256.empty()) e["sha256"] = f.sha256;
     else if (!f.blob.empty()) e["blob"] = f.blob;
+    const auto retained = plan.retained.find(rel);
+    if (retained != plan.retained.end() && retained->second != f.size) e["installed_size"] = retained->second;
     mfiles.push_back(e);
-    if (checked_config) return;
+    if (checked_config || retained != plan.retained.end()) return;
     if (checked_table) ple_table = t.get();
     targets.push_back(std::move(t));
   };
@@ -2078,8 +2131,11 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
   std::vector<std::pair<std::string, Target*>> reuse;
   const std::string config_path = dir + "/config.json";
   ConfigPart config_part;
-  if (!checked.config_bytes.empty()) config_part.stage(config_path, checked.config_bytes);
-  uint64_t need = 0, total = checked.config_bytes.size(), have = total;
+  if (!keep_config && !checked.config_bytes.empty()) config_part.stage(config_path, checked.config_bytes);
+  uint64_t need = 0, total = checked.config_bytes.size();
+  for (const auto& [name, size] : plan.retained)
+    if (name != "config.json") total += size;
+  uint64_t have = total;
   int n_hf = 0, n_from = 0;
   // A manifest that is no longer current is replaced once the files match the new listing. Check existing
   // files on every incomplete pull: a failed adoption or update can leave .kapitsa/ without a manifest, so neither
@@ -2309,13 +2365,17 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
     for (std::string d = dirname_of(t->part_path); d.size() > dir.size() + 15 && rmdir(d.c_str()) == 0;) d = dirname_of(d);
   rmdir((dir + "/.kapitsa/parts").c_str());  // (fails harmlessly if something is left)
   if (replace) {
-    if (refresh || moved) check_replacement(api, auth, ref, *previous, managed, dir, mfiles, removed,
+    if (refresh || moved) check_replacement(api, auth, ref, *previous, managed, dir, mfiles, plan,
                                              opt.replace_local_edits, refresh);
     preserve_repair_metadata(ref.dir, dir);
     if (!is_complete(dir)) throw Error(ref.name + ": staged repair is incomplete; keeping the installed copy.");
     if (refresh && opt.reject_staged) {
-      const auto why = opt.reject_staged(dir);
-      if (!why.empty()) throw Error("Keeping the installed revision of " + ref.name + ": " + why);
+      try {
+        const auto why = opt.reject_staged(dir);
+        if (!why.empty()) throw Error("Keeping the installed revision of " + ref.name + ": " + why);
+      } catch (const json::exception&) {
+        throw Error(ref.name + ": the staged config.json has fields with invalid types or values.");
+      }
     }
     if (g_stop) throw Stopped("Repair stopped. The installed copy is unchanged; run the same command again to retry.");
     repair.before_swap(dir);
@@ -2333,7 +2393,7 @@ void check_repo_slot(const std::string& dir) {
   }
 }
 
-bool cached_repo(const ModelRef& ref) {
+bool cached_repo(const ModelRef& ref, bool allow_local_edits) {
   check_repo_slot(ref.dir);
   const auto path = manifest_path(ref.dir);
   const auto status = std::filesystem::symlink_status(path);
@@ -2345,8 +2405,12 @@ bool cached_repo(const ModelRef& ref) {
         m.at("revision") != "main" || !m.at("commit").is_string() || !m.at("files").is_array() || m.at("files").empty())
       throw Error("The installed manifest does not match " + ref.name + ".");
     for (const auto& [name, file] : managed_files(m)) {
+      const auto entry = ref.dir + "/" + name;
       struct stat st;
-      if (lstat((ref.dir + "/" + name).c_str(), &st) != 0 || !S_ISREG(st.st_mode) || uint64_t(st.st_size) != file.size)
+      if (lstat(entry.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+      if (allow_local_edits && can_keep_local_edit(name)) continue;
+      const auto sz = uint64_t(st.st_size);
+      if (sz != file.installed_size && (sz != file.size || !matches_digest(entry, file.sha256, file.blob, true)))
         return false;
     }
     return true;
@@ -2358,32 +2422,40 @@ bool cached_repo(const ModelRef& ref) {
 // Keep cache-only readers on the shared lease. Only pull and named serve try to move a complete revision.
 Fd ensure_unpinned(const ModelRef& ref, const PullOptions& opt, bool load) {
   if (opt.refreshed) *opt.refreshed = false;
+  const bool serve = opt.refresh == Refresh::Serve;
   if (opt.refresh == Refresh::None) {
     auto read = SlotLock::open_lock(ref.dir, GuardMode::Read);
-    if (cached_repo(ref)) return read;
+    if (cached_repo(ref, false)) return read;
   }
-  auto lock = PinLocks(ref.dir, nullptr, opt.refresh == Refresh::Serve ? GuardMode::TryWrite : GuardMode::Write);
+  auto lock = PinLocks(ref.dir, nullptr, serve ? GuardMode::TryWrite : GuardMode::Write);
   if (lock.physical.fd.get() < 0) {
     auto read = SlotLock::open_lock(ref.dir, GuardMode::Read);
-    if (cached_repo(ref)) {
+    if (cached_repo(ref, serve)) {
       if (opt.progress) fprintf(stderr, "%s is in use; keeping its installed revision.\n", ref.name.c_str());
       return read;
     }
     throw Error("Another kapitsa is using " + tilde(ref.dir) + ". Try again when it finishes.");
   }
-  const bool complete = cached_repo(ref);
+  const bool complete = cached_repo(ref, serve);
   reclaim_repairs(lock, ref.dir, nullptr);
   if (!complete || opt.refresh != Refresh::None) {
     const bool existed = is_dir(ref.dir);
     PinnedRepair repair;
     try {
-      ensure_impl(ref, opt, repair);
+      ensure_impl(ref, opt, repair, complete);
     } catch (const ListingUnavailable& e) {
       if (!complete) {
         if (!existed) remove_if_empty(ref.dir);
         throw;
       }
       fprintf(stderr, "Using the installed copy of %s (could not check for updates: %s)\n", ref.name.c_str(), e.what());
+    } catch (const Stopped&) {
+      if (!existed) remove_if_empty(ref.dir);
+      throw;
+    } catch (const Error& e) {
+      if (!existed) remove_if_empty(ref.dir);
+      if (!complete || !serve) throw;
+      fprintf(stderr, "Warning: using the installed copy of %s because refresh failed.\n%s\n", ref.name.c_str(), e.what());
     } catch (...) {
       if (!existed) remove_if_empty(ref.dir);
       throw;
@@ -2396,7 +2468,7 @@ Fd ensure_unpinned(const ModelRef& ref, const PullOptions& opt, bool load) {
   lock.physical.fd = Fd();
   auto read = SlotLock::open_lock(ref.dir, GuardMode::Read);
   if (lstat(ref.dir.c_str(), &after) != 0 || before.st_dev != after.st_dev ||
-      RepairOwner::identity(before) != RepairOwner::identity(after) || !cached_repo(ref))
+      RepairOwner::identity(before) != RepairOwner::identity(after) || !cached_repo(ref, serve))
     throw Error(tilde(ref.dir) + " changed before it could be opened. Try again.");
   return read;
 }

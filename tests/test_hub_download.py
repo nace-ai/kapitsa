@@ -828,9 +828,97 @@ def download_checks(kapitsa, check, interruptions=False):
                 assert all((model / e["rfilename"]).read_bytes() == files[e["rfilename"]]
                            for e in listing["siblings"])
                 server.requests.clear()
+                inode, receipt_inode, receipt = model.stat().st_ino, manifest.stat().st_ino, manifest.read_bytes()
                 same = pull(home)
                 check("pull: same commit checks only the listing", same.returncode == 0 and server.requests == [
                     ("/api/models/test/resume/revision/main?blobs=true", None)], same.stderr)
+                check("pull: same commit keeps the installed inode and manifest",
+                      model.stat().st_ino == inode and manifest.stat().st_ino == receipt_inode
+                      and manifest.read_bytes() == receipt, same.stderr)
+                edited_home = root / "refresh-local-edit"
+                edited_model = edited_home / "models" / "test--resume"
+                edited_manifest = edited_model / ".kapitsa" / "manifest.json"
+                installed = pull(edited_home)
+                assert installed.returncode == 0, installed.stderr
+                local = b"my longer chat template"
+                (edited_model / template).write_bytes(local)
+                note = next(e for e in listing["siblings"] if e["rfilename"] == "README.md")
+                old_note = files["README.md"]
+                try:
+                    for revision, name in [("1" * 40, b"revision one"), ("2" * 40, b"revision two")]:
+                        listing["sha"] = revision
+                        files["README.md"] = name
+                        note.update(size=len(name), blobId=blob(name))
+                        server.requests.clear()
+                        updated = pull(edited_home)
+                        check("pull: preserve an edited file upstream left unchanged at " + revision[:1],
+                              updated.returncode == 0 and (edited_model / template).read_bytes() == local
+                              and (edited_model / "README.md").read_bytes() == name
+                              and json.loads(edited_manifest.read_bytes())["commit"] == revision
+                              and not any(path.endswith("/" + template) for path, _ in server.requests),
+                              updated.stderr)
+                    server.unavailable = True
+                    try:
+                        saved = next(f for f in json.loads(edited_manifest.read_bytes())["files"]
+                                     if f["path"] == template)
+                        assert saved["installed_size"] == len(local) != saved["size"] == len(original)
+                        for state, body, complete in [("carried edit", local, True),
+                                                      ("restored upstream bytes", original, True),
+                                                      ("different bytes of upstream size", b"x" * len(original), False)]:
+                            (edited_model / template).write_bytes(body)
+                            before = snapshot(edited_model)
+                            listed = subprocess.run([kapitsa, "list", "--json"],
+                                                    env=dict(env, KAPITSA_HOME=str(edited_home)),
+                                                    capture_output=True, text=True, timeout=15)
+                            assert listed.returncode == 0, listed.stderr
+                            [entry] = json.loads(listed.stdout)
+                            server.requests.clear()
+                            offline = pull(edited_home)
+                            check("pull: offline completeness with " + state,
+                                  (offline.returncode == 0) == complete and snapshot(edited_model) == before
+                                  and len(server.requests) == 1, offline.stderr)
+                            check("list: completeness with " + state, entry["complete"] == complete, listed.stdout)
+                    finally:
+                        server.unavailable = False
+                        (edited_model / template).write_bytes(local)
+                    repaired_note = (edited_model / "README.md").read_bytes()
+                    (edited_model / "README.md").unlink()
+                    (edited_model / template).write_bytes(local + b" again")
+                    repaired = pull(edited_home)
+                    check("pull: same-revision repair keeps an edited template",
+                          repaired.returncode == 0 and (edited_model / "README.md").read_bytes() == repaired_note
+                          and (edited_model / template).read_bytes() == local + b" again", repaired.stderr)
+                    # A later upstream edit must still be compared to the original upstream digest.
+                    files[template] = published
+                    incoming = next(e for e in listing["siblings"] if e["rfilename"] == template)
+                    incoming["blobId"] = blob(published)
+                    listing["sha"] = "3" * 40
+                    kept = snapshot(edited_model)
+                    refused = pull(edited_home)
+                    check("pull: a later upstream change still conflicts with a carried edit",
+                          refused.returncode != 0 and template in refused.stderr and snapshot(edited_model) == kept,
+                          refused.stderr)
+                    (edited_model / "README.md").write_bytes(b"my local readme")
+                    files["README.md"] = b"the next upstream readme"
+                    note.update(size=len(files["README.md"]), blobId=blob(files["README.md"]))
+                    kept = snapshot(edited_model)
+                    refused = pull(edited_home)
+                    conflicts = [line for line in refused.stderr.splitlines() if "Can't replace" in line]
+                    check("pull: report both edited files without changing the installed copy",
+                          refused.returncode != 0 and len(conflicts) == 2
+                          and all(any("/" + name + ":" in line for line in conflicts) for name in (template, "README.md"))
+                          and snapshot(edited_model) == kept, refused.stderr)
+                    forced = pull(edited_home, "test/resume", "--force")
+                    check("pull: force replaces both edited files",
+                          forced.returncode == 0 and all((edited_model / name).read_bytes() == files[name]
+                                                         for name in (template, "README.md")), forced.stderr)
+                finally:
+                    listing["sha"] = "c" * 40
+                    files["README.md"] = old_note
+                    note.update(size=len(old_note), blobId=blob(old_note))
+                    files[template] = original
+                    next(e for e in listing["siblings"] if e["rfilename"] == template)["blobId"] = blob(original)
+
                 (model / "personal.txt").write_bytes(b"keep my note")
                 (model / template).chmod(0o640)
                 listing["sha"] = "d" * 40
@@ -845,6 +933,33 @@ def download_checks(kapitsa, check, interruptions=False):
                       refused.returncode != 0 and "hard-linked" in refused.stderr and "personal.txt" in refused.stderr
                       and snapshot(model) == before and linked.samefile(model / "personal.txt"), refused.stderr)
                 linked.unlink()
+                late = model / "late.txt"
+
+                def add_note(path, span):
+                    if span and path.endswith("/" + template):
+                        # Range requests arrive after the installed directory was cloned.
+                        late.write_bytes(b"written while downloading")
+
+                server.observe = add_note
+                try:
+                    refused = pull(home)
+                finally:
+                    server.observe = None
+                check("pull: refuse to swap out a file created during refresh",
+                      refused.returncode != 0 and "changed during refresh" in refused.stderr
+                      and snapshot(model) == dict(before, **{"late.txt": b"written while downloading"}),
+                      refused.stderr)
+                if late.exists():
+                    late.unlink()
+
+                # The next listing otherwise offers a valid config and weights.
+                offered = listing["siblings"]
+                listing["siblings"] = [e for e in offered if e["rfilename"] != "tokenizer.json"]
+                missing_tokenizer = pull(home)
+                check("pull: refuse an incoming revision without tokenizer.json",
+                      missing_tokenizer.returncode != 0 and "tokenizer.json" in missing_tokenizer.stderr
+                      and snapshot(model) == before, missing_tokenizer.stderr)
+                listing["siblings"] = offered
                 server.requests.clear()
                 updated = pull(home)
                 latest = json.loads(manifest.read_bytes())["commit"]
@@ -1010,11 +1125,14 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
     files.clear()
     tokenizer = here / "fixtures" / "splash_model" / "tokenizer"
     files.update({p.name: p.read_bytes() for p in tokenizer.iterdir() if p.is_file()})
+    files["model.safetensors.index.json"] = b'{"weight_map":{"weight":"model.safetensors"}}'
+    files["ngram_table.bin"] = b"n-gram table"
+    original_template = files["chat_template.jinja"]
 
-    def offer(commit, causal):
+    def offer(commit, causal, *, weights=None):
         files["config.json"] = json.dumps({"model_type": "qwen3_5", "linear_num_value_heads": 1,
                                            "num_hidden_layers": 1, "causal": causal}).encode()
-        files["model.safetensors"] = commit.encode()
+        files["model.safetensors"] = commit.encode() if weights is None else weights
         listing.update(sha=commit, siblings=[{"rfilename": name, "size": len(data), "blobId": blob(data)}
                                              for name, data in files.items()])
         server.requests.clear()
@@ -1025,10 +1143,12 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
             return str(s.getsockname()[1])
 
     # Native serve reads config.json but exits before loading weights in either revision.
+    def native_args():
+        return [kapitsa, "serve", "--private", "--port", port(), "--mem-budget", "1",
+                "--model", "test/resume", "--context", "max"]
+
     def native():
-        return subprocess.run([kapitsa, "serve", "--private", "--port", port(), "--mem-budget", "1",
-                               "--model", "test/resume", "--context", "max"],
-                              env=env, capture_output=True, text=True, timeout=15)
+        return subprocess.run(native_args(), env=env, capture_output=True, text=True, timeout=15)
 
     old, new = "1" * 40, "2" * 40
     offer(old, causal=False)
@@ -1085,10 +1205,57 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
 
     before = snapshot(model)
     inode = model.stat().st_ino
-    offer(old, causal=False)
+    offer("3" * 40, causal=True)
+    waiting_for_weights = threading.Event()
+    release_response = threading.Event()
+
+    def hold_weights(path, span):
+        if span and path.endswith("/model.safetensors"):
+            waiting_for_weights.set()
+            release_response.wait(10)
+
+    server.observe = hold_weights
+    try:
+        with subprocess.Popen(native_args(), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as process:
+            try:
+                assert waiting_for_weights.wait(10), "native serve did not start the refresh download"
+                process.terminate()
+            finally:
+                release_response.set()
+                try:
+                    _, stderr = process.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
+        check("serve: SIGTERM during refresh stops rather than opening the installed copy",
+              process.returncode == 130 and "Download stopped" in stderr
+              and "using the installed copy" not in stderr.lower() and "does not state the context" not in stderr
+              and snapshot(model) == before and model.stat().st_ino == inode
+              and not list(model.parent.glob(".kapitsa-pin-repair.*")), stderr)
+    finally:
+        server.observe = None
+
+    # An incompatible candidate must not stop startup on the installed config.
+    for flag, reason in [(False, "noncausal (bidirectional)"), ("false", "config.json")]:
+        offer(old, causal=flag)
+        refused = native()
+        check("serve: warn and use the installed config when incoming causal is " + repr(flag),
+              refused.returncode == 2 and "Warning: using the installed copy" in refused.stderr
+              and reason in refused.stderr and "does not state the context" in refused.stderr
+              and snapshot(model) == before and model.stat().st_ino == inode, refused.stderr)
+
+    # Pull must still refuse this conflict. Serve should reach the old config's CPU-only exit.
+    weight = model / "model.safetensors"
+    weight.write_bytes(b"x" * weight.stat().st_size)
+    before = snapshot(model)
+    offer("3" * 40, causal=True)
     refused = native()
-    check("serve: incompatible incoming config leaves the installed generation intact",
-          refused.returncode != 0 and "noncausal (bidirectional)" in refused.stderr
+    check("serve: warn and open the installed copy on a local edit conflict",
+          refused.returncode == 2 and "Warning: using the installed copy" in refused.stderr
+          and "Can't replace" in refused.stderr and "model.safetensors" in refused.stderr
+          and "does not state the context" in refused.stderr
           and snapshot(model) == before and model.stat().st_ino == inode, refused.stderr)
     server.requests.clear()
     with socket.socket() as busy:
@@ -1100,6 +1267,63 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
           refused.returncode == 1 and "already in use" in refused.stderr and not server.requests
           and snapshot(model) == before,
           f"exit={refused.returncode}, Hub={server.requests!r}\n{refused.stderr}")
+
+    # Start again from unedited weights, then edit a template without a recorded installed_size.
+    weight.write_bytes(new.encode())
+    template = model / "chat_template.jinja"
+    template.write_bytes(template.read_bytes() + b"\n{# Local customization #}\n")
+    before = snapshot(model)
+    files["chat_template.jinja"] += b"\n{# Upstream customization #}\n"
+    offer("3" * 40, causal=True)
+    refused = native()
+    check("serve: warn and use the installed copy on a longer template conflict",
+          refused.returncode == 2 and "Warning: using the installed copy" in refused.stderr
+          and "Can't replace" in refused.stderr and "chat_template.jinja" in refused.stderr
+          and "does not state the context" in refused.stderr
+          and snapshot(model) == before and model.stat().st_ino == inode, refused.stderr)
+
+    server.unavailable = True
+    try:
+        offline = native()
+        check("serve: use the installed copy offline with a longer local template",
+              offline.returncode == 2 and "could not check for updates" in offline.stderr
+              and "does not state the context" in offline.stderr and snapshot(model) == before, offline.stderr)
+        weight.write_bytes(b"short")
+        incomplete = native()
+        check("serve: don't fall back to a truncated weight file offline",
+              incomplete.returncode == 1 and "was not found on Hugging Face" in incomplete.stderr
+              and "Using the installed copy" not in incomplete.stderr, incomplete.stderr)
+    finally:
+        weight.write_bytes(new.encode())
+        server.unavailable = False
+
+    template.write_bytes(original_template)
+    offer("3" * 40, causal=True, weights=new.encode())
+    protected = ("tokenizer.json", "model.safetensors", "model.safetensors.index.json", "ngram_table.bin")
+    for name in protected:
+        path = model / name
+        assert path.read_bytes() == files[name]
+        path.write_bytes(files[name] + b"\n")
+    before = snapshot(model)
+    refused = pull(home)
+    for name in protected:
+        check("pull: refuse to carry a local edit to unchanged upstream " + name,
+              refused.returncode != 0 and any("Can't replace " in line and f"/{name}:" in line
+                                               for line in refused.stderr.splitlines())
+              and snapshot(model) == before and model.stat().st_ino == inode, refused.stderr)
+
+    for name in protected[1:]:
+        (model / name).write_bytes(files[name])
+    before = snapshot(model)
+    server.unavailable = True
+    try:
+        incomplete = native()
+        check("serve: don't treat a size-changing tokenizer edit as a complete offline install",
+              incomplete.returncode == 1 and "was not found on Hugging Face" in incomplete.stderr
+              and "using the installed copy" not in incomplete.stderr.lower() and snapshot(model) == before,
+              incomplete.stderr)
+    finally:
+        server.unavailable = False
 
 
 def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
@@ -1125,6 +1349,20 @@ def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
             {"rfilename": name, "size": len(data), **({} if name in hashless else {"blobId": blob(data)})}
             for name, data in files.items()])
         server.requests.clear()
+
+    home = root / "ple-edited-config"
+    model = home / "models" / "test--resume"
+    tables = {table: b"original table"}
+    offer("edited-ple-before", "disabled", tables)
+    installed = pull(home)
+    assert installed.returncode == 0, installed.stderr
+    (model / "config.json").write_text(json.dumps(configs["enabled"]))
+    (model / table).write_bytes(b"")
+    before = snapshot(model)
+    offer("edited-ple-after", "disabled", tables)
+    refused = pull(home)
+    check("PLE: retained config cannot publish a truncated required table",
+          refused.returncode != 0 and table in refused.stderr and snapshot(model) == before, refused.stderr)
 
     for i, (label, tables, hashless) in enumerate([
         ("missing", {}, ()),
