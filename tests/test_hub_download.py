@@ -859,13 +859,25 @@ def download_checks(kapitsa, check, interruptions=False):
                               updated.stderr)
                     server.unavailable = True
                     try:
-                        for state, body in [("carried edit", local), ("restored upstream bytes", original)]:
+                        saved = next(f for f in json.loads(edited_manifest.read_bytes())["files"]
+                                     if f["path"] == template)
+                        assert saved["installed_size"] == len(local) != saved["size"] == len(original)
+                        for state, body, complete in [("carried edit", local, True),
+                                                      ("restored upstream bytes", original, True),
+                                                      ("different bytes of upstream size", b"x" * len(original), False)]:
                             (edited_model / template).write_bytes(body)
+                            before = snapshot(edited_model)
+                            listed = subprocess.run([kapitsa, "list", "--json"],
+                                                    env=dict(env, KAPITSA_HOME=str(edited_home)),
+                                                    capture_output=True, text=True, timeout=15)
+                            assert listed.returncode == 0, listed.stderr
+                            [entry] = json.loads(listed.stdout)
                             server.requests.clear()
                             offline = pull(edited_home)
-                            check("pull: offline reuse with " + state,
-                                  offline.returncode == 0 and (edited_model / template).read_bytes() == body
+                            check("pull: offline completeness with " + state,
+                                  (offline.returncode == 0) == complete and snapshot(edited_model) == before
                                   and len(server.requests) == 1, offline.stderr)
+                            check("list: completeness with " + state, entry["complete"] == complete, listed.stdout)
                     finally:
                         server.unavailable = False
                         (edited_model / template).write_bytes(local)
@@ -1113,11 +1125,14 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
     files.clear()
     tokenizer = here / "fixtures" / "splash_model" / "tokenizer"
     files.update({p.name: p.read_bytes() for p in tokenizer.iterdir() if p.is_file()})
+    files["model.safetensors.index.json"] = b'{"weight_map":{"weight":"model.safetensors"}}'
+    files["ngram_table.bin"] = b"n-gram table"
+    original_template = files["chat_template.jinja"]
 
-    def offer(commit, causal):
+    def offer(commit, causal, *, weights=None):
         files["config.json"] = json.dumps({"model_type": "qwen3_5", "linear_num_value_heads": 1,
                                            "num_hidden_layers": 1, "causal": causal}).encode()
-        files["model.safetensors"] = commit.encode()
+        files["model.safetensors"] = commit.encode() if weights is None else weights
         listing.update(sha=commit, siblings=[{"rfilename": name, "size": len(data), "blobId": blob(data)}
                                              for name, data in files.items()])
         server.requests.clear()
@@ -1128,10 +1143,12 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
             return str(s.getsockname()[1])
 
     # Native serve reads config.json but exits before loading weights in either revision.
+    def native_args():
+        return [kapitsa, "serve", "--private", "--port", port(), "--mem-budget", "1",
+                "--model", "test/resume", "--context", "max"]
+
     def native():
-        return subprocess.run([kapitsa, "serve", "--private", "--port", port(), "--mem-budget", "1",
-                               "--model", "test/resume", "--context", "max"],
-                              env=env, capture_output=True, text=True, timeout=15)
+        return subprocess.run(native_args(), env=env, capture_output=True, text=True, timeout=15)
 
     old, new = "1" * 40, "2" * 40
     offer(old, causal=False)
@@ -1186,9 +1203,41 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
           and any(f"/resolve/{new}/model.safetensors" in path and span for path, span in server.requests),
           f"exit={refreshed.returncode}, Hub={server.requests!r}\n{refreshed.stderr}")
 
-    # An incompatible candidate must not stop startup on the installed config.
     before = snapshot(model)
     inode = model.stat().st_ino
+    offer("3" * 40, causal=True)
+    waiting_for_weights = threading.Event()
+    release_response = threading.Event()
+
+    def hold_weights(path, span):
+        if span and path.endswith("/model.safetensors"):
+            waiting_for_weights.set()
+            release_response.wait(10)
+
+    server.observe = hold_weights
+    try:
+        with subprocess.Popen(native_args(), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as process:
+            try:
+                assert waiting_for_weights.wait(10), "native serve did not start the refresh download"
+                process.terminate()
+            finally:
+                release_response.set()
+                try:
+                    _, stderr = process.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
+        check("serve: SIGTERM during refresh stops rather than opening the installed copy",
+              process.returncode == 130 and "Download stopped" in stderr
+              and "using the installed copy" not in stderr.lower() and "does not state the context" not in stderr
+              and snapshot(model) == before and model.stat().st_ino == inode
+              and not list(model.parent.glob(".kapitsa-pin-repair.*")), stderr)
+    finally:
+        server.observe = None
+
+    # An incompatible candidate must not stop startup on the installed config.
     for flag, reason in [(False, "noncausal (bidirectional)"), ("false", "config.json")]:
         offer(old, causal=flag)
         refused = native()
@@ -1246,6 +1295,34 @@ def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob
               and "Using the installed copy" not in incomplete.stderr, incomplete.stderr)
     finally:
         weight.write_bytes(new.encode())
+        server.unavailable = False
+
+    template.write_bytes(original_template)
+    offer("3" * 40, causal=True, weights=new.encode())
+    protected = ("tokenizer.json", "model.safetensors", "model.safetensors.index.json", "ngram_table.bin")
+    for name in protected:
+        path = model / name
+        assert path.read_bytes() == files[name]
+        path.write_bytes(files[name] + b"\n")
+    before = snapshot(model)
+    refused = pull(home)
+    for name in protected:
+        check("pull: refuse to carry a local edit to unchanged upstream " + name,
+              refused.returncode != 0 and any("Can't replace " in line and f"/{name}:" in line
+                                               for line in refused.stderr.splitlines())
+              and snapshot(model) == before and model.stat().st_ino == inode, refused.stderr)
+
+    for name in protected[1:]:
+        (model / name).write_bytes(files[name])
+    before = snapshot(model)
+    server.unavailable = True
+    try:
+        incomplete = native()
+        check("serve: don't treat a size-changing tokenizer edit as a complete offline install",
+              incomplete.returncode == 1 and "was not found on Hugging Face" in incomplete.stderr
+              and "using the installed copy" not in incomplete.stderr.lower() and snapshot(model) == before,
+              incomplete.stderr)
+    finally:
         server.unavailable = False
 
 
