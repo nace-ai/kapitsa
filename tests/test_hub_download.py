@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -421,6 +422,103 @@ def interrupted_pin_checks(root, env, server, listing, files, kapitsa, check):
           and not server.requests, removed.stdout + removed.stderr)
 
 
+def pin_metadata_checks(root, env, server, listing, files, blob, kapitsa, check):
+    shim = root / "metadata-failure.dylib"
+    subprocess.run(["cc", "-dynamiclib", "-o", shim, Path(__file__).with_name("hub_repair_checkpoint.c")], check=True)
+    pin = "test/resume@refs/pr/123"
+    attr = "com.naceai.test.pin-metadata"
+    empty_attr = attr + ".empty"
+
+    def pull(home, *args, **extra):
+        return subprocess.run([kapitsa, "pull", pin, *args], env=dict(env, KAPITSA_HOME=str(home), **extra),
+                              capture_output=True, text=True, timeout=30)
+
+    def install(home):
+        models = home / "models"
+        models.mkdir(parents=True)
+        subprocess.run(["chmod", "+a", "everyone allow readattr,file_inherit,directory_inherit", models], check=True)
+        installed = pull(home)
+        assert installed.returncode == 0, installed.stderr
+        model = models / "test--resume@refs%2Fpr%2F123"
+        (model / "README.md").unlink()
+        (model / "local").mkdir()
+        (model / "local/note").write_bytes(b"my note")
+        for rel, mode in {".": 0o700, "local": 0o710, "local/note": 0o640, "config.json": 0o640,
+                          "model.safetensors": 0o600, "tokenizer.json": 0o440,
+                          ".kapitsa/manifest.json": 0o640}.items():
+            path = model / rel
+            subprocess.run(["chmod", "+a#", "0", "everyone deny chown", path], check=True)
+            subprocess.run(["xattr", "-wx", attr, "00ff" + rel.encode().hex(), path], check=True)
+            subprocess.run(["xattr", "-w", empty_attr, "", path], check=True)
+            path.chmod(mode)
+        subprocess.run(["chmod", "-N", models], check=True)
+        return model
+
+    def metadata(path):
+        attrs = subprocess.check_output(["xattr", path], text=True).splitlines()
+        return (stat.S_IMODE(path.stat().st_mode), subprocess.check_output(["ls", "-lde", path]).splitlines()[1:],
+                {name: subprocess.check_output(["xattr", "-px", name, path]) for name in attrs})
+
+    def snapshot(model):
+        return {path.relative_to(model): (path.stat().st_ino, metadata(path),
+                                         path.read_bytes() if path.is_file() else None)
+                for path in [model, *model.rglob("*")]}
+
+    home, failure_home = root / "metadata", root / "metadata-error"
+    model, failure_model = install(home), install(failure_home)
+    before, before_failure = snapshot(model), snapshot(failure_model)
+    assert any(b"inherited" in acl for acl in before[Path(".")][1][1]), before[Path(".")]
+    weight, tokenizer = "model.safetensors", "tokenizer.json"
+    updated = {weight: b"bad weights", tokenizer: b"new tokenizer"}
+    donor = root / "donor-tokenizer"
+    donor.write_bytes(updated[tokenizer])
+    donor.chmod(0o644)
+    subprocess.run(["xattr", "-w", attr, "donor metadata", donor], check=True)
+    subprocess.run(["xattr", "-w", attr + ".donor-only", "wrong install", donor], check=True)
+    subprocess.run(["chmod", "+a", "everyone allow readextattr", donor], check=True)
+    previous_commit = listing["sha"]
+    listing["sha"] = "metadata-revision"
+    entries = {entry["rfilename"]: entry for entry in listing["siblings"]}
+    old_entries = {name: entries[name].copy() for name in updated}
+    old_files = {name: files[name] for name in updated}
+    for name, data in updated.items():
+        files[name] = data
+        entries[name].update(size=len(data))
+        if name == weight:
+            entries[name]["lfs"] = {"sha256": hashlib.sha256(data).hexdigest()}
+        else:
+            entries[name]["blobId"] = blob(data)
+    try:
+        server.requests.clear()
+        denied = pull(failure_home, "--from", str(donor), DYLD_INSERT_LIBRARIES=str(shim),
+                      KAPITSA_REPAIR_FAIL_METADATA="1")
+        fetched = {Path(path).name for path, span in server.requests if span}
+        check("pull: a metadata write error leaves the installed pin untouched",
+              denied.returncode != 0 and "repair-test: metadata write denied" in denied.stderr
+              and weight in fetched and tokenizer not in fetched and snapshot(failure_model) == before_failure
+              and not list(failure_model.parent.glob(".kapitsa-pin-repair.*")), denied.stdout + denied.stderr)
+
+        server.requests.clear()
+        repaired = pull(home, "--from", str(donor))
+        fetched = {Path(path).name for path, span in server.requests if span}
+        manifest = json.loads((model / ".kapitsa/manifest.json").read_bytes())
+        check("pull: repaired pin publishes downloaded and reused managed bytes",
+              repaired.returncode == 0 and manifest["commit"] == listing["sha"]
+              and fetched == {weight, "README.md"} and (model / "local/note").read_bytes() == b"my note"
+              and all((model / name).read_bytes() == data for name, data in files.items()),
+              repaired.stdout + repaired.stderr)
+        for rel, (_, original, _) in before.items():
+            actual = metadata(model / rel)
+            check(f"pull: repair preserves mode, ACL and xattrs at {rel}", actual == original,
+                  f"expected={original!r}\nactual={actual!r}")
+    finally:
+        listing["sha"] = previous_commit
+        for name in old_entries:
+            entries[name].clear()
+            entries[name].update(old_entries[name])
+        files.update(old_files)
+
+
 def download_checks(kapitsa, check, interruptions=False):
     config = json.dumps({"model_type": "qwen3_5", "linear_num_value_heads": 1,
                          "num_hidden_layers": 1}).encode()
@@ -510,6 +608,8 @@ def download_checks(kapitsa, check, interruptions=False):
             if interruptions:
                 interrupted_pin_checks(root, env, server, listing, files, kapitsa, check)
                 return
+
+            pin_metadata_checks(root, env, server, listing, files, blob, kapitsa, check)
 
             def pull(home, model_ref="test/resume"):
                 return subprocess.run([kapitsa, "pull", model_ref],
