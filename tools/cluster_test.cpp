@@ -1,11 +1,12 @@
-// Kapitsa on several Macs (src/cluster/), CPU only, no network: the Bonjour TXT record and GET /cluster's JSON, each
-// encoded and read back; where a Mac that would not hold a model whole sends its requests (pick_server); and the table
-// of `kapitsa cluster`, laid out from made-up servers.
+// Kapitsa on several Macs (src/cluster/), CPU only: discovery records, routing, the `kapitsa cluster` table,
+// and the split handshake over loopback.
 //   cluster_test          the checks above; exit status 1 if any fails
 //   cluster_test --live   also on this Mac's network: a server advertised over Bonjour (a stand-in HTTP server on a
 //                         free port) must be found, read and timed by a Browser within a few seconds
 #include "cluster/cluster.h"
 #include "cluster/discovery.h"
+#include "cluster/pipe.h"
+#include "cluster/wire.h"
 #include "util/log.h"
 #include "util/term.h"
 
@@ -14,10 +15,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace ni;
@@ -31,6 +36,70 @@ int fails = 0, passes = 0;
 void check(bool ok, const std::string& name, const std::string& detail = "") {
   printf("%s %s%s\n", ok ? "PASS" : "FAIL", name.c_str(), ok || detail.empty() ? "" : ("\n     " + detail).c_str());
   ok ? ++passes : ++fails;
+}
+
+void split_identity_checks() {
+  namespace fs = std::filesystem;
+  char tmpl[] = "/tmp/cluster_split_test.XXXXXX";
+  const char* tmp = mkdtemp(tmpl);
+  check(tmp != nullptr, "split identity: temporary directory");
+  if (!tmp) return;
+  const fs::path root(tmp), head = root / "head/model", stage = root / "stage/model", alias = root / "alias";
+  constexpr const char* config = R"({"hidden_size":16,"num_hidden_layers":2,"vocab_size":4,"eos_token_id":1,
+    "linear_num_key_heads":1,"linear_num_value_heads":1,"linear_key_head_dim":16,"linear_value_head_dim":16,
+    "num_attention_heads":1,"num_key_value_heads":1})";
+  for (const auto& dir : {head, stage}) {
+    fs::create_directories(dir);
+    std::ofstream(dir / "config.json") << config;
+    std::ofstream(dir / "model-00001.safetensors", std::ios::binary) << "weight A";
+    std::ofstream(dir / "model-00002.safetensors", std::ios::binary) << "weight B";
+  }
+  std::ofstream(head / "mtp.safetensors") << "head only";
+  std::ofstream(head / "ple.safetensors") << "head only";
+  fs::create_directory_symlink(head, alias);
+  std::string why;
+  const int probe = wire::listen_on("127.0.0.1", 0, &why);
+  sockaddr_in bound{};
+  socklen_t len = sizeof bound;
+  int ready[2];
+  if (probe >= 0 && getsockname(probe, reinterpret_cast<sockaddr*>(&bound), &len) == 0 && pipe(ready) == 0) {
+    const pid_t pid = fork();
+    close(probe);
+    if (pid == 0) {
+      close(ready[0]);
+      StageOptions o;
+      o.model_dir = stage.string();
+      o.host = "127.0.0.1";
+      o.port = ntohs(bound.sin_port);
+      o.name = "split-test-stage";
+      o.status = [fd = ready[1]](const std::string&) { (void)write(fd, "R", 1); };
+      run_stage(o);
+    }
+    close(ready[1]);
+    char started = 0;
+    const bool listening = pid > 0 && wire::readable(ready[0], 5000) && read(ready[0], &started, 1) == 1;
+    check(listening, "split identity: stage ready without loading layers");
+    if (listening) {
+      const std::string addr = "127.0.0.1:" + std::to_string(ntohs(bound.sin_port));
+      StageInfo info;
+      check(Link::query(addr, alias.string(), {}, &info, &why) && info.name == "split-test-stage",
+            "split identity: byte-identical trunks behind different paths match", why);
+      std::ofstream(head / "model-00002.safetensors", std::ios::binary) << "weight C";
+      why.clear();
+      const bool accepted = Link::query(addr, alias.string(), {}, &info, &why);
+      check(!accepted && why.find("model files differ") != std::string::npos,
+            "split identity: same-name same-size changed shard is refused", accepted ? "stage accepted the changed shard" : why);
+    }
+    close(ready[0]);
+    if (pid > 0) {
+      kill(pid, SIGKILL);
+      waitpid(pid, nullptr, 0);
+    }
+  } else {
+    check(false, "split identity: reserve a loopback port and readiness pipe", why);
+    if (probe >= 0) close(probe);
+  }
+  fs::remove_all(root);
 }
 
 // `s` without its escape sequences (the table is styled when the test runs in a terminal)
@@ -465,6 +534,7 @@ void live_checks() {
 
 int main(int argc, char** argv) {
   const bool live = argc > 1 && !strcmp(argv[1], "--live");
+  split_identity_checks();
   peer_checks();
   txt_checks();
   json_checks();
