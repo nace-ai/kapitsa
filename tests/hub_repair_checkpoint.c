@@ -1,10 +1,12 @@
 #include <copyfile.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int stage(const char *p) { return strstr(p, "/.kapitsa-pin-repair.") != NULL; }
@@ -100,6 +102,16 @@ static int remove_hook(const char *p) {
   if (!r) removed_dir(AT_FDCWD, p);
   return r;
 }
+static int setxattr_hook(const char *path, const char *name, const void *value, size_t size,
+                         uint32_t position, int options) {
+  if (getenv("KAPITSA_REPAIR_FAIL_METADATA") && stage(path) && ends(path, "/model.safetensors") &&
+      !strcmp(name, "com.naceai.test.pin-metadata")) {
+    dprintf(2, "repair-test: metadata write denied\n");
+    errno = EACCES;
+    return -1;
+  }
+  return setxattr(path, name, value, size, position, options);
+}
 #define HOOK(name, replacement) __attribute__((used,section("__DATA,__interpose"))) \
   static const struct { const void *replacement_fn, *original_fn; } hook_##name = {replacement, name}
 HOOK(copyfile, copy_hook);
@@ -111,3 +123,4 @@ HOOK(ftruncate, truncate_hook);
 HOOK(rmdir, rmdir_hook);
 HOOK(unlinkat, unlinkat_hook);
 HOOK(remove, remove_hook);
+HOOK(setxattr, setxattr_hook);
