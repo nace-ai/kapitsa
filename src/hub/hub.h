@@ -3,6 +3,8 @@
 // cache and folders the user names), the companions that make a model faster (MTP head, DFlash2 drafter), and
 // the MTP sidecar builder (a port of tools/mtp_sidecar.py with byte-identical output).
 #pragma once
+#include "util/fd.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -140,6 +142,7 @@ struct PullOptions {
   // Asked when the download does not fit the disk (in a terminal, ui::make_room offers to delete other downloaded
   // models); true when it freed space, and the check runs again
   std::function<bool(const SpaceShort&)> make_room;
+  bool replace_local_edits = false;  // only an explicit pull may discard changes during a revision move
 };
 
 // Makes sure everything the model needs is in ref.dir and returns it. A finished download (its manifest, written
@@ -215,6 +218,13 @@ struct Installed {
   bool repair_only = false;         // an abandoned repair with no matching install
 };
 std::vector<Installed> installed(bool report_repairs = false);
+
+struct OpenedModel {
+  std::string dir;
+  Fd lease;
+};
+// Resolve a folder once. A pinned slot in the model store shares its repair and rm lock until the lease closes.
+OpenedModel open_for_load(const std::string& dir);
 
 struct CacheRemoval {
   bool removed = false;

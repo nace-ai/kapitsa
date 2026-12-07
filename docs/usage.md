@@ -455,6 +455,10 @@ rm -rf -- "/absolute/path/to/models/.kapitsa-pin-repair.ABC123"
 deletes a variant (`kapitsa rm 35b`: the default one, or the only one downloaded). It says how much space it gave back: a
 model that is an APFS clone of
 another copy (Nace Agent's, a `--from` folder, the Hugging Face cache) frees nothing.
+If a named revision moves while an installed `repo@revision` needs repair, `kapitsa pull` names any file it would
+replace whose bytes changed or cannot be verified against the previous download. Back up that file before retrying
+with `kapitsa pull --force repo@revision`. Complete installs still work offline.
+
 If a repair of an installed `repo@revision` stops halfway, `kapitsa list` estimates the space its temporary files occupy
 without deleting them (`reclaimable_bytes` in JSON). Run `kapitsa pull repo@revision` again to clear those files and retry,
 or `kapitsa rm repo@revision` to remove them and the install. A first download still resumes from the bytes it saved.

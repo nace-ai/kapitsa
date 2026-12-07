@@ -4,7 +4,8 @@ no model, no GPU. It needs Splash's resolved model folder for its tokenizer and 
 ~/Library/Application Support/Splash/models/.resolved, or give SPLASH_MODEL_DIR); without one it uses the small stand-in
 folder tests/fixtures/splash_model, so it needs no model (the CI PR, #743, adds it to ci.yml).
 usage: test_splash_engine.py build/kapitsa"""
-import glob, json, os, re, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import glob, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+from pathlib import Path
 
 CLI = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/kapitsa")  # absolute: some cases run it from another folder
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -69,7 +70,7 @@ def post(base, body, timeout=30, path="/v1/chat/completions"):
         return e.code, json.loads(e.read() or b"{}")
 
 class Server:
-    def __init__(self, *fake_args, context=None, extra_serve=(), model=None, cwd=None, hold_replacement=False):
+    def __init__(self, *fake_args, context=None, extra_serve=(), model=None, cwd=None, hold_replacement=False, kapitsa_home=None):
         self.tmp = tempfile.TemporaryDirectory()
         self.log = self.tmp.name + "/prompts.jsonl"
         self.pid_file = self.tmp.name + "/engine.pid"  # the engine child's pid (fake_splash.py --pid-file)
@@ -82,7 +83,7 @@ class Server:
         for a in fake_args: cmd += ["--splash-arg", a]
         if hold_replacement:
             cmd += ["--splash-arg", "--replacement-ready-file", "--splash-arg", self.replacement_ready_file]
-        env = dict(os.environ, HOME=self.tmp.name, KAPITSA_HOME=self.tmp.name + "/kapitsa")  # (splash.json goes under it, not into the developer's)
+        env = dict(os.environ, HOME=self.tmp.name, KAPITSA_HOME=kapitsa_home or self.tmp.name + "/kapitsa")
         self.proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(100):
             if self.proc.poll() is not None: raise SystemExit("server exited: " + self.proc.stderr.read().decode()[-2000:])
@@ -293,9 +294,27 @@ finally:
     s.close()
 
 # an ignored cancellation replaces the child without replaying the abandoned request
-s = Server("--reply", ",".join(map(str, REPLY[:-1] + [tid("Ġthere")] * 2000)), "--slow", "20", "--ignore-first-cancel", "1", hold_replacement=True)
+model_store = tempfile.TemporaryDirectory()
+root = Path(model_store.name).resolve()
+models = root / "models"
+first = models / "fixture--model@first"
+second = models / "fixture--model@second"
+for target, marker in ((first, "first revision"), (second, "second revision")):
+    shutil.copytree(Path(HERE) / "fixtures/splash_model", target)
+    (target / "revision-marker").write_text(marker)
+alias = root / "model-alias"
+alias.symlink_to(first)
+serve_home = root / "serve-home"
+serve_home.mkdir()
+(serve_home / "models").symlink_to(models)
+s = Server("--reply", ",".join(map(str, REPLY[:-1] + [tid("Ġthere")] * 2000)), "--slow", "20", "--ignore-first-cancel", "1",
+           "--model-marker", "revision-marker", model=alias, kapitsa_home=serve_home, hold_replacement=True)
 try:
     old_pid = int(open(s.pid_file).read())
+    retarget = root / "retarget"
+    retarget.symlink_to(second)
+    retarget.replace(alias)
+    check(alias.resolve() == second, "fixture alias points to the second revision before recovery")
     req = urllib.request.Request(s.base + "/v1/chat/completions", json.dumps({"messages": MSG, "max_tokens": 2000, "stream": True}).encode(),
                                  {"Content-Type": "application/json"})
     stream = urllib.request.urlopen(req, timeout=30)
@@ -330,8 +349,25 @@ try:
     check(len(old_requests) == 1 and len(new_requests) == 3, "only new work reaches replacement: %r" % [(p["pid"], p["request_id"]) for p in prompts])
     check(len({p["request_id"] for p in prompts}) == len(prompts), "old request ids are not reused or replayed")
     check(s.proc.poll() is None, "the same server survived cancellation recovery")
+    for name, requests in (("initial", old_requests), ("replacement", new_requests)):
+        seen = {(p["args"][1], p["model_marker"]) for p in requests}
+        print(f"Splash {name}: {sorted(seen)}")
+        check(seen == {(str(first), "first revision")}, f"{name} Splash child opened {seen!r}, expected {first}")
+    st, _ = post(s.base, {"model": str(second)}, path="/v1/models/switch")
+    check(st == 403, f"Splash cannot switch models: {st}")
+    rm = [CLI, "rm", str(first)]
+    rm_env = dict(os.environ, HOME=str(root), KAPITSA_HOME=str(root))
+    held = subprocess.run(rm, env=rm_env, capture_output=True, text=True, timeout=10)
+    print(f"Splash leased rm: exit {held.returncode}: {(held.stderr + held.stdout).strip()}")
+    check(held.returncode == 1 and "Another kapitsa is using" in held.stderr and first.is_dir(),
+          "rm from another home must not remove the first revision while Splash holds the lease")
 finally:
     s.close()
+released = subprocess.run(rm, env=rm_env, capture_output=True, text=True, timeout=10)
+print(f"Splash released rm: exit {released.returncode}: {(released.stderr + released.stdout).strip()}")
+check(released.returncode == 0 and "Deleted" in released.stdout and not first.exists() and second.is_dir(),
+      "rm can remove the first revision after Splash stops without touching the second")
+model_store.cleanup()
 
 # an engine that cannot start ends the server with its reason and a plain exit status, not an abort
 with tempfile.TemporaryDirectory() as d:
