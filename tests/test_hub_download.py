@@ -426,7 +426,7 @@ def download_checks(kapitsa, check, interruptions=False):
                          "num_hidden_layers": 1}).encode()
     files = {"config.json": config, "model.safetensors": b"new weights",
              "README.md": b"new metadata", "tokenizer.json": b"unchanged",
-             "NOTICE": b"no digest"}
+             "chat_template.jinja": b"published", "NOTICE": b"no digest"}
 
     def blob(data):
         return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
@@ -573,7 +573,7 @@ def download_checks(kapitsa, check, interruptions=False):
             installed = pull(home, pin)
             assert installed.returncode == 0, installed.stderr
             model = home / "models" / pinned.name
-            name = "tokenizer.json"
+            name = "chat_template.jinja"
             original, edited, incoming = files[name], b"localedit", b"upstream!"
             assert len(original) == len(edited) == len(incoming)
             (model / name).write_bytes(edited)
