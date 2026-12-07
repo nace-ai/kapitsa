@@ -440,9 +440,12 @@ folder holds its GGUF file until the import replaces the folder with the convers
 `kapitsa serve --model org/name` also checks before loading. A running server keeps the revision it loaded. Stop it
 before using `pull` to update that model. If Kapitsa cannot reach the file list, it can still use a complete copy on disk.
 
-If an update would replace or remove a file you edited, Kapitsa names the file and keeps the installed copy. Back up
-that file before retrying with `kapitsa pull --force org/name`. `--force` does not let a download take over a file the
-previous download did not own. To keep using a specific revision, pull and serve `org/name@revision` instead.
+If the upstream checksum is unchanged, `kapitsa pull` can keep local edits such as a custom chat template. Kapitsa
+still checks the weights, tokenizer, and n-gram table against the incoming revision. If an update would replace or
+remove files you edited, `pull` stops and names them. `serve` warns and uses the complete installed copy instead.
+Back up your edits before retrying with `kapitsa pull --force org/name`. `--force` can replace tracked files, but it
+cannot take over a file the previous download did not own. To keep using a specific revision, pull and serve
+`org/name@revision` instead.
 
 If Kapitsa was killed during a model update or repair, it can leave a `.kapitsa-pin-repair.*` folder beside the model.
 Wait until all pulls and repairs in that store have stopped. Inspect the leftover and back up any files you want to keep.
