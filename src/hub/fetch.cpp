@@ -584,6 +584,40 @@ std::string plus_one(const std::string& raw) {
   return out;
 }
 
+class ConfigPart {
+  std::string path_;
+
+ public:
+  ConfigPart() = default;
+  ConfigPart(const ConfigPart&) = delete;
+  ConfigPart& operator=(const ConfigPart&) = delete;
+  ~ConfigPart() {
+    if (!path_.empty()) unlink(path_.c_str());
+  }
+
+  void stage(const std::string& dest, const std::string& bytes) {
+    const auto status = std::filesystem::symlink_status(dest);
+    if (std::filesystem::is_directory(status)) throw Error(disk_error(EISDIR, dest));
+    uint64_t size;
+    if (file_size(dest, size) && size == bytes.size() && read_text(dest) == bytes) return;
+    const std::string parts = dirname_of(dest) + "/.kapitsa/parts";
+    mkdirs(parts);
+    std::string tmp = parts + "/checked-config.XXXXXX.part";
+    const int fd = mkstemps(tmp.data(), 5);
+    if (fd < 0) throw Error(disk_error(errno, tmp));
+    path_ = std::move(tmp);
+    const int write_error = pwrite_all(fd, bytes.data(), bytes.size(), 0) ? 0 : errno;
+    const int close_error = close(fd) == 0 ? 0 : errno;
+    if (write_error || close_error) throw Error(disk_error(write_error ? write_error : close_error, path_));
+  }
+
+  void publish(const std::string& dest) {
+    if (path_.empty()) return;
+    if (rename(path_.c_str(), dest.c_str()) != 0) throw Error(disk_error(errno, dest));
+    path_.clear();
+  }
+};
+
 bool publish_part(const Target& t, std::string& err) {
   try {
     mkdirs(dirname_of(t.final_path));
@@ -1194,6 +1228,13 @@ RepoCheck check_supported(HttpClient& c, HubAuth& auth, const Listing& L, const 
   HttpResult r = get_retry(c, auth, L.repo, file_url(L.repo, L.commit, "config.json"));
   if (g_stop) throw Stopped("Download stopped. Run the same command again to continue where it stopped.");
   if (!r.ok()) throw Error(failure(r, L.repo, L.revision, "config.json of " + L.repo));
+  const bool digest_matches = !cfg->sha256.empty() ? sha256_of(r.body) == cfg->sha256
+                                                   : cfg->blob.empty() || git_blob_of(r.body) == cfg->blob;
+  if (cfg->size != r.body.size() || !digest_matches)
+    throw Error(L.repo + ": config.json does not match the incoming revision's size or checksum.");
+  for (const auto& f : L.files)
+    if (&f != cfg && keep_file(f.path) && strcasecmp(f.path.c_str(), cfg->path.c_str()) == 0)
+      throw Error(L.repo + ": ambiguous config.json filename " + f.path + ".");
   json j;
   try {
     j = json::parse(r.body);
@@ -1201,17 +1242,10 @@ RepoCheck check_supported(HttpClient& c, HubAuth& auth, const Listing& L, const 
     throw Error(L.repo + ": its config.json is not valid JSON.");
   }
   const json t = j.contains("text_config") ? j["text_config"] : j;
-  RepoCheck checked;
+  RepoCheck checked{std::move(r.body)};
   if (qwen4_family(j)) {
     if (const std::string why = qwen4_refusal(j, L.repo); !why.empty()) throw Error(why);
-    for (const auto& f : L.files)
-      if (&f != cfg && keep_file(f.path) && strcasecmp(f.path.c_str(), cfg->path.c_str()) == 0)
-        throw Error(L.repo + ": ambiguous config.json filename " + f.path + ".");
-    if (cfg->size != r.body.size() || (!cfg->sha256.empty() ? sha256_of(r.body) != cfg->sha256
-                                             : !cfg->blob.empty() && git_blob_of(r.body) != cfg->blob))
-      throw Error(L.repo + ": config.json does not match the incoming revision's size or checksum.");
     if (qwen4_ple_layer(j) >= 0) checked.ple_table = &required_ple_table(L, dir);
-    checked.config_bytes = std::move(r.body);
   }
   if (j.value("model_type", std::string()) == "flint") {
     const json q = j.value("quantization", json::object());
@@ -1741,7 +1775,10 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
   const dev_t dest_dev = device_of(ref.dir);
   std::vector<Target*> todo;
   std::vector<std::pair<std::string, Target*>> reuse;
-  uint64_t need = 0, total = 0, have = 0;
+  const std::string config_path = dir + "/config.json";
+  ConfigPart config_part;
+  if (!checked.config_bytes.empty()) config_part.stage(config_path, checked.config_bytes);
+  uint64_t need = 0, total = checked.config_bytes.size(), have = total;
   int n_hf = 0, n_from = 0;
   // A manifest that is no longer current is replaced once the files match the new listing. Check existing
   // files on every incomplete pull: a failed adoption or update can leave .kapitsa/ without a manifest, so neither
@@ -1872,7 +1909,7 @@ void ensure_impl(const ModelRef& ref, const PullOptions& opt, PinnedRepair& repa
     for (const auto* t : replace_after_ple) unlink(t->final_path.c_str());
     for (const auto* t : empty_after_ple) write_atomic(t->final_path, "", repair.scratch);
   }
-  if (!checked.config_bytes.empty()) write_atomic(dir + "/config.json", checked.config_bytes, repair.scratch);
+  config_part.publish(config_path);
   for (auto& [src, t] : reuse) place(src, t->final_path);
   if (tui && adopt && n_differ)
     term::line("  " + term::warn(term::kWarn) + " " + std::to_string(n_differ) + (n_differ == 1 ? " file here differs" : " files here differ") +
