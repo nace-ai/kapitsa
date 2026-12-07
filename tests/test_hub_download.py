@@ -808,8 +808,80 @@ def download_checks(kapitsa, check, interruptions=False):
             server.unavailable = True
             server.requests.clear()
             completed = pull(home)
-            check("pull: a completed manifest is still reused offline",
-                  completed.returncode == 0 and not server.requests, completed.stderr)
+            check("pull: an unavailable listing keeps a completed install and explains the fallback",
+                  completed.returncode == 0 and len(server.requests) == 1
+                  and "could not check for updates" in completed.stderr, completed.stderr)
+
+            server.unavailable = False
+            template = "chat_template.jinja"
+            original, published = files[template], b"upstream!"
+            assert len(published) == len(original)
+            siblings = listing["siblings"]
+            listing["siblings"] = [dict(e) for e in siblings if e["rfilename"] != "NOTICE"]
+            try:
+                home = root / "refresh"
+                model = home / "models" / "test--resume"
+                manifest = model / ".kapitsa" / "manifest.json"
+                initial = pull(home)
+                assert initial.returncode == 0, initial.stderr
+                assert json.loads(manifest.read_bytes())["commit"] == "c" * 40
+                assert all((model / e["rfilename"]).read_bytes() == files[e["rfilename"]]
+                           for e in listing["siblings"])
+                server.requests.clear()
+                same = pull(home)
+                check("pull: same commit checks only the listing", same.returncode == 0 and server.requests == [
+                    ("/api/models/test/resume/revision/main?blobs=true", None)], same.stderr)
+                (model / "personal.txt").write_bytes(b"keep my note")
+                (model / template).chmod(0o640)
+                listing["sha"] = "d" * 40
+                files[template] = published
+                next(e for e in listing["siblings"] if e["rfilename"] == template)["blobId"] = blob(published)
+                listing["siblings"] = [e for e in listing["siblings"] if e["rfilename"] != "README.md"]
+                linked = home / "outside-note.txt"
+                linked.hardlink_to(model / "personal.txt")
+                before = snapshot(model)
+                refused = pull(home)
+                check("pull: refresh keeps an unmanaged hard link intact",
+                      refused.returncode != 0 and "hard-linked" in refused.stderr and "personal.txt" in refused.stderr
+                      and snapshot(model) == before and linked.samefile(model / "personal.txt"), refused.stderr)
+                linked.unlink()
+                server.requests.clear()
+                updated = pull(home)
+                latest = json.loads(manifest.read_bytes())["commit"]
+                ranges = {path.rsplit("/", 1)[-1] for path, span in server.requests if span}
+                check("pull: refresh a complete unpinned install when main changes",
+                      updated.returncode == 0 and latest == listing["sha"]
+                      and (model / template).read_bytes() == published and ranges == {template},
+                      f"exit={updated.returncode}; commit={latest}; ranged files={sorted(ranges)}\n"
+                      + updated.stderr)
+                check("pull: prune a retired file, keep an unmanaged note and preserve the replaced file's mode",
+                      not (model / "README.md").exists() and (model / "personal.txt").read_bytes() == b"keep my note"
+                      and (model / template).stat().st_mode & 0o777 == 0o640, updated.stderr)
+                listing["sha"] = "e" * 40
+                listing["siblings"] = [e for e in listing["siblings"] if e["rfilename"] != template]
+                (model / template).write_bytes(b"localedit")
+                before = snapshot(model)
+                refused = pull(home)
+                check("pull: a refresh names an edited retired file and keeps the whole install",
+                      refused.returncode != 0 and "Can't remove" in refused.stderr and template in refused.stderr
+                      and snapshot(model) == before, refused.stderr)
+                forced = pull(home, "test/resume", "--force")
+                check("pull: force allows deleting an edited tracked file after backup",
+                      forced.returncode == 0 and not (model / template).exists()
+                      and json.loads(manifest.read_bytes())["commit"] == listing["sha"], forced.stderr)
+                listing["sha"] = "f" * 40
+                files["personal.txt"] = b"their note!"
+                listing["siblings"].append({"rfilename": "personal.txt", "size": len(files["personal.txt"]),
+                                            "blobId": blob(files["personal.txt"])})
+                before = snapshot(model)
+                blocked = pull(home, "test/resume", "--force")
+                check("pull: force never takes over an unmanaged file",
+                      blocked.returncode != 0 and "personal.txt" in blocked.stderr and snapshot(model) == before,
+                      blocked.stderr)
+            finally:
+                files.pop("personal.txt", None)
+                listing["sha"], listing["siblings"] = "c" * 40, siblings
+                files[template] = original
 
             # A failed transfer can also leave verified final files but no manifest.
             home = root / "transfer"
@@ -917,10 +989,117 @@ def download_checks(kapitsa, check, interruptions=False):
                       and json.loads(meta.read_bytes())["revision"] == saved, other.stderr)
             server.unavailable = False
             ple_checks(root, pull, snapshot, server, listing, files, blob, check)
+            serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob, kapitsa, check)
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def serve_refresh_checks(root, env, pull, snapshot, server, listing, files, blob, kapitsa, check):
+    import socket
+    import time
+    from urllib.request import urlopen
+
+    here = Path(__file__).resolve().parent
+    home = root / "serve-refresh"
+    model = home / "models" / "test--resume"
+    manifest = model / ".kapitsa" / "manifest.json"
+    env = dict(env, HOME=str(root), KAPITSA_HOME=str(home))
+
+    files.clear()
+    tokenizer = here / "fixtures" / "splash_model" / "tokenizer"
+    files.update({p.name: p.read_bytes() for p in tokenizer.iterdir() if p.is_file()})
+
+    def offer(commit, causal):
+        files["config.json"] = json.dumps({"model_type": "qwen3_5", "linear_num_value_heads": 1,
+                                           "num_hidden_layers": 1, "causal": causal}).encode()
+        files["model.safetensors"] = commit.encode()
+        listing.update(sha=commit, siblings=[{"rfilename": name, "size": len(data), "blobId": blob(data)}
+                                             for name, data in files.items()])
+        server.requests.clear()
+
+    def port():
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return str(s.getsockname()[1])
+
+    # Native serve reads config.json but exits before loading weights in either revision.
+    def native():
+        return subprocess.run([kapitsa, "serve", "--private", "--port", port(), "--mem-budget", "1",
+                               "--model", "test/resume", "--context", "max"],
+                              env=env, capture_output=True, text=True, timeout=15)
+
+    old, new = "1" * 40, "2" * 40
+    offer(old, causal=False)
+    installed = pull(home)
+    assert installed.returncode == 0, installed.stderr
+    before = snapshot(model)
+    inode = model.stat().st_ino
+
+    def splash(port, source):
+        return [kapitsa, "serve", "--private", "--port", port, "--mem-budget", "1", "--engine", "splash",
+                "--splash-binary", str(here / "fake_splash.py"), "--splash-model", source]
+
+    # Splash loads the stand-in tokenizer without native weights and holds the serving lease.
+    holder_port = port()
+    with subprocess.Popen(splash(holder_port, str(model)), env=env, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True) as holder:
+        ready = False
+        try:
+            deadline = time.monotonic() + 10
+            while holder.poll() is None and time.monotonic() < deadline:
+                try:
+                    with urlopen(f"http://127.0.0.1:{holder_port}/v1/models", timeout=1) as response:
+                        ready = response.status == 200
+                except OSError:
+                    time.sleep(0.05)
+                if ready:
+                    break
+            if ready:
+                offer(new, causal=True)
+                held = native()
+                check("serve: a second server reads the same revision while the slot is leased",
+                      held.returncode == 2 and "is in use; keeping its installed revision" in held.stderr
+                      and "noncausal (bidirectional)" in held.stderr and not server.requests
+                      and snapshot(model) == before and model.stat().st_ino == inode,
+                      f"exit={held.returncode}, Hub={server.requests!r}\n{held.stderr}")
+        finally:
+            if holder.poll() is None:
+                holder.terminate()
+            try:
+                _, holder_log = holder.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                _, holder_log = holder.communicate()
+        assert ready, holder_log
+
+    server.requests.clear()
+    refreshed = native()
+    check("serve: after the lease is released, native serve refreshes and reads the new revision",
+          refreshed.returncode == 2 and "does not state the context" in refreshed.stderr
+          and json.loads(manifest.read_bytes())["commit"] == new and model.stat().st_ino != inode
+          and all((model / name).read_bytes() == data for name, data in files.items())
+          and any(f"/resolve/{new}/model.safetensors" in path and span for path, span in server.requests),
+          f"exit={refreshed.returncode}, Hub={server.requests!r}\n{refreshed.stderr}")
+
+    before = snapshot(model)
+    inode = model.stat().st_ino
+    offer(old, causal=False)
+    refused = native()
+    check("serve: incompatible incoming config leaves the installed generation intact",
+          refused.returncode != 0 and "noncausal (bidirectional)" in refused.stderr
+          and snapshot(model) == before and model.stat().st_ino == inode, refused.stderr)
+    server.requests.clear()
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        refused = subprocess.run(splash(str(busy.getsockname()[1]), "test/resume"),
+                                 env=env, capture_output=True, text=True, timeout=15)
+    check("serve: a busy port prevents Splash from checking for a refresh",
+          refused.returncode == 1 and "already in use" in refused.stderr and not server.requests
+          and snapshot(model) == before,
+          f"exit={refused.returncode}, Hub={server.requests!r}\n{refused.stderr}")
 
 
 def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
@@ -940,7 +1119,7 @@ def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
     def offer(commit, ple, tables=None, hashless=()):
         files.clear()
         files.update({"config.json": json.dumps(configs[ple]).encode(), "model.safetensors": commit.encode(),
-                      "README.md": commit.encode()})
+                      "README.md": commit.encode(), "tokenizer.json": b"{}"})
         files.update(tables or {})
         listing.update(sha=hashlib.sha1(commit.encode()).hexdigest(), siblings=[
             {"rfilename": name, "size": len(data), **({} if name in hashless else {"blobId": blob(data)})}
@@ -1068,8 +1247,31 @@ def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
     server.unavailable = True
     result = pull(home)
     server.unavailable = False
-    check("completed PLE pull still works offline",
-          result.returncode == 0 and not server.requests and snapshot(model) == before, result.stderr)
+    check("completed PLE pull keeps its install when the listing is unavailable",
+          result.returncode == 0 and len(server.requests) == 1 and snapshot(model) == before, result.stderr)
+
+    home = root / "ple-changing-donor"
+    model = home / "models" / "test--resume"
+    donor = root / "weights-donor.safetensors"
+    offer("donor-before", "disabled")
+    result = pull(home)
+    assert result.returncode == 0, result.stderr
+    before = snapshot(model)
+    offer("donor-after", "enabled", {table: b"added table"})
+    donor.write_bytes(files["model.safetensors"])
+
+    def replace_donor(path, span):
+        if path.endswith("/" + table) and span:
+            donor.write_bytes(b"x" * len(files["model.safetensors"]))
+
+    server.observe = replace_donor
+    try:
+        result = pull(home, "test/resume", "--from", str(donor))
+    finally:
+        server.observe = None
+    check("PLE refresh refuses a verified donor that changes before the copy",
+          result.returncode != 0 and "changed while reusing model.safetensors" in result.stderr
+          and donor.read_bytes() != files["model.safetensors"] and snapshot(model) == before, result.stderr)
 
     home = root / "ple-config-tmp"
     offer("old", "disabled", {table: b"old table"})
@@ -1080,11 +1282,11 @@ def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
     unrelated = model / "config.json.tmp"
     unrelated.mkdir()
     (unrelated / "note").write_bytes(b"keep me")
-    inode = unrelated.stat().st_ino
+    unrelated.chmod(0o750)
     offer("new", "enabled", {table: b"new table"})
     result = pull(home)
-    check("PLE pull leaves the unrelated config.json.tmp directory untouched",
-          result.returncode == 0 and unrelated.stat().st_ino == inode
+    check("PLE pull preserves the contents and mode of the unrelated config.json.tmp directory",
+          result.returncode == 0 and unrelated.stat().st_mode & 0o777 == 0o750
           and snapshot(unrelated) == {"note": b"keep me"}
           and all((model / name).read_bytes() == data for name, data in files.items())
           and [span for path, span in server.requests if path.endswith("/config.json")] == [None], result.stderr)
@@ -1138,8 +1340,9 @@ def ple_checks(root, pull, snapshot, server, listing, files, blob, check):
     before = snapshot(model)
     offer("new", "enabled")
     result = pull(home)
-    check("completed unpinned pull still does not check for refreshes",
-          result.returncode == 0 and not server.requests and snapshot(model) == before, result.stderr)
+    check("completed unpinned refresh refuses an incoming config that needs a missing table",
+          result.returncode != 0 and "n-gram table" in result.stderr and snapshot(model) == before
+          and not any(span for _, span in server.requests), result.stderr)
 
 
 def auth_checks(kapitsa, check):

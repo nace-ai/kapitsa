@@ -78,6 +78,7 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
   void init(const EngineOptions& opt, const hub::ModelRef& ref, int context_req,
             size_t budget, bool tui, time_t started, const std::string& started_at) {
     base_opt_ = opt;
+    base_opt_.opened_model.reset();
     opt_ = opt;
     ref_ = ref;
     context_req_ = context_req;
@@ -219,21 +220,20 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
       return nullptr;
     }
 
-    if (new_ref.kind == hub::ModelRef::kLocal) {
-      struct stat st;
-      if (stat((new_ref.dir + "/config.json").c_str(), &st) != 0) {
-        if (error_out) *error_out = {Error::Code::NotFound, new_ref.dir + " has no config.json"};
-        return nullptr;
-      }
-    }
-
     EngineOptions new_opt = base_opt_;
     try {
-      hub::PullOptions po;
-      new_opt.model_dir = hub::ensure(new_ref, po);
+      new_opt.opened_model = std::make_shared<const hub::OpenedModel>(hub::open_for_load(new_ref, {}));
+      new_opt.model_dir = new_opt.opened_model->dir;
     } catch (const std::exception& e) {
       if (error_out) *error_out = {Error::Code::LoadFailed, e.what()};
       return nullptr;
+    }
+    if (new_ref.kind == hub::ModelRef::kLocal) {
+      struct stat st;
+      if (stat((new_opt.model_dir + "/config.json").c_str(), &st) != 0) {
+        if (error_out) *error_out = {Error::Code::NotFound, new_ref.dir + " has no config.json"};
+        return nullptr;
+      }
     }
 
     const int limit = model_context_limit(new_opt.model_dir);

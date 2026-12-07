@@ -52,6 +52,7 @@ using ojson = nlohmann::ordered_json;
 
 struct EngineOptions {
   std::string model_dir;
+  std::shared_ptr<const hub::OpenedModel> opened_model;  // the native model's lease, kept through idle reloads
   std::string model_id;        // id reported by /v1/models (default: directory name)
   int context = 32768;         // capacity of each slot (tokens)
   // requests that run at once, each on a slot with its own KV cache and state that keeps its conversation warm

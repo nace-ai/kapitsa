@@ -436,14 +436,15 @@ folder holds its GGUF file until the import replaces the folder with the convers
   as not checked yet.
 - `HF_TOKEN`, or the token `hf auth login` saved, is sent for gated or private repos; `HF_ENDPOINT` points at a mirror.
 
-To refresh a stale unpinned Hugging Face model, stop any server or pull using it. Back up your local files outside
-its model folder: `kapitsa rm` deletes the entire folder. Then replace `org/name` with the repo ID and run:
+`kapitsa pull org/name` checks Hugging Face for a new revision and downloads only files it cannot reuse.
+`kapitsa serve --model org/name` also checks before loading. A running server keeps the revision it loaded. Stop it
+before using `pull` to update that model. If Kapitsa cannot reach the file list, it can still use a complete copy on disk.
 
-```sh
-kapitsa rm org/name && kapitsa pull org/name
-```
+If an update would replace or remove a file you edited, Kapitsa names the file and keeps the installed copy. Back up
+that file before retrying with `kapitsa pull --force org/name`. `--force` does not let a download take over a file the
+previous download did not own. To keep using a specific revision, pull and serve `org/name@revision` instead.
 
-If Kapitsa was killed during a pinned model repair, it can leave a `.kapitsa-pin-repair.*` folder beside the model.
+If Kapitsa was killed during a model update or repair, it can leave a `.kapitsa-pin-repair.*` folder beside the model.
 Wait until all pulls and repairs in that store have stopped. Inspect the leftover and back up any files you want to keep.
 Replace the example path with the exact path to that leftover folder. Do not use a wildcard.
 
