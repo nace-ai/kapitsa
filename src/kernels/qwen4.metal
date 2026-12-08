@@ -460,6 +460,48 @@ constant constexpr uint QSA_NT = QSA_RPG * QSA_SUB;  // one thread per (row, key
   }
 }
 
+NI_INLINE float qsa_score_head_sum(const thread float (&dots)[4]) {
+#pragma clang fp reassociate(off)
+  // The reference adds each head's ReLU in order. Fast math may regroup an unrolled sum.
+  float acc = 0.0f;
+  _Pragma("clang loop unroll(full)")
+  for (uint h = 0; h < 4; ++h) acc += max(dots[h], 0.0f);
+  return acc;
+}
+
+// Eight adjacent query rows and four heads share each key load. Every dot keeps its K order.
+[[kernel]] void qsa_score_prefill8(const device float* iq [[buffer(0)]], const device float* bk [[buffer(1)]],
+                                  device float* score [[buffer(2)]], constant QsaSelParams& p [[buffer(3)]],
+                                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint Rows = 8, Threads = 128;
+  threadgroup float4 q4[Rows * 4 * 32];
+  const uint r0 = tg.y * Rows, nr = min(Rows, p.R - r0), j = tg.x * Threads + tid;
+  const uint H4 = p.HD / 4, qstride = p.NH * H4;
+  const uint nb = (p.pos0 + r0 + nr) / p.ratio;
+  if (tg.x * Threads >= nb) return;
+
+  const device float4* qr = (const device float4*)(iq + r0 * p.NH * p.HD);
+  for (uint i = tid; i < Rows * qstride; i += Threads) q4[i] = i < nr * qstride ? qr[i] : float4(0.0f);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (j >= nb) return;
+
+  const device float4* k4 = (const device float4*)(bk + j * p.HD);
+  float dots[Rows][4] = {};
+  for (uint i = 0; i < H4; ++i) {
+    const float4 key = k4[i];
+    _Pragma("clang loop unroll(full)")
+    for (uint row = 0; row < Rows; ++row)
+      _Pragma("clang loop unroll(full)")
+      for (uint h = 0; h < 4; ++h) dots[row][h] += dot(q4[row * qstride + h * H4 + i], key);
+  }
+  const float scale = metal::precise::rsqrt(float(p.HD));
+  _Pragma("clang loop unroll(full)")
+  for (uint row = 0; row < Rows; ++row) {
+    if (row >= nr || j >= (p.pos0 + r0 + row + 1) / p.ratio) continue;
+    score[(r0 + row) * p.s_ld + j] = qsa_score_head_sum(dots[row]) * scale;
+  }
+}
+
 // The key positions row r attends to: the topb best-scoring blocks (ties: the lowest block indices) as 4 positions
 // each, then the incomplete block's 0..ratio-1 positions; every position 0..pos when nb <= topb (dense). idx [R, i_ld],
 // cnt [R]; positions in ascending block order. One threadgroup of 1024 threads per row: an MSB-first radix select of

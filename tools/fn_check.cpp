@@ -5,6 +5,7 @@
 //   fn_check kernels                the Flash-Next kernels (src/kernels/qwen4.metal) on small random inputs against a CPU
 //                                   reference in double; one dispatch per command buffer, so it suits
 //                                   MTL_SHADER_VALIDATION=1 MTL_DEBUG_LAYER=1
+//   fn_check qsa-prefill            the QSA prefill kernel against the regular scorer, bit for bit
 //   fn_check qsa-time               the qsa_score / qsa_score_rows A/B only, 40 dispatches behind one commit: a timing run,
 //                                   so it wants the layer OFF and an idle GPU, interleaved against the old build (AGENTS.md)
 //   fn_check compile-only           compiles the embedded kernel library and exits: the zero-dispatch gate for a .metal
@@ -603,6 +604,33 @@ void test_qsa_rows() {
     const std::string at = first == ~0u ? "" : " (first at " + std::to_string(first) + ")";
     printf("  %s: R=%u stray scores %u/%u%s\n", "qsa_score_rows", R, bits, R * nbmax, at.c_str());
     report("qsa_score_rows: bitwise", e, 0);
+  }
+}
+
+// Prefill reuses block keys across eight query rows and four heads. A partial last group
+// and an uneven causal key count must leave the same score bits and the same untouched slots.
+void test_qsa_prefill() {
+  const uint32_t NH = 4, HD = 128, ratio = 4, pos0 = 4093;
+  for (uint32_t rows : {32u, 33u, 65u}) {
+    const uint32_t keys = (pos0 + rows) / ratio, stride = keys + 3;
+    Buf iq(rows * NH * HD), bk(keys * HD), ref(rows * stride), out(rows * stride);
+    iq.fill(-1, 1), bk.fill(-1, 1);
+    std::fill_n(ref.f(), rows * stride, -1.0f);
+    std::fill_n(out.f(), rows * stride, -1.0f);
+    struct {
+      uint32_t R, NH, HD, pos0, ratio, topb, s_ld, i_ld;
+    } p{rows, NH, HD, pos0, ratio, 512, stride, 0};
+    auto bind_score = [&](Encoder& e, const Buf& scores) {
+      e.buf(0, iq.b);
+      e.buf(1, bk.b);
+      e.buf(2, scores.b);
+      e.val(3, p);
+    };
+    run("qsa_score", [&](Encoder& e) { bind_score(e, ref); }, (keys + 255) / 256, rows, 1, 256);
+    run("qsa_score_prefill8", [&](Encoder& e) { bind_score(e, out); }, (keys + 127) / 128, (rows + 7) / 8, 1, 128);
+    const bool equal = std::memcmp(ref.f(), out.f(), size_t(rows) * stride * sizeof(float)) == 0;
+    printf("  qsa_score_prefill8: %u rows, %u keys, %u slots per row\n", rows, keys, stride);
+    report("qsa_score_prefill8: bitwise", equal ? 0 : 1, 0);
   }
 }
 
@@ -1330,6 +1358,7 @@ int kernels() {
   test_ple();
   test_qsa();
   test_qsa_rows();
+  test_qsa_prefill();
   test_qsa_sparse();
   test_qsa_all();
   printf("%s\n", g_fail ? "FAILED" : "all kernels match");
@@ -1340,7 +1369,7 @@ int kernels() {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: fn_check ngram @ids | selftest | kernels | compile-only | qsa-time\n");
+    fprintf(stderr, "usage: fn_check ngram @ids | selftest | kernels | compile-only | qsa-time | qsa-prefill\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -1355,6 +1384,10 @@ int main(int argc, char** argv) {
   }
   if (cmd == "selftest") return selftest();
   if (cmd == "kernels") return kernels();
+  if (cmd == "qsa-prefill") {
+    test_qsa_prefill();
+    return g_fail ? 1 : 0;
+  }
   if (cmd == "--qsa-time" || cmd == "qsa-time") { test_qsa_timing(); return g_fail ? 1 : 0; }
   if (cmd == "hc-time") { test_hc_timing(); return g_fail ? 1 : 0; }
   if (cmd == "ngram" && argc >= 3) {

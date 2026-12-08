@@ -1416,6 +1416,18 @@ bool qsa_rowfuse_on(uint32_t R, uint32_t NH, uint32_t HD, uint32_t nb) {
   const uint32_t H4 = HD / 4;
   return on && R >= 2 && R <= 8 && HD % 4 == 0 && NH <= 4 && H4 <= 32 && nb > 8;
 }
+struct QsaScoreLaunch {
+  const char* kernel;
+  uint32_t keys, rows, threads;
+};
+
+QsaScoreLaunch qsa_score_launch(const QsaSelParams& p, uint32_t nb) {
+  static const bool prefill_reuse = env_int("NI_QSA_SCORE_PREFILL", 0) != 0;
+  if (prefill_reuse && p.R >= 32 && p.NH == 4 && p.HD == 128) return {"qsa_score_prefill8", 128, 8, 128};
+  if (qsa_rowfuse_on(p.R, p.NH, p.HD, nb)) return {"qsa_score_rows", 128, 4, 64};
+  return {"qsa_score", 256, 1, 256};
+}
+
 struct AttnSparseParams {
   uint32_t Hq, Hkv, chunk, max_seq;
   float scale;
@@ -1440,17 +1452,11 @@ void Qwen4Exp::enc_qsa_select(Encoder& e, const Buffer& bk, int R, int pos0, int
   if (qscore_.size < need) regrow(e, qscore_, std::max(need, size_t(4) << 20), "qsa_scores");
   const QsaSelParams p{uint32_t(R), uint32_t(c4_.ix_heads), uint32_t(c4_.ix_dim), uint32_t(pos0), uint32_t(c4_.ix_ratio),
                        uint32_t(c4_.ix_budget / c4_.ix_ratio), nb, qidx_ld_};
-  if (qsa_rowfuse_on(uint32_t(R), uint32_t(c4_.ix_heads), uint32_t(c4_.ix_dim), nb)) {
-    e.use(pipe("qsa_score_rows"));
-    e.buf(0, iq_, size_t(iq_row0) * c4_.ix_heads * c4_.ix_dim * 4); e.buf(1, bk); e.buf(2, qscore_);
-    e.val(3, p);
-    e.dispatch((nb + 127) / 128, (uint32_t(R) + 3) / 4, 1, 64);
-  } else {
-    e.use(pipe("qsa_score"));
-    e.buf(0, iq_, size_t(iq_row0) * c4_.ix_heads * c4_.ix_dim * 4); e.buf(1, bk); e.buf(2, qscore_);
-    e.val(3, p);
-    e.dispatch((nb + 255) / 256, uint32_t(R), 1, 256);
-  }
+  const QsaScoreLaunch launch = qsa_score_launch(p, nb);
+  e.use(pipe(launch.kernel));
+  e.buf(0, iq_, size_t(iq_row0) * c4_.ix_heads * c4_.ix_dim * 4); e.buf(1, bk); e.buf(2, qscore_);
+  e.val(3, p);
+  e.dispatch((nb + launch.keys - 1) / launch.keys, (p.R + launch.rows - 1) / launch.rows, 1, launch.threads);
   e.use(pipe("qsa_select"));
   e.buf(0, qscore_); e.buf(1, qidx_); e.buf(2, qcnt_);
   e.val(3, p);
@@ -1498,17 +1504,11 @@ void Qwen4Exp::enc_qsa_mask(Encoder& e, const Buffer& bk, int R, int pos0, int r
   if (qmask_.size < mneed) regrow(e, qmask_, std::max(size_t(tmax_) * mwords * 4, mneed), "qsa_mask");
   const QsaSelParams p{uint32_t(R), uint32_t(c4_.ix_heads), uint32_t(c4_.ix_dim), uint32_t(pos0), uint32_t(c4_.ix_ratio),
                        uint32_t(c4_.ix_budget / c4_.ix_ratio), nb, mwords};
-  if (qsa_rowfuse_on(uint32_t(R), uint32_t(c4_.ix_heads), uint32_t(c4_.ix_dim), nb)) {
-    e.use(pipe("qsa_score_rows"));
-    e.buf(0, iq_, size_t(row0) * c4_.ix_heads * c4_.ix_dim * 4); e.buf(1, bk); e.buf(2, qscore_);
-    e.val(3, p);
-    e.dispatch((nb + 127) / 128, (uint32_t(R) + 3) / 4, 1, 64);
-  } else {
-    e.use(pipe("qsa_score"));
-    e.buf(0, iq_, size_t(row0) * c4_.ix_heads * c4_.ix_dim * 4); e.buf(1, bk); e.buf(2, qscore_);
-    e.val(3, p);
-    e.dispatch((nb + 255) / 256, uint32_t(R), 1, 256);
-  }
+  const QsaScoreLaunch launch = qsa_score_launch(p, nb);
+  e.use(pipe(launch.kernel));
+  e.buf(0, iq_, size_t(row0) * c4_.ix_heads * c4_.ix_dim * 4); e.buf(1, bk); e.buf(2, qscore_);
+  e.val(3, p);
+  e.dispatch((nb + launch.keys - 1) / launch.keys, (p.R + launch.rows - 1) / launch.rows, 1, launch.threads);
   e.use(pipe("qsa_select_mask"));
   e.buf(0, qscore_); e.buf(1, qmask_, size_t(row0) * mwords * 4); e.buf(2, qcnt_);
   e.val(3, p);
