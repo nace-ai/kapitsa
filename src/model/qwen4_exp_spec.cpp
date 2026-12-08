@@ -90,7 +90,13 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
     const bool pairx = sp0 && exact_rows_ && R >= 4 && R <= 8;
     const bool pair = sp0 && !pairx && (R == 4 || (pair8 && R == 8));
     const bool qmvp = pair || pairx;
-    e.use(pipe4(pairx ? "qmvp_multi_x" : pair ? "qmvp_multi" : sp0 ? "qmvs_multi" : "qmvs_multi_" + f0.fmt()));
+    // Token rows per simdgroup of the exact kernel: fewer simdgroups re-read each weight block, until the rows'
+    // registers cost more than the reads save (Mac mini M6, us a call over a verify pass's 122 calls, NT 2 / 3 / 4:
+    // 4 rows 125.7 / 145.6 / 128.2, 6 rows 160.3 / 147.4 / 181.8, 8 rows 213.3 / 205.7 / 187.6). Each row's sums
+    // keep their order, so every NT is bitwise the decode kernels' (fn_check).
+    const int nt = pairx ? (R <= 4 ? 2 : R <= 6 ? 3 : 4) : 2;
+    e.use(pipe4(pairx ? (nt == 4 ? "qmvp4_multi_x" : nt == 3 ? "qmvp3_multi_x" : "qmvp_multi_x")
+                      : pair ? "qmvp_multi" : sp0 ? "qmvs_multi" : "qmvs_multi_" + f0.fmt()));
     struct {
       uint32_t K, R, nseg, x_ld, N[4], tg_begin[5], bits[4], y_ld[4], add[4];
     } p{};
@@ -117,7 +123,7 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
     p.tg_begin[same.size()] = tg;
     e.buf(16, x);
     e.val(17, p);
-    if (qmvp) e.dispatch(tg, 1, 1, 64u * uint32_t((R + 1) / 2));
+    if (qmvp) e.dispatch(tg, 1, 1, 64u * uint32_t((R + nt - 1) / nt));
     else e.dispatch(uint32_t(R), tg, 1, 64);
   }
 }

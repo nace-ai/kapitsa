@@ -61,7 +61,10 @@ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales, 
       for (int i = 0; i < WORDS; ++i)
         for (int j = 0; j < PER_WORD; ++j) {
           const float wf = float(wv[i] & (MASK << (BITS * j)));
-          for (int t = 0; t < NT; ++t) d[t] += wf * xv[t][i * PER_WORD + j];
+          if (EXACT)
+            for (int t = 0; t < NT; ++t) d[t] = metal::fma(wf, xv[t][i * PER_WORD + j], d[t]);
+          else
+            for (int t = 0; t < NT; ++t) d[t] += wf * xv[t][i * PER_WORD + j];
         }
       // EXACT: the fused multiply-adds the decode kernels' sums compile to (qmv2_multi_r2, qmvs_row), spelled out, so
       // every row is theirs to the bit (fn_check kernels: qmvp_multi_x R=2..8 == qmv2_multi_r2); the plain form lets
@@ -655,10 +658,10 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
       if (row0 + q < p.D) x[r * p.D + row0 + q] += tot[q];
 }
 
-// ---- Token pairs: each simdgroup reads its 4 weight rows once for two token rows (qmvt_rows, NT = 2); the
-// ceil(R / 2) pair simdgroups of a weight block share it through the core's cache. grid (threadgroups) of
-// ceil(R / 2) x 2 simdgroups (sg = block * pairs + pair); segments as qmvs_multi.
-#define NI_QMVP_MULTI(NAME, EXACT)                                                                             \
+// ---- Token groups: each simdgroup reads its 4 weight rows once for NT token rows (qmvt_rows); the ceil(R / NT)
+// group simdgroups of a weight block share it through the core's cache. grid (threadgroups) of ceil(R / NT) x 2
+// simdgroups (sg = block * groups + group); segments as qmvs_multi. qmvp_multi: NT = 2 (token pairs).
+#define NI_QMVP_MULTI(NAME, EXACT, NT)                                                                         \
   [[kernel]] void NAME(                                                                                  \
       const device uint32_t* w0 [[buffer(0)]], const device bfloat* s0 [[buffer(1)]],                    \
       const device bfloat* b0 [[buffer(2)]], device float* y0 [[buffer(3)]],                             \
@@ -671,7 +674,7 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
       const device float* x [[buffer(16)]], constant QmvtParams& p [[buffer(17)]],                       \
       uint tgp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],             \
       uint lane [[thread_index_in_simdgroup]]) {                                                         \
-    const uint P = (p.R + 1) / 2, pair = sg % P, blk = sg / P;                                           \
+    const uint P = (p.R + NT - 1) / NT, grp = sg % P, blk = sg / P;                                      \
     uint seg = 0;                                                                                        \
     for (uint i = 1; i < p.nseg; ++i)                                                                    \
       if (tgp >= p.tg_begin[i]) seg = i;                                                                  \
@@ -681,11 +684,14 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
     const device uint32_t* W = seg == 0 ? w0 : seg == 1 ? w1 : seg == 2 ? w2 : w3;                        \
     const device bfloat* S = seg == 0 ? s0 : seg == 1 ? s1 : seg == 2 ? s2 : s3;                          \
     const device bfloat* B = seg == 0 ? b0 : seg == 1 ? b1 : seg == 2 ? b2 : b3;                          \
-    device float* Y = (seg == 0 ? y0 : seg == 1 ? y1 : seg == 2 ? y2 : y3) + 2 * pair * p.y_ld[seg];      \
-    const uint Rp = min(2u, p.R - 2 * pair);                                                             \
-    const device float* xp = x + 2 * pair * p.x_ld;                                                      \
-    if (p.bits[seg] == 8) qmvt_store<8, 2, 4, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane); \
-    else qmvt_store<4, 2, 4, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane);  \
+    device float* Y = (seg == 0 ? y0 : seg == 1 ? y1 : seg == 2 ? y2 : y3) + NT * grp * p.y_ld[seg];      \
+    const uint Rp = min(uint(NT), p.R - NT * grp);                                                       \
+    const device float* xp = x + NT * grp * p.x_ld;                                                      \
+    if (p.bits[seg] == 8) qmvt_store<8, NT, 4, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane); \
+    else qmvt_store<4, NT, 4, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane);  \
   }
-NI_QMVP_MULTI(qmvp_multi, false)
-NI_QMVP_MULTI(qmvp_multi_x, true)  // bitwise the decode kernels (a block drafter's 5-8 verify rows)
+NI_QMVP_MULTI(qmvp_multi, false, 2)
+// bitwise the decode kernels (a block drafter's 4-8 verify rows), 2, 3 or 4 token rows a simdgroup
+NI_QMVP_MULTI(qmvp_multi_x, true, 2)
+NI_QMVP_MULTI(qmvp3_multi_x, true, 3)
+NI_QMVP_MULTI(qmvp4_multi_x, true, 4)

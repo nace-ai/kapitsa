@@ -1027,19 +1027,28 @@ void test_qmvs_rows() {
     snprintf(nm, sizeof nm, "qmvs_multi R=%u == qmv2_multi_r2", R);
     report(nm, e, 0);
     for (int i = 0; i < 4; ++i) memset(yb[i]->f(), 0, size_t(R) * Ns[i] * 4);
-    for (const char* kn : {"qmvp_multi", "qmvp_multi_x"}) {
-      const bool exact = !strcmp(kn, "qmvp_multi_x");
+    for (const char* kn : {"qmvp_multi", "qmvp_multi_x", "qmvp3_multi_x", "qmvp4_multi_x"}) {
+      const bool exact = strcmp(kn, "qmvp_multi") != 0;
+      const uint32_t nt = kn[4] == '3' ? 3 : kn[4] == '4' ? 4 : 2;
       for (int i = 0; i < 4; ++i) memset(yb[i]->f(), 0, size_t(R) * Ns[i] * 4);
       run(kn, [&](Encoder& e) {
         for (int i = 0; i < 4; ++i) {
           e.buf(i * 4, Wq[i]->b); e.buf(i * 4 + 1, Sq[i]->b); e.buf(i * 4 + 2, Bq[i]->b); e.buf(i * 4 + 3, yb[i]->b);
         }
         e.buf(16, x.b); e.val(17, q);
-      }, tg, 1, 1, 64 * ((R + 1) / 2));
+      }, tg, 1, 1, 64 * ((R + nt - 1) / nt));
       if (exact) {  // the decode kernel's fused multiply-adds spelled out: bitwise
         e = 0;
         for (int i = 0; i < 4; ++i) e += memcmp(ya[i]->f(), yb[i]->f(), size_t(R) * Ns[i] * 4) == 0 ? 0 : 1;
-        snprintf(nm, sizeof nm, "qmvp_multi_x R=%u == qmv2_multi_r2", R);
+        if (e && getenv("FN_VERBOSE"))
+          for (int i = 0; i < 4; ++i) {
+            size_t bad = 0, first = SIZE_MAX;
+            for (size_t j = 0; j < size_t(R) * Ns[i]; ++j)
+              if (ya[i]->f()[j] != yb[i]->f()[j]) { ++bad; if (first == SIZE_MAX) first = j; }
+            if (bad) printf("   seg %d: %zu of %zu differ, first %zu (%g vs %g)\n", i, bad, size_t(R) * Ns[i], first,
+                            yb[i]->f()[first], ya[i]->f()[first]);
+          }
+        snprintf(nm, sizeof nm, "%s R=%u == qmv2_multi_r2", kn, R);
         report(nm, e, 0);
         continue;
       }
