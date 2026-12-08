@@ -186,6 +186,12 @@ same tokens with and without drafts before it (drafts extended, edited in the mi
 request interrupts) and that the request continues the drafts' state; `--measure` times the follow-up's first token
 without and after a draft.
 
+A thinking budget at the context's end (starts its own servers, takes the GPU lock):
+`python3 tests/test_think_cap_edge.py build/kapitsa ~/.cache/kapitsa/models/qwen3.5-4b-4bit` sends greedy capped
+requests whose reply runs into a 4,096-token context and checks that the MTP loop at depths 1 to 3, with
+`NI_TC_INLINE` on and off, writes the same generated token ids as `--spec 0` (from `NI_TRACE_TOKENS`, whose lines
+carry every generated id as `ids`).
+
 ## Layout
 
 - `src/server/`: the command line, the HTTP server, the coding-agent launchers and the chat page.

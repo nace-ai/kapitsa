@@ -3958,6 +3958,11 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // flight then has sampled a token not handled yet (tc_unhandled)
   int tc_rows = 0;
   bool tc_break = false, tc_unhandled = false;
+  // NI_TRACE_TOKENS=<file> (tests: batched against single-stream outputs): each speculative cycle's tokens and the
+  // margin between the two largest logits of the row that chose each, one JSON line per request at its end
+  static const char* trace_path = getenv("NI_TRACE_TOKENS") && *getenv("NI_TRACE_TOKENS") ? getenv("NI_TRACE_TOKENS")
+                                                                                         : nullptr;
+  std::vector<int> tr_ids;  // every handled token, in order (the trace's "ids")
   // Handles one generated token; returns false when generation must stop (finish is set), or when a speculative loop
   // gives the reply to the constrained loop (g_break).
   auto handle = [&](int t) -> bool {
@@ -3972,6 +3977,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       return false;
     }
     ++gen;
+    if (trace_path) tr_ids.push_back(t);
     if (live) live->tokens.store(gen, std::memory_order_relaxed);
     if (std::find(eos.begin(), eos.end(), t) != eos.end()) {
       finish = "stop";
@@ -4030,10 +4036,6 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     live->last.store(m, std::memory_order_relaxed);
     live->cycles.fetch_add(1, std::memory_order_relaxed);
   };
-  // NI_TRACE_TOKENS=<file> (tests: batched against single-stream outputs): each speculative cycle's tokens and the
-  // margin between the two largest logits of the row that chose each, one JSON line per request at its end
-  static const char* trace_path = getenv("NI_TRACE_TOKENS") && *getenv("NI_TRACE_TOKENS") ? getenv("NI_TRACE_TOKENS")
-                                                                                         : nullptr;
   std::vector<int> tr_tok;
   std::vector<float> tr_margin;
   const std::function<void(const float*, int, const int*)> trace_fn = [&](const float* rows, int m, const int* toks) {
@@ -4826,12 +4828,21 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     while (go) {
       const int fr = tc_inline ? tc.free_rows() : 0x7fffffff;  // unmasked samples this cycle may keep
       const int nf = fr == 0 ? tc.forced_left() : 0;            // a forced cycle: the forced tokens still to write
-      const int R = std::min(nf + 1, kForcedRows);              // its rows: tokens[P] and R - 1 forced tokens
-      const int rows = nf > 0 ? R - 1 : depth;                  // the cycle's rows after tokens[P]
+      // Near the context's end a cycle takes fewer rows: its last row is at most limit - 3, the last position the plain
+      // steps feed, so the reply ends at the same token with any depth (and with NI_TC_INLINE on or off).
+      const int fit = s.limit - 3 - P;                          // the most rows after tokens[P] that fit
+      if (fit < 0) {
+        finish = "length";
+        res.context_full = true;
+        break;
+      }
+      const int R = std::min({nf + 1, kForcedRows, fit + 1});  // its rows: tokens[P] and R - 1 forced tokens
+      const int d = std::min(depth, fit);                       // a drafting cycle's drafts
+      const int rows = nf > 0 ? R - 1 : d;                      // the cycle's rows after tokens[P]
       if (P + rows + 2 >= s.cap) {
         // the KV cache grows between cycles; only the prompt's deferred MTP history can still be in flight
         if (mtp_e) mtp_e->wait();
-        if (P + rows + 2 >= s.limit || !grow_kv(std::min(s.limit, P + rows + 3), park)) {
+        if (!grow_kv(std::min(s.limit, P + rows + 3), park)) {
           finish = "length";
           res.context_full = true;
           break;
@@ -4870,15 +4881,15 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         continue;
       }
       auto e2 = g.begin();
-      q35_->encode_mtp(*e2, s, P - c, c, P - c + 1, hsrc, h_row0, P + 1);
-      for (int k = 2; k <= depth; ++k)
+      q35_->encode_mtp(*e2, s, P - c, c, P - c + 1, hsrc, h_row0, d > 0 ? P + 1 : -1);
+      for (int k = 2; k <= d; ++k)
         q35_->encode_mtp(*e2, s, P + k - 2, 1, P + k - 1, q35_->mtp_post(), k == 2 ? c - 1 : 0, P + k, false);
-      q35_->encode_verify(*e2, s, P, depth + 1, sp, uint32_t(P));
+      q35_->encode_verify(*e2, s, P, d + 1, sp, uint32_t(P));
       e2->commit_and_wait();
       const int* y = q35_->samples();
       int* tk = s.tokens();
       int a = 0;
-      while (a < depth && tk[P + 1 + a] == y[a]) ++a;
+      while (a < d && tk[P + 1 + a] == y[a]) ++a;
       if (fr > 0 && a + 1 > fr) a = fr - 1;  // (NI_TC_INLINE: the samples from the first forced position on are not taken)
       tk[P + a + 1] = y[a];
       // emit up to a+1 tokens; m = how many were consumed before stopping
@@ -5080,11 +5091,13 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   else if (depth > 0 && spec_cycles_ > 0)
     logd("spec: %.2f accepted/drafted over %ld cycles", double(spec_accepted_) / (spec_cycles_ * depth), spec_cycles_);
   res.decode_ms = now_ms() - t1;
-  if (trace_path) {  // one line: the prompt (FNV-1a of its ids), the first token, then each cycle's tokens and margins
+  if (trace_path) {  // one line: the prompt (FNV-1a of its ids), the first token, each cycle's tokens and margins, and
+                     // every generated token (ids), whichever loop handled it
     uint64_t h = 1469598103934665603ull;
     for (int t : prompt) h = (h ^ uint64_t(uint32_t(t))) * 1099511628211ull;
     nlohmann::json j{{"prompt_hash", std::to_string(h)}, {"prompt_tokens", n}, {"temperature", r.temperature},
-                     {"first", s.tokens()[n]}, {"tokens", tr_tok}, {"margins", tr_margin}, {"batched", res.batched}};
+                     {"first", s.tokens()[n]}, {"tokens", tr_tok}, {"margins", tr_margin}, {"ids", tr_ids},
+                     {"batched", res.batched}};
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
     if (FILE* f = fopen(trace_path, "a")) {
