@@ -1,4 +1,4 @@
-// The coding agents `kapitsa claude|codex|opencode|pi|hermes|aider|goose|copilot` starts against a Kapitsa server: the command
+// The coding agents `kapitsa claude|codex|opencode|pi|omp|hermes|aider|goose|copilot` starts against a Kapitsa server: the command
 // line, the environment and the files that point each one at the server, its model and its context window.
 #pragma once
 #include <map>
@@ -14,7 +14,7 @@ struct AgentServer {
   int context = 0;       // its context window (tokens)
   std::string api_key;   // the server's --api-key, or "" (the clients still need some key)
   // The other models it loads when a request names one (a server started with --allow-switch), each with the context
-  // it would run with: Pi lists them beside `model`, and picking one there switches the server to it
+  // it would run with: Pi and omp list them beside `model`, and picking one there switches the server to it
   std::vector<std::pair<std::string, int>> switch_to;
 };
 
@@ -31,7 +31,7 @@ bool known_agent(const std::string& name);
 std::string agent_install_hint(const std::string& name);
 // The launch of `name` (its executable at `path`) with the user's arguments. `env`: the current environment (an
 // opencode configuration in OPENCODE_CONFIG_CONTENT is kept, with the server added); `major`: the client's major
-// version, -1 when unknown; `dir`: a folder of Kapitsa's for the files a client reads (Pi's provider). Throws
+// version, -1 when unknown; `dir`: a folder of Kapitsa's for the files a client reads (Pi's and omp's providers). Throws
 // std::runtime_error when OPENCODE_CONFIG_CONTENT is not a JSON object.
 AgentLaunch agent_launch(const std::string& name, const std::string& path, const AgentServer& s,
                          const std::vector<std::string>& args, const std::map<std::string, std::string>& env, int major,
