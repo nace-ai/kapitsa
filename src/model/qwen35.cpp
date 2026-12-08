@@ -2757,8 +2757,17 @@ static bool qmtf_on(int bits, int gs) {
   }();
   return on && (((bits == 3 || bits == 5 || bits == 8) && gs == 64) || (bits == 4 && gs == 32));
 }
+// The MoE router and shared-expert gate (L.gate) take the tile too (NI_QMTF_GATE, default on; =0 keeps them on
+// qmm_b8_m32_n32 as NI_QMM8=1 does on the simdgroup path). The tile's half fma decode rounds the same exact q * s + b
+// once to half as qmm_b8's float decode does, so the change is the K reduction's order, which moves routing near-ties
+// as any reorder does (Qwen4-35B-A3B on the Mac mini M6: 1280 of 27,950 ms of a 31K prefill on qmm_b8_m32_n32).
+static bool qmtf_gate() {
+  static const bool on = env_int("NI_QMTF_GATE", 1) != 0;
+  return on;
+}
 static bool qmtf_for(const QLinear& L, int M) {
-  return M >= 64 && qmtf_on(L.bits, L.gs) && L.K % 64 == 0 && (L.bits != 8 || qmm8_for(L));
+  return M >= 64 && qmtf_on(L.bits, L.gs) && L.K % 64 == 0 &&
+         (L.bits != 8 || qmm8_for(L) || (L.gate && qmm8_on() && qmtf_gate()));
 }
 
 // Exported for Qwen4Exp's NI_HC_FUSE gate (declared in qwen35.h): enc_qmm_large's tensor-tile branches run only
