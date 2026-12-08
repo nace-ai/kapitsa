@@ -173,6 +173,9 @@ class Qwen4Exp : public Qwen35 {
   // the verify's per-row MoE reads every row's experts: no dynamic verify depth (Qwen4-35B-A3B, Mac mini M6, DFlash2
   // depth 5: 96.6 tok/s without it, 91.6 with tau 0.5)
   bool verify_row_limit_ok() const override { return false; }
+  // no batched verify: encode_verify_multi runs Qwen35's layers, not these (hyper-connections, n-gram rows, QSA);
+  // concurrent requests take turns instead
+  bool verify_multi_ok() const override { return false; }
   bool block_drafter_ok() const override { return cfg_.hc_next_mix; }
 
   // Debug (tools/fn_eval): the residual stream after the last pass, rows of hc * hidden floats

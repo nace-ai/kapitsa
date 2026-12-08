@@ -437,6 +437,9 @@ class Qwen35 : public Model {
   // verify depth pays only where it does. Elsewhere every drafted row costs its experts anyway, and the limit would only
   // drop tokens the verify already computed.
   virtual bool verify_row_limit_ok() const { return true; }
+  // Whether encode_verify_multi (several requests' rows in one batched verify, qwen35_v8.cpp) runs this model: it
+  // encodes Qwen35's own layers, so a subclass with other layers (Qwen4Exp) must not be batched through it.
+  virtual bool verify_multi_ok() const { return true; }
   // Row-independent MoE numerics in the 8-row verify (every routed expert as an MMA tile, no scalar
   // passes for 1-2-row experts): a row's logits then depend only on the rows before it, not on how the
   // other rows route. A speculative sampler that needs p(. | prefix) exactly sets it (~3% slower verify).

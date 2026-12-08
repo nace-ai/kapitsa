@@ -1744,6 +1744,7 @@ int Engine::batch_rows(int n) const {
 
 bool Engine::batch_wanted() const {
   if (!dfl_ && !lili_) return false;
+  if (q35_ && !q35_->verify_multi_ok()) return false;  // its batched verify would run another model's layers
   int n = 0;  // requests decoding (not waiting for memory)
   for (const Slot& o : slots_) n += o.busy && o.decoding && o.mem_wait == Slot::MemWait::none;
   // join the running batch: it is to take every decoding request (its runner waits for them when fewer rows do not

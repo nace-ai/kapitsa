@@ -1505,6 +1505,7 @@ void Qwen35::encode_verify_multi(Encoder& e, const std::vector<VerifyGroup>& gro
     R += gr.R;
   }
   if (groups.empty() || R > 8) fatal("encode_verify_multi: %d rows", R);
+  if (!verify_multi_ok()) fatal("encode_verify_multi: not this model's layers");
   if (v8_rlim_) fatal("encode_verify_multi: a verify row limit is set");
   if (v8_tree_) fatal("encode_verify_multi: a verify tree is set");
   v8_alloc();
