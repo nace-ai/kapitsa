@@ -1432,6 +1432,12 @@ bool qsa_rowfuse_on(uint32_t R, uint32_t NH, uint32_t HD, uint32_t nb) {
   const uint32_t H4 = HD / 4;
   return on && R >= 2 && R <= 8 && HD % 4 == 0 && NH <= 4 && H4 <= 32 && nb > 8;
 }
+// A prefill chunk's indexer scores eight rows per threadgroup (qsa_score_tile): each block's key is read once for the
+// eight, every score is qsa_score's expression in its order. NI_QSA_TILE=0 keeps qsa_score.
+bool qsa_tile_on(uint32_t R, uint32_t NH, uint32_t HD) {
+  static const bool on = [] { const char* v = getenv("NI_QSA_TILE"); return !v || atoi(v) != 0; }();
+  return on && R >= 16 && NH <= 4 && HD % 4 == 0 && HD <= 128;
+}
 struct AttnSparseParams {
   uint32_t Hq, Hkv, chunk, max_seq;
   float scale;
@@ -1462,10 +1468,11 @@ void Qwen4Exp::enc_qsa_select(Encoder& e, const Buffer& bk, int R, int pos0, int
     e.val(3, p);
     e.dispatch((nb + 127) / 128, (uint32_t(R) + 3) / 4, 1, 64);
   } else {
-    e.use(pipe("qsa_score"));
+    const bool tile = qsa_tile_on(uint32_t(R), uint32_t(c4_.ix_heads), uint32_t(c4_.ix_dim));
+    e.use(pipe(tile ? "qsa_score_tile" : "qsa_score"));
     e.buf(0, iq_, size_t(iq_row0) * c4_.ix_heads * c4_.ix_dim * 4); e.buf(1, bk); e.buf(2, qscore_);
     e.val(3, p);
-    e.dispatch((nb + 255) / 256, uint32_t(R), 1, 256);
+    e.dispatch((nb + 255) / 256, tile ? (uint32_t(R) + 7) / 8 : uint32_t(R), 1, 256);
   }
   e.use(pipe("qsa_select"));
   e.buf(0, qscore_); e.buf(1, qidx_); e.buf(2, qcnt_);
@@ -1520,10 +1527,11 @@ void Qwen4Exp::enc_qsa_mask(Encoder& e, const Buffer& bk, int R, int pos0, int r
     e.val(3, p);
     e.dispatch((nb + 127) / 128, (uint32_t(R) + 3) / 4, 1, 64);
   } else {
-    e.use(pipe("qsa_score"));
+    const bool tile = qsa_tile_on(uint32_t(R), uint32_t(c4_.ix_heads), uint32_t(c4_.ix_dim));
+    e.use(pipe(tile ? "qsa_score_tile" : "qsa_score"));
     e.buf(0, iq_, size_t(row0) * c4_.ix_heads * c4_.ix_dim * 4); e.buf(1, bk); e.buf(2, qscore_);
     e.val(3, p);
-    e.dispatch((nb + 255) / 256, uint32_t(R), 1, 256);
+    e.dispatch((nb + 255) / 256, tile ? (uint32_t(R) + 7) / 8 : uint32_t(R), 1, 256);
   }
   e.use(pipe("qsa_select_mask"));
   e.buf(0, qscore_); e.buf(1, qmask_, size_t(row0) * mwords * 4); e.buf(2, qcnt_);
