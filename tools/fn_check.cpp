@@ -1027,9 +1027,13 @@ void test_qmvs_rows() {
     snprintf(nm, sizeof nm, "qmvs_multi R=%u == qmv2_multi_r2", R);
     report(nm, e, 0);
     for (int i = 0; i < 4; ++i) memset(yb[i]->f(), 0, size_t(R) * Ns[i] * 4);
-    for (const char* kn : {"qmvp_multi", "qmvp_multi_x", "qmvp3_multi_x", "qmvp4_multi_x"}) {
+    for (const char* kn : {"qmvp_multi", "qmvpx_n2_r4", "qmvpx_n2_r8"}) {
       const bool exact = strcmp(kn, "qmvp_multi") != 0;
-      const uint32_t nt = kn[4] == '3' ? 3 : kn[4] == '4' ? 4 : 2;
+      const uint32_t nt = exact ? uint32_t(kn[7] - '0') : 2;
+      const uint32_t rpt = exact ? 2 * uint32_t(atoi(kn + 10)) : 8;  // weight rows a threadgroup
+      tg = 0;
+      for (int i = 0; i < 4; ++i) q.tg_begin[i] = tg, tg += (Ns[i] + rpt - 1) / rpt;
+      q.tg_begin[4] = tg;
       for (int i = 0; i < 4; ++i) memset(yb[i]->f(), 0, size_t(R) * Ns[i] * 4);
       run(kn, [&](Encoder& e) {
         for (int i = 0; i < 4; ++i) {

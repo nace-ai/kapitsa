@@ -82,7 +82,7 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
     // the LM head on the M5 Max); else a simdgroup per token row. The pair kernel needs 2 * ceil(R / 2)
     // simdgroups (pair = sg % ceil(R/2), blk = sg / ceil(R/2)): threads must scale with ceil(R / 2) or blk
     // collapses to 0 and half of every weight tile goes unread.
-    // A block drafter's verify (exact_rows_: 4-8 rows, its LM head included) takes qmvp_multi_x, the pair kernel with
+    // A block drafter's verify (exact_rows_: 4-8 rows, its LM head included) takes qmvpx, the pair kernel with
     // the decode kernels' fused multiply-adds spelled out: bitwise a decode step's rows, so greedy text equals
     // --spec 0's (12 of 12 prompts on Qwen4-35B-A3B, Mac mini M6; the plain pair kernel's ~2e-7 changed 1 of 12).
     // qmvs_multi's simdgroup per row would read each weight block R times (335 vs 168 us a call at 5 rows of the
@@ -90,13 +90,15 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
     const bool pairx = sp0 && exact_rows_ && R >= 4 && R <= 8;
     const bool pair = sp0 && !pairx && (R == 4 || (pair8 && R == 8));
     const bool qmvp = pair || pairx;
-    // Token rows per simdgroup of the exact kernel: fewer simdgroups re-read each weight block, until the rows'
-    // registers cost more than the reads save (Mac mini M6, us a call over a verify pass's 122 calls, NT 2 / 3 / 4:
-    // 4 rows 125.7 / 145.6 / 128.2, 6 rows 160.3 / 147.4 / 181.8, 8 rows 213.3 / 205.7 / 187.6). Each row's sums
-    // keep their order, so every NT is bitwise the decode kernels' (fn_check).
-    const int nt = pairx ? (R <= 4 ? 2 : R <= 6 ? 3 : 4) : 2;
-    e.use(pipe4(pairx ? (nt == 4 ? "qmvp4_multi_x" : nt == 3 ? "qmvp3_multi_x" : "qmvp_multi_x")
-                      : pair ? "qmvp_multi" : sp0 ? "qmvs_multi" : "qmvs_multi_" + f0.fmt()));
+    // The exact kernel's shape: 2 token rows a simdgroup, 4 weight rows at 4 rows and 8 at 5-8 (more weight rows share
+    // each x read, until registers cost more than the reads save). Mac mini M6, us a call over a verify pass's 122
+    // calls, (token rows, weight rows) (1,8) / (2,8) / (3,8) / (4,8) / (2,4): 4 rows 119.4 / 125.1 / 125.5 / 125.8 /
+    // 116.0; 6 rows 155.1 / 122.0 / 128.8 / 160.8 / 124.1; 8 rows 201.7 / 145.9 / 168.1 / 163.9 / 156.2. Each row's sums
+    // keep their order, so every shape is bitwise the decode kernels' (fn_check).
+    const int nt = 2, wr = pairx && R > 4 ? 8 : 4;
+    const std::string xk = "qmvpx_n" + std::to_string(nt) + "_r" + std::to_string(wr);
+    e.use(pipe4(pairx ? xk : pair ? "qmvp_multi" : sp0 ? "qmvs_multi" : "qmvs_multi_" + f0.fmt()));
+    const uint32_t rpt = uint32_t(2 * wr);  // weight rows a threadgroup
     struct {
       uint32_t K, R, nseg, x_ld, N[4], tg_begin[5], bits[4], y_ld[4], add[4];
     } p{};
@@ -113,7 +115,7 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
         p.y_ld[i] = sg.y_ld ? sg.y_ld : sg.L->N;
         p.add[i] = sg.add ? 1u : 0u;
         p.tg_begin[i] = tg;
-        tg += (sg.L->N + 7) / 8;
+        tg += (sg.L->N + rpt - 1) / rpt;
       }
       e.buf(int(i * 4 + 0), sg.L->w->buf);
       e.buf(int(i * 4 + 1), sg.L->s->buf);

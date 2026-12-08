@@ -6,8 +6,8 @@
 // Kernels whose per-row code is the decode kernels' (qmvs_multi, hc_*3, moe4_*) give verify rows bitwise equal to
 // decode steps (tools/fn_check, FN_ROWS=1). qmvt_rows (qmvp_multi, 4 rows): each simdgroup reads its weight rows once
 // for NT token rows, x from device memory; the same formula as qmv2_rows (16 values per lane, lanes 512 values apart,
-// the shift-free dequant), which fast math may sum in another order (~1e-7 relative); qmvp_multi_x spells out the
-// decode kernels' fused multiply-adds and is bitwise their rows.
+// the shift-free dequant), which fast math may sum in another order (~1e-7 relative); qmvpx spells out the
+// decode kernels' fused multiply-adds and is bitwise their rows (qmvpx_n<token rows>_r<weight rows>).
 struct QmvtParams {
   uint K, R, nseg, x_ld;
   uint N[4];
@@ -25,6 +25,10 @@ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales, 
   constexpr uint MASK = (1u << BITS) - 1u;
   constexpr int VPL = 16;
   constexpr int WORDS = VPL / PER_WORD;
+  // BYTES (EXACT, 4 or 8 bits): the weights as their whole values and x unscaled, where the shift-free dequant
+  // multiplies q * 2^(BITS j) by x * 2^(-BITS j): the same real product, so every fused multiply-add rounds to the same
+  // float, for one or two conversions a word instead of a mask and a conversion a weight
+  constexpr bool BYTES = EXACT && (BITS == 8 || BITS == 4);
   const uint wpr = K / PER_WORD, gpr = K / 64;
   uint rows[ROWS];
   for (int r = 0; r < ROWS; ++r) {
@@ -41,7 +45,7 @@ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales, 
         float4 v = xp[i];
         xsum[t] += v.x + v.y + v.z + v.w;
         for (int e = 0; e < 4; ++e)
-          xv[t][i * 4 + e] = v[e] * float(1.0f / float(1u << (BITS * ((i * 4 + e) % PER_WORD))));
+          xv[t][i * 4 + e] = BYTES ? v[e] : v[e] * float(1.0f / float(1u << (BITS * ((i * 4 + e) % PER_WORD))));
       }
     }
     const uint g = k0 / 64, wo = k0 / PER_WORD;
@@ -58,16 +62,22 @@ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales, 
       const float s = float(scales[rows[r] * gpr + g]), b = float(biases[rows[r] * gpr + g]);
       float d[NT];
       for (int t = 0; t < NT; ++t) d[t] = 0.0f;
-      for (int i = 0; i < WORDS; ++i)
+      for (int i = 0; i < WORDS; ++i) {
+        // BYTES: a word's weights as whole numbers in one or two conversions (4-bit: the low nibbles of its bytes
+        // are weights 0, 2, 4, 6, the high ones 1, 3, 5, 7)
+        const float4 wb = float4(as_type<uchar4>(BITS == 8 ? wv[i] : wv[i] & 0x0F0F0F0Fu));
+        const float4 wh = float4(as_type<uchar4>((wv[i] >> 4) & 0x0F0F0F0Fu));
         for (int j = 0; j < PER_WORD; ++j) {
-          const float wf = float(wv[i] & (MASK << (BITS * j)));
+          const float wf = BYTES ? (BITS == 8 || (j & 1) == 0 ? wb[(BITS == 8 ? j : j >> 1) & 3] : wh[(j >> 1) & 3])
+                                 : float(wv[i] & (MASK << (BITS * j)));
           if (EXACT)
             for (int t = 0; t < NT; ++t) d[t] = metal::fma(wf, xv[t][i * PER_WORD + j], d[t]);
           else
             for (int t = 0; t < NT; ++t) d[t] += wf * xv[t][i * PER_WORD + j];
         }
+      }
       // EXACT: the fused multiply-adds the decode kernels' sums compile to (qmv2_multi_r2, qmvs_row), spelled out, so
-      // every row is theirs to the bit (fn_check kernels: qmvp_multi_x R=2..8 == qmv2_multi_r2); the plain form lets
+      // every row is theirs to the bit (fn_check kernels: qmvpx_* R=2..8 == qmv2_multi_r2); the plain form lets
       // fast math contract the token-interleaved sums differently (~2e-7 off) but runs ~20% faster (two dependent
       // operations a step on each accumulator against one: M6, 132.8 vs 160.3 us a call at 5 rows)
       if (EXACT)
@@ -661,7 +671,7 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
 // ---- Token groups: each simdgroup reads its 4 weight rows once for NT token rows (qmvt_rows); the ceil(R / NT)
 // group simdgroups of a weight block share it through the core's cache. grid (threadgroups) of ceil(R / NT) x 2
 // simdgroups (sg = block * groups + group); segments as qmvs_multi. qmvp_multi: NT = 2 (token pairs).
-#define NI_QMVP_MULTI(NAME, EXACT, NT)                                                                         \
+#define NI_QMVP_MULTI(NAME, EXACT, NT, ROWS)                                                                       \
   [[kernel]] void NAME(                                                                                  \
       const device uint32_t* w0 [[buffer(0)]], const device bfloat* s0 [[buffer(1)]],                    \
       const device bfloat* b0 [[buffer(2)]], device float* y0 [[buffer(3)]],                             \
@@ -678,7 +688,7 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
     uint seg = 0;                                                                                        \
     for (uint i = 1; i < p.nseg; ++i)                                                                    \
       if (tgp >= p.tg_begin[i]) seg = i;                                                                  \
-    const uint row0 = ((tgp - p.tg_begin[seg]) * 2 + blk) * 4;                                           \
+    const uint row0 = ((tgp - p.tg_begin[seg]) * 2 + blk) * ROWS;                                        \
     const uint N = p.N[seg];                                                                              \
     if (row0 >= N) return;                                                                                \
     const device uint32_t* W = seg == 0 ? w0 : seg == 1 ? w1 : seg == 2 ? w2 : w3;                        \
@@ -687,11 +697,10 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
     device float* Y = (seg == 0 ? y0 : seg == 1 ? y1 : seg == 2 ? y2 : y3) + NT * grp * p.y_ld[seg];      \
     const uint Rp = min(uint(NT), p.R - NT * grp);                                                       \
     const device float* xp = x + NT * grp * p.x_ld;                                                      \
-    if (p.bits[seg] == 8) qmvt_store<8, NT, 4, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane); \
-    else qmvt_store<4, NT, 4, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane);  \
+    if (p.bits[seg] == 8) qmvt_store<8, NT, ROWS, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane); \
+    else qmvt_store<4, NT, ROWS, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane);  \
   }
-NI_QMVP_MULTI(qmvp_multi, false, 2)
-// bitwise the decode kernels (a block drafter's 4-8 verify rows), 2, 3 or 4 token rows a simdgroup
-NI_QMVP_MULTI(qmvp_multi_x, true, 2)
-NI_QMVP_MULTI(qmvp3_multi_x, true, 3)
-NI_QMVP_MULTI(qmvp4_multi_x, true, 4)
+NI_QMVP_MULTI(qmvp_multi, false, 2, 4)
+// bitwise the decode kernels (a block drafter's 4-8 verify rows): 2 token rows, 4 or 8 weight rows a simdgroup
+NI_QMVP_MULTI(qmvpx_n2_r8, true, 2, 8)
+NI_QMVP_MULTI(qmvpx_n2_r4, true, 2, 4)
