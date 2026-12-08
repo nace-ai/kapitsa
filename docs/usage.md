@@ -783,9 +783,11 @@ model writes its reply in the same turn.
   field counts the capped block only. The alternative, capping every block so that the budget bounds the reply's total
   reasoning, has not been tried.
 - **How it decodes:** the forced token is a mask on the rows a step samples, the one structured output uses, so
-  speculative decoding stays exact. DFlash2 and KFlash cycles and batched requests mask their rows near the cap. MTP,
-  LiLiCorr, prompt lookup, Dory's drafts and plain decoding hand over to masked plain steps before a sample can reach
-  it, and the rest of that reply decodes at plain-step speed. A capped Nemotron-H request decodes outside batches until
+  speculative decoding stays exact. DFlash2 and KFlash cycles and batched requests mask their rows near the cap. The
+  MTP loop (no grammar) keeps only the samples before the cap, feeds the forced tokens itself as verify rows and goes
+  on drafting for the reply (`NI_TC_INLINE=0`: it hands over as below). LiLiCorr, prompt lookup, Dory's drafts and
+  plain decoding hand over to masked plain steps before a sample can reach it, and the rest of that reply decodes at
+  plain-step speed. A capped Nemotron-H request decodes outside batches until
   its reasoning ends, or for the rest of the reply once it has handed over. Without a budget no row is masked.
   Clover's own decoding modes apply their generation_config controls instead.
 - **Where it applies:** a model whose tokenizer has a `</think>` token, with thinking on. Elsewhere (Nemotron Nano 9B v2,
@@ -1422,6 +1424,7 @@ KFlash's knobs are `NI_KFLASH_<NAME>`; each was `NI_DFLASH_<NAME>` before #362 a
 | `HF_TOKEN` | the token `hf auth login` saved | Hugging Face token for gated or private repos. |
 | `HF_ENDPOINT` | `https://huggingface.co` | A Hugging Face mirror. |
 | `HF_HOME`, `HF_HUB_CACHE` | `~/.cache/huggingface`, `$HF_HOME/hub` | The Hugging Face cache, whose files downloads reuse. |
+| `NI_TC_INLINE` | on | A thinking budget's close in the MTP loop: the loop feeds the forced tokens itself and the reply keeps the MTP drafts. `0` hands the reply over to masked plain steps before the cap, as the other loops do. A request with a grammar always hands over. |
 | `NI_LOG` | `1` | `0` quiet, `1` a line per request with its timings, `2` debug. |
 | `NI_QWEN_SAMPLE_SG` | on for Apple10 (M5); off on M1–M4 | Qwen35 ordinary sampling: SIMD stage-1 top-k selection when K >= 8. Read at model load; `1` explicitly enables it on older Macs, `0` keeps the original selection on any Mac. Greedy, smaller K, stage 2 and speculative verification are unchanged. The M4 Pro measurements used the new path; reproducing them on M4 now requires `1`. |
 | `NI_V8_PACKED_COEFF_NF1` | on for Qwen3.5 4B and 9B on M3 and M4 Macs (apple_family == 9) with ≥ 24 GiB RAM | Prepacked 4-bit/group-64 verify and local v1 DFlash2 projections with lossless BF16 coefficient encoding. The 4B adds about 2.44 GiB with its default drafter; 8/16 GB M3/M4 Macs don't pay that by default. For 9B, only 4-bit/group-64 down projections are eligible. The legacy 4-bit target plus local v1 drafter adds 977.2 MiB. The catalog's mixed 4/5-bit Nace Q4 target has 5-bit down projections, so it packs zero static target projections. `0` disables packing. Other shapes/formats keep their existing kernels. Widened from M4 10-core/M4 Pro 20-core to M3/M4 (family 9) with a 24 GiB RAM floor (#393); 9B not verified on M3 (not available on M3 Pro). |
