@@ -82,8 +82,15 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
     // the LM head on the M5 Max); else a simdgroup per token row. The pair kernel needs 2 * ceil(R / 2)
     // simdgroups (pair = sg % ceil(R/2), blk = sg / ceil(R/2)): threads must scale with ceil(R / 2) or blk
     // collapses to 0 and half of every weight tile goes unread.
-    const bool qmvp = sp0 && (R == 4 || (pair8 && R == 8));
-    e.use(pipe4(qmvp ? "qmvp_multi" : sp0 ? "qmvs_multi" : "qmvs_multi_" + f0.fmt()));
+    // A block drafter's verify (exact_rows_: 4-8 rows, its LM head included) takes qmvp_multi_x, the pair kernel with
+    // the decode kernels' fused multiply-adds spelled out: bitwise a decode step's rows, so greedy text equals
+    // --spec 0's (12 of 12 prompts on Qwen4-35B-A3B, Mac mini M6; the plain pair kernel's ~2e-7 changed 1 of 12).
+    // qmvs_multi's simdgroup per row would read each weight block R times (335 vs 168 us a call at 5 rows of the
+    // 35B's 8-bit projections). 2 and 3 rows keep qmvs_multi, bitwise a step's; the MTP verify keeps qmvp_multi.
+    const bool pairx = sp0 && exact_rows_ && R >= 4 && R <= 8;
+    const bool pair = sp0 && !pairx && (R == 4 || (pair8 && R == 8));
+    const bool qmvp = pair || pairx;
+    e.use(pipe4(pairx ? "qmvp_multi_x" : pair ? "qmvp_multi" : sp0 ? "qmvs_multi" : "qmvs_multi_" + f0.fmt()));
     struct {
       uint32_t K, R, nseg, x_ld, N[4], tg_begin[5], bits[4], y_ld[4], add[4];
     } p{};
@@ -125,7 +132,21 @@ void Qwen4Exp::enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer) 
   const int D = cfg_.hidden, k = cfg_.top_k;
   static const bool old = env_on("NI_ROWS_OLD");
   if (old || cfg_.experts != 512 || k > 16) {
-    enc_moe_rows(e, L, R, yb_, mtp_layer, &xrn_);
+    // 256 experts (Qwen4-35B-A3B): the router and the shared-expert gate on this model's row kernels (qmvs / qmvp,
+    // the same per-row arithmetic at any R), then Qwen35's per-row experts. Qwen35's own router takes its 8-row X8
+    // GEMM from 5 rows, whose logits sit ~1e-4 off the step's: enough to swap near-tied experts, and a 6-row
+    // block-drafter verify changed greedy text on 10 of 12 prompts against --spec 0 (Mac mini M6; 1 of 12 with this
+    // router). NI_ROWS_OLD=1: Qwen35's router.
+    const bool own = !old && !L.eg.iq && !mtp_layer;
+    if (own) {
+      enc_rows(e, {{&L.router, rlog_}, {&L.shared_gate, slog_}}, xrn_, R);
+      kp::Topk tp{uint32_t(cfg_.experts), uint32_t(k), cfg_.norm_topk ? 1u : 0u};
+      e.use(pipe4(cfg_.experts == 256 && k <= 8 ? "moe_topk256_rows" : "moe_topk_rows"));
+      e.buf(0, rlog_); e.buf(1, slog_); e.buf(2, ridx_); e.buf(3, rwts_);
+      e.val(4, tp);
+      e.dispatch(uint32_t(R), 1, 1, 32);
+    }
+    enc_moe_rows(e, L, R, yb_, mtp_layer, &xrn_, own);
     return;
   }
   // streamed experts: the next layer's router on the same rows too (its top-k is read ahead during this layer)
@@ -304,7 +325,8 @@ void Qwen4Exp::enc_attn4_rows(Encoder& e, const Seq& s, const Layer& L, const Qw
 }
 
 void Qwen4Exp::encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingParams& sp, uint32_t step, bool v8) {
-  (void)v8;  // no 8-row path (no block drafter binds to this model)
+  // v8: a block drafter's verify (DFlash2), whose rows must be bitwise a decode step's (enc_rows)
+  exact_rows_ = v8;
   if (R < 1 || R > kMaxVerify) fatal("encode_verify: R=%d", R);
   if (pos + R + 1 >= s.cap) fatal("context full (%d)", s.cap);
   const int D = cfg_.hidden;
@@ -346,6 +368,7 @@ void Qwen4Exp::encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingP
   e.buf(0, cand_v_); e.buf(1, cand_i_); e.buf(2, samp_);
   e.val(3, sr);
   e.dispatch(uint32_t(R), 1, 1, 1024);
+  exact_rows_ = false;
 }
 
 void Qwen4Exp::enc_verify_layers(Encoder& e, Seq& s, int pos, int R, const Buffer& rows, uint64_t ticket) {
@@ -359,6 +382,7 @@ void Qwen4Exp::enc_verify_layers(Encoder& e, Seq& s, int pos, int R, const Buffe
       enc_ple_rows(e, s, R, pos, rows);
     }
     enc_gr_rows(e, F.ga, R, x_, 0, i > 0 && i != c4_.ple_layer, injM_, injA_, xrn_, uint32_t(D));
+    enc_capture_mix(e, i - 1, pos, R, xrn_, uint32_t(D), false);
     if (L.linear) enc_gdn4_rows(e, s, i, L, R);
     else enc_attn4_rows(e, s, L, F, s.kc[size_t(i)], s.vc[size_t(i)], s.ixk[size_t(i)], s.ixb[size_t(i)], pos, R);
     enc_gr_rows(e, F.gm, R, x_, 0, true, injA_, injM_, xrn_, uint32_t(D));

@@ -207,12 +207,14 @@ struct DflQk {
 struct DflAttn {
   uint32_t P, lo, chunk, nsplit;
   float scale;
+  uint32_t causal = 0;
 };
 
 struct DflAttnQk {
   uint32_t P, lo, chunk, nsplit;
   float scale, eps;
   uint32_t q_ld, kv_ld;
+  uint32_t causal = 0;
 };
 
 struct DflAttnRed {

@@ -161,7 +161,8 @@ static std::vector<std::string> config_problems(const json& c, const Qwen35Confi
   }
   check(c.value("architectures", json::array()) == json::array({"DFlash2DraftModel"}), "architecture");
   check(c.contains("dflash_config"), "dflash_config");
-  check(c.contains("is_causal") && c["is_causal"] == false, "is_causal false");
+  // is_causal true (RadixArk's Qwen4-35B-A3B draft): its block rows were trained to see the rows up to their own
+  check(c.contains("is_causal") && c["is_causal"].is_boolean(), "is_causal");
   bool sliding = NL > 0 && c.contains("layer_types") && c["layer_types"].size() == size_t(NL);
   if (sliding)
     for (auto& lt : c["layer_types"]) sliding = sliding && lt == "sliding_attention";
@@ -177,7 +178,7 @@ static std::vector<std::string> config_problems(const json& c, const Qwen35Confi
   check(dc.value("block_size", 0) == DFlash2::kB || dc.value("block_size", 0) == 16, "block 8 or 16");
   // any theta: the inverse frequencies come from it at load (inv_freq_; incoai's Flash-Next draft has 1e4, the others 1e7)
   check(theta > 0 && rope_type == "default", "default rope");
-  check(nq == 32 && nkv == 8 && hd == 128, "heads 32/8 x 128");
+  check(((nq == 32 && nkv == 8) || (nq == 16 && nkv == 2)) && hd == 128, "heads 32/8 or 16/2 x 128");
   check(c.value("rms_norm_eps", 1e-6f) == 1e-6f, "eps 1e-6");
   check(dc.value("input_embedding_scale", 1.0) == 1.0 && dc.value("output_multiplier", 1.0) == 1.0 &&
             dc.value("final_logit_softcapping", json()).is_null() && c.value("final_logit_softcapping", json()).is_null(),
@@ -187,14 +188,17 @@ static std::vector<std::string> config_problems(const json& c, const Qwen35Confi
   check(vocab == t.vocab, "vocab == target vocab");
   bool in_range = dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array() && !dc["target_layer_ids"].empty();
   if (in_range)
-    for (auto& v : dc["target_layer_ids"]) in_range = in_range && v.is_number_integer() && v >= 0 && v < t.layers;
+    for (auto& v : dc["target_layer_ids"])  // next_layer_mix reads id L at layer L + 1's mix: none of the last layer
+      in_range = in_range && v.is_number_integer() && v >= 0 && v < t.layers - (t.hc_next_mix ? 1 : 0);
   check(in_range, "target_layer_ids in range");
   check(H % 64 == 0 && I % 64 == 0, "hidden/intermediate multiples of 64");
   check(mask >= 0 && mask < vocab, "mask id");
   return bad;
 }
 
-std::string DFlash2::target_reduction(const Qwen35Config& t) { return t.hc > 1 ? "stream_mean" : "none"; }
+std::string DFlash2::target_reduction(const Qwen35Config& t) {
+  return t.hc > 1 ? (t.hc_next_mix ? "next_layer_mix" : "stream_mean") : "none";
+}
 
 std::vector<std::string> DFlash2::config_check(const std::string& config_json, const Qwen35Config& target) {
   const json c = json::parse(config_json, nullptr, false);
@@ -227,6 +231,8 @@ void DFlash2::load_config(const std::string& dir) {
   cfg_.mask_id = dc["mask_token_id"];
   for (auto& v : dc["target_layer_ids"]) cfg_.target_layers.push_back(v);
   cfg_.stream_mean = target_reduction(tg_.config()) == "stream_mean";
+  cfg_.next_mix = target_reduction(tg_.config()) == "next_layer_mix";
+  cfg_.causal = c.value("is_causal", false) == true;
   if (cfg_.v1) {  // runs with this pipeline's 8-row block and 2048-position ring (DFlash2Config::v1)
     cfg_.trained_block = dc.value("block_size", 16);
     cfg_.trained_window = c.value("sliding_window", 0);
@@ -563,12 +569,59 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
       logi("KFlash: history lane on (n %d..%d, up to %d tokens; %s, NI_KFLASH_HIST=0 turns it off)", hist_nmin_,
            hist_nmax_, hist_cap_, hist_env ? "NI_KFLASH_HIST" : "default");
     }
+    // A draft of 16 query and 2 KV heads of 128 (RadixArk's Qwen4-35B-A3B draft) runs on the 32 / 8 kernels with its
+    // projections padded at load: query heads 16-31 and their output columns zero, KV heads 0, 1 its first and 2, 3 its
+    // second (the kernels' query head h reads KV head h / 4, so query heads 0-7 read its first as the draft's own 8 do),
+    // KV heads 4-7 zero. A padded head's scores are zero and its values zero, so its output, and the zero o_proj columns
+    // it meets, add exact zeros: the draft's attention is the 16 / 2 one's.
+    std::deque<Tensor> padded;
+    std::vector<Buffer> pad_bufs;
+    const bool pad16 = cfg_.nq == 16 && cfg_.nkv == 2;
+    auto pad_heads = [&](const Tensor& t, int64_t heads_out, const std::vector<int>& src_head) -> const Tensor& {
+      const int64_t rows = heads_out * 128;
+      Buffer b = Gpu::get().alloc(size_t(rows * H) * 2, "dfl_pad", false);
+      pad_bufs.push_back(b);
+      uint16_t* d = b.as<uint16_t>();
+      const uint16_t* sp = t.buf.as<uint16_t>();
+      for (int64_t h = 0; h < heads_out; ++h) {
+        uint16_t* dh = d + size_t(h * 128 * H);
+        if (src_head[size_t(h)] < 0) memset(dh, 0, size_t(128 * H) * 2);
+        else memcpy(dh, sp + size_t(src_head[size_t(h)]) * 128 * H, size_t(128 * H) * 2);
+      }
+      padded.push_back(Tensor{b, DType::BF16, {rows, H}});
+      return padded.back();
+    };
+    auto pad_cols = [&](const Tensor& t, int64_t cols_out) -> const Tensor& {  // [H, cols_in] -> [H, cols_out], zeros past
+      const int64_t cin = t.shape[1];
+      Buffer b = Gpu::get().alloc(size_t(H * cols_out) * 2, "dfl_pad", false);
+      pad_bufs.push_back(b);
+      uint16_t* d = b.as<uint16_t>();
+      const uint16_t* sp = t.buf.as<uint16_t>();
+      for (int64_t r = 0; r < H; ++r) {
+        memcpy(d + size_t(r * cols_out), sp + size_t(r * cin), size_t(cin) * 2);
+        memset(d + size_t(r * cols_out + cin), 0, size_t(cols_out - cin) * 2);
+      }
+      padded.push_back(Tensor{b, DType::BF16, {H, cols_out}});
+      return padded.back();
+    };
+    const std::vector<int> q_map = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    const std::vector<int> kv_map = {0, 0, 1, 1, -1, -1, -1, -1};
+    auto q_proj = [&](const std::string& n) -> const Tensor& {
+      return pad16 ? pad_heads(expect(n, {2048, H}), 32, q_map) : expect(n, {4096, H});
+    };
+    auto kv_proj = [&](const std::string& n) -> const Tensor& {
+      return pad16 ? pad_heads(expect(n, {256, H}), 8, kv_map) : expect(n, {1024, H});
+    };
+    auto o_proj = [&](const std::string& n) -> const Tensor& {
+      return pad16 ? pad_cols(expect(n, {H, 2048}), 4096) : expect(n, {H, 4096});
+    };
     // k|v of every layer stacked: one GEMM projects a committed context row for all layers.
     std::vector<const Tensor*> kv_parts;
     for (int l = 0; l < cfg_.NL; ++l) {
       const std::string p = "layers." + std::to_string(l) + ".self_attn.";
-      kv_parts.push_back(&expect(p + "k_proj.weight", {1024, H}));
-      kv_parts.push_back(&expect(p + "v_proj.weight", {1024, H}));
+      kv_parts.push_back(&kv_proj(p + "k_proj.weight"));
+      kv_parts.push_back(&kv_proj(p + "v_proj.weight"));
     }
     kv_all_ = quantize(kv_parts, "dfl_kv");
     {
@@ -601,13 +654,15 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
         L.ac = quantize({&expect(p + "attention_conv.kernel_projection.weight", {G4, H})}, "dfl_ac", perm);
         L.mc = quantize({&expect(p + "mlp_conv.kernel_projection.weight", {G4, H})}, "dfl_mc", perm);
       }
-      L.q = quantize({&expect(p + "self_attn.q_proj.weight", {4096, H})}, "dfl_q");
-      L.o = quantize({&expect(p + "self_attn.o_proj.weight", {H, 4096})}, "dfl_o");
+      L.q = quantize({&q_proj(p + "self_attn.q_proj.weight")}, "dfl_q");
+      L.o = quantize({&o_proj(p + "self_attn.o_proj.weight")}, "dfl_o");
       L.gate = quantize({&expect(p + "mlp.gate_proj.weight", {I, H})}, "dfl_gate");
       L.up = quantize({&expect(p + "mlp.up_proj.weight", {I, H})}, "dfl_up");
       L.down = quantize({&expect(p + "mlp.down_proj.weight", {H, I})}, "dfl_down");
       L.kv = row_view(kv_all_, uint32_t(l) * 2048, 2048);
     }
+    for (Buffer& b : pad_bufs) Gpu::get().release(b);  // the padded bf16 copies, quantized above
+    if (pad16) logi("DFlash2: 16 query / 2 KV heads padded to the kernels' 32 / 8 at load");
   }
   // RoPE inverse frequencies in fp32 as HF computes them: 1 / theta^(2i/128).
   inv_freq_ = Gpu::get().alloc(64 * 4, "dfl_inv_freq", false);
@@ -650,7 +705,11 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
     const char* cv = kenv("CAP");
     const int c = cv && *cv ? atoi(cv) : 0;
     const bool capped = !(vv && *vv) && c >= 1 && c < block_ - 1;
-    vdepth_ = std::clamp(vv && *vv ? atoi(vv) : capped ? c : block_ - 1, 1, block_ - 1);
+    // A target whose verify pays every row's experts (verify_row_limit_ok false: Qwen4-35B-A3B, chains only) verifies
+    // 5 proposals: Mac mini M6, greedy coding answer, 512 tokens: depth 4 / 5 / 6 / 7 at 94.7 / 97.6 / 89.0 / 87.2 tok/s
+    // (3.79 / 4.15 / 4.44 / 4.65 tokens a cycle), the same ids; the ABBA sweep at 4K and 32K is in the PR.
+    const int depth0 = !tg_.verify_row_limit_ok() ? std::min(5, block_ - 1) : block_ - 1;
+    vdepth_ = std::clamp(vv && *vv ? atoi(vv) : capped ? c : depth0, 1, block_ - 1);
     if (cv && *cv && !(vv && *vv)) {
       if (capped)
         logi("KFlash: NI_KFLASH_CAP -- verify depth %d, chain drafts (the F74 depth cap, opt-in; measured basis "
@@ -683,8 +742,10 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
   // union, the 35B verify's main cost, shrinks with the rows (35B, 512 tokens: code +7%, prose +20% over
   // verifying all 7; tau 0.4-0.7 swept). Dense targets read every weight once whatever the row count, so
   // there it would only cost acceptance.
-  dyn_tau_ = tg_.config().moe ? 0.5f : 0.0f;
-  if (const char* v = kenv("DYN")) dyn_tau_ = tg_.config().moe ? float(atof(v)) : 0.0f;
+  // A target whose verify computes every row whatever the limit (verify_row_limit_ok false: Qwen4-35B-A3B) runs without it.
+  const bool dyn_ok = tg_.config().moe && tg_.verify_row_limit_ok();
+  dyn_tau_ = dyn_ok ? 0.5f : 0.0f;
+  if (const char* v = kenv("DYN")) dyn_tau_ = dyn_ok ? float(atof(v)) : 0.0f;
   // T > 0 uses an exact rule (dfl_depth): default tau 0.3 (offline replay, 35B T = 0.6, 4 prompts x 6 seeds: 0.25 /
   // 0.3 / 0.35 within 0.4%); NI_KFLASH_DYN_T overrides. NI_KFLASH_DYN_RULE=2: the earlier T > 0 rule (exclusive
   // product of the walk's q; 35B code_35b 512, T = 0.6: 139.2 tok/s without, 149.4 / 147.8 / 140.3 at 0.3 / 0.5 / 0.7)
@@ -1336,7 +1397,10 @@ std::string DFlash2::find(const std::string& model_dir, const Qwen35Config& tc) 
     if (!f) return false;
     try {
       json c = json::parse(f);
-      return c.value("num_target_layers", tc.layers) == tc.layers && config_problems(c, tc).empty();
+      // num_target_layers absent or null (a converter's export writes null): the layer ids' range check decides
+      const bool layers_ok = !c.contains("num_target_layers") || c["num_target_layers"].is_null() ||
+                             c["num_target_layers"] == tc.layers;
+      return layers_ok && config_problems(c, tc).empty();
     } catch (...) {
       return false;
     }
@@ -1346,33 +1410,60 @@ std::string DFlash2::find(const std::string& model_dir, const Qwen35Config& tc) 
   if (md.filename().empty()) md = md.parent_path();
   for (const char* sub : {"dflash2", "drafter"})
     if (fits(md / sub)) return (md / sub).string();
-  const std::string name = lower(md.filename().string());
+  // a downloaded repo's folder is <owner>--<repo> (Kapitsa's models folder, the Hugging Face cache's models--<owner>--<repo>):
+  // a drafter published by someone else than the model's packer matches on the repo name alone
+  auto repo_name = [](std::string x) {
+    if (x.rfind("models--", 0) == 0) x.erase(0, 8);
+    if (const size_t at = x.find("--"); at != std::string::npos) x.erase(0, at + 2);
+    return x;
+  };
+  const std::string full = lower(md.filename().string()), name = repo_name(full);
   std::vector<fs::path> roots = {md.parent_path(), md.parent_path() / "drafters"};
   if (const char* home = getenv("HOME")) roots.push_back(fs::path(home) / ".cache/nace-infer-models/drafters");
+  const fs::path hf = hub::hf_hub_dir();  // models--<owner>--<repo>/snapshots/<commit>: the newest snapshot
   std::string best;
   size_t best_len = 0;
   bool best_v2 = false;
-  for (auto& r : roots) {
-    if (!fs::is_directory(r, ec)) continue;
-    for (auto& ent : fs::directory_iterator(r, ec)) {
-      if (!ent.is_directory(ec)) continue;
-      const std::string dn = lower(ent.path().filename().string());
-      // <model>-DFlash2 (DFlash2DraftModel) or <model>-DFlash (DFlashDraftModel, v1); DFlash2 wins a tie
-      for (const std::string suffix : {"-dflash2", "-dflash"}) {
-        if (dn.size() <= suffix.size() || dn.compare(dn.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
-        const std::string base = dn.substr(0, dn.size() - suffix.size());
-        const bool v2 = suffix == "-dflash2";
-        const bool match = name == base || (name.size() > base.size() && name.compare(0, base.size(), base) == 0 &&
-                                            name[base.size()] == '-');
-        if (match && (base.size() > best_len || (base.size() == best_len && v2 && !best_v2)) && fits(ent.path())) {
-          best = ent.path().string();
+  auto consider = [&](const std::string& dn_raw, const fs::path& dir) {
+    const std::string dn = lower(dn_raw);
+    // <model>-DFlash2 (DFlash2DraftModel) or <model>-DFlash (DFlashDraftModel, v1); DFlash2 wins a tie
+    for (const std::string suffix : {"-dflash2", "-dflash"}) {
+      if (dn.size() <= suffix.size() || dn.compare(dn.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+      const std::string with_owner = dn.substr(0, dn.size() - suffix.size());
+      const bool v2 = suffix == "-dflash2";
+      for (int bare = 0; bare < 2; ++bare) {  // the owner-qualified names, then the repo names alone
+        const std::string base = bare ? repo_name(with_owner) : with_owner;
+        const std::string& nm = bare ? name : full;
+        const bool match = !base.empty() && (nm == base || (nm.size() > base.size() && nm.compare(0, base.size(), base) == 0 &&
+                                                            nm[base.size()] == '-'));
+        if (match && (base.size() > best_len || (base.size() == best_len && v2 && !best_v2)) && fits(dir)) {
+          best = dir.string();
           best_len = base.size();
           best_v2 = v2;
         }
-        break;
       }
+      break;
     }
+  };
+  for (auto& r : roots) {
+    if (!fs::is_directory(r, ec)) continue;
+    for (auto& ent : fs::directory_iterator(r, ec))
+      if (ent.is_directory(ec)) consider(ent.path().filename().string(), ent.path());
   }
+  if (fs::is_directory(hf, ec))
+    for (auto& ent : fs::directory_iterator(hf, ec)) {
+      const std::string dn = ent.path().filename().string();
+      if (!ent.is_directory(ec) || dn.rfind("models--", 0) != 0) continue;
+      const std::string ld = lower(dn);
+      if (!(ld.size() > 8 && (ld.ends_with("-dflash2") || ld.ends_with("-dflash")))) continue;
+      fs::path snap;
+      fs::file_time_type newest{};
+      for (auto& s : fs::directory_iterator(ent.path() / "snapshots", ec)) {
+        const auto t = fs::last_write_time(s.path(), ec);
+        if (!ec && (snap.empty() || t > newest)) snap = s.path(), newest = t;
+      }
+      if (!snap.empty()) consider(dn, snap);
+    }
   return best;
 }
 
@@ -2071,7 +2162,7 @@ void DFlash2::encode_draft_impl(Encoder& e, Seq& s, DFlashSeq& d, int P, const S
     if (!(skip & 32768)) {
       const size_t lstride = size_t(8) * kWin * 128 * 2;
       if (fused) {
-        kp::DflAttnQk p{Pk, lo, chunk, nsplit, 1.0f / std::sqrt(128.0f), cfg_.eps, 4096, 2048};
+        kp::DflAttnQk p{Pk, lo, chunk, nsplit, 1.0f / std::sqrt(128.0f), cfg_.eps, 4096, 2048, cfg_.causal ? 1u : 0u};
         e.use(dpipe(B > 8 ? "dfl_attn_qk16" : "dfl_attn_qk"));
         e.buf(0, q_); e.buf(1, kv_); e.buf(2, Ly.qn->buf); e.buf(3, Ly.kn->buf); e.buf(4, rope_cs_);
         e.buf(5, d.ring_k, l * lstride); e.buf(6, d.ring_v, l * lstride); e.buf(7, part_o_); e.buf(8, part_ml_);
@@ -2079,7 +2170,7 @@ void DFlash2::encode_draft_impl(Encoder& e, Seq& s, DFlashSeq& d, int P, const S
         e.buf(10, gst_);
         e.dispatch(nsplit, 8, BT, 128);
       } else {
-        kp::DflAttn p{Pk, lo, chunk, nsplit, 1.0f / std::sqrt(128.0f)};
+        kp::DflAttn p{Pk, lo, chunk, nsplit, 1.0f / std::sqrt(128.0f), cfg_.causal ? 1u : 0u};
         e.use(dpipe(mma ? "dfl_attn_mma" : "dfl_attn"));
         e.buf(0, Q_); e.buf(1, d.ring_k, l * lstride); e.buf(2, d.ring_v, l * lstride); e.buf(3, Kb_); e.buf(4, Vb_);
         e.buf(5, part_o_); e.buf(6, part_ml_);

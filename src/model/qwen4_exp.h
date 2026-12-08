@@ -75,6 +75,9 @@ class Qwen4Exp : public Qwen35 {
   ~Qwen4Exp() override;
   // config.json's (text_config's) model_type is qwen4_exp_text / qwen4_exp
   static bool is_model(const std::string& model_dir);
+  // Qwen4-35B-A3B's layout (model_type qwen4_moe): the one a block drafter binds to (Qwen35Config::hc_next_mix), read
+  // from config.json's model_type alone, so a plan of a folder with a partial config does not parse the rest
+  static bool takes_block_drafter(const std::string& dir);
   // a Flash-Next folder whose routed experts are Q2_0 (tools/qwen4_exp_q20.py)
   static bool q20_pack(const std::string& model_dir);
   // What load adds to the RMSNorm weights, from the mean of the first attention layer's indexer layernorms: 1 for
@@ -166,7 +169,11 @@ class Qwen4Exp : public Qwen35 {
   void encode_mtp_prefill(Encoder& e, Seq& s, int pos0, int R, int h_row0) override;
   void encode_mtp_prefill_group(Encoder& e, Seq& s, int pos0, const int* Ts, int nc) override;
   std::string formats_summary() const override;
-  bool block_drafter_ok() const override { return false; }
+  // Qwen4-35B-A3B: its DFlash2 draft (next_layer_mix) on the chain verify; Flash-Next keeps its MTP head
+  // the verify's per-row MoE reads every row's experts: no dynamic verify depth (Qwen4-35B-A3B, Mac mini M6, DFlash2
+  // depth 5: 96.6 tok/s without it, 91.6 with tau 0.5)
+  bool verify_row_limit_ok() const override { return false; }
+  bool block_drafter_ok() const override { return cfg_.hc_next_mix; }
 
   // Debug (tools/fn_eval): the residual stream after the last pass, rows of hc * hidden floats
   Buffer residual() const { return x_; }
@@ -214,6 +221,7 @@ class Qwen4Exp : public Qwen35 {
   };
   void enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffer& x, int R, uint32_t x_ld = 0,
                 bool pair8 = false);
+  bool exact_rows_ = false;  // encode_verify for a block drafter: enc_rows keeps every row bitwise a step's
   // the MoE of R rows of xrn_ into yb_ (router on the row kernels, the 512-expert top-k per row, the experts)
   void enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer);
   // the same with EXL3 routed experts (src/model/moe_exl3.h): the shared expert on the row kernels, then the routed
@@ -263,6 +271,8 @@ class Qwen4Exp : public Qwen35 {
   int planned_ctx_ = 0, planned_slots_ = 0;
   // DFlash2 capture of layer `layer`'s output rows [pos0, pos0 + R): their 4 streams' mean (stream_mean)
   void enc_capture4(Encoder& e, int layer, int pos0, int R);
+  // next_layer_mix: target layer `layer`'s rows from layer + 1's mix u (fp32 or half rows u_ld apart)
+  void enc_capture_mix(Encoder& e, int layer, int pos0, int R, const Buffer& u, uint32_t u_ld, bool half);
   // whether layer `layer`'s enc_capture4 skips (its early-returns exactly): the NI_HC_PRECOMB fold gate
   bool capture_noop(int layer, int pos0, int R) const;
   void enc_moe4_down(Encoder& e, const Layer& L, int R, const Buffer& idx, const Buffer& wts);

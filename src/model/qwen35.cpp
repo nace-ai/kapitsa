@@ -698,6 +698,10 @@ static void parse_config(const json& root, Qwen35Config& cfg) {
   cfg.dense_I = t.value("intermediate_size", 0);
   cfg.norm_topk = t.value("norm_topk_prob", true);
   cfg.hc = t.value("hc_count", 1);
+  {
+    const std::string mt = root.value("model_type", t.value("model_type", std::string()));
+    cfg.hc_next_mix = cfg.hc > 1 && (mt == "qwen4_moe" || mt == "qwen4_moe_text");
+  }
   for (auto& [k, v] : quant.items())
     if (v.is_object() && v.value("mode", std::string()).rfind("iq", 0) == 0) cfg.iq = true;
   auto eos = root.contains("eos_token_id") ? root["eos_token_id"] : t["eos_token_id"];

@@ -6,7 +6,8 @@
 // Kernels whose per-row code is the decode kernels' (qmvs_multi, hc_*3, moe4_*) give verify rows bitwise equal to
 // decode steps (tools/fn_check, FN_ROWS=1). qmvt_rows (qmvp_multi, 4 rows): each simdgroup reads its weight rows once
 // for NT token rows, x from device memory; the same formula as qmv2_rows (16 values per lane, lanes 512 values apart,
-// the shift-free dequant), which fast math may sum in another order (~1e-7 relative).
+// the shift-free dequant), which fast math may sum in another order (~1e-7 relative); qmvp_multi_x spells out the
+// decode kernels' fused multiply-adds and is bitwise their rows.
 struct QmvtParams {
   uint K, R, nseg, x_ld;
   uint N[4];
@@ -16,7 +17,7 @@ struct QmvtParams {
   uint add[4];
 };
 
-template <int BITS, int NT, int ROWS>
+template <int BITS, int NT, int ROWS, bool EXACT = false>
 NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales, const device bfloat* biases,
                          const device float* x, uint x_ld, uint R, uint N, uint K, uint row0, uint lane,
                          thread float (&acc)[ROWS][NT]) {
@@ -62,19 +63,26 @@ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales, 
           const float wf = float(wv[i] & (MASK << (BITS * j)));
           for (int t = 0; t < NT; ++t) d[t] += wf * xv[t][i * PER_WORD + j];
         }
-      for (int t = 0; t < NT; ++t) acc[r][t] += s * d[t] + b * xsum[t];
+      // EXACT: the fused multiply-adds the decode kernels' sums compile to (qmv2_multi_r2, qmvs_row), spelled out, so
+      // every row is theirs to the bit (fn_check kernels: qmvp_multi_x R=2..8 == qmv2_multi_r2); the plain form lets
+      // fast math contract the token-interleaved sums differently (~2e-7 off) but runs ~20% faster (two dependent
+      // operations a step on each accumulator against one: M6, 132.8 vs 160.3 us a call at 5 rows)
+      if (EXACT)
+        for (int t = 0; t < NT; ++t) acc[r][t] = metal::fma(b, xsum[t], metal::fma(s, d[t], acc[r][t]));
+      else
+        for (int t = 0; t < NT; ++t) acc[r][t] += s * d[t] + b * xsum[t];
     }
   }
   for (int r = 0; r < ROWS; ++r)
     for (int t = 0; t < NT; ++t) acc[r][t] = simd_sum(acc[r][t]);
 }
 
-template <int BITS, int NT, int ROWS>
+template <int BITS, int NT, int ROWS, bool EXACT = false>
 NI_INLINE void qmvt_store(const device uint32_t* w, const device bfloat* s, const device bfloat* b,
                           const device float* x, device float* y, uint x_ld, uint y_ld, uint R, uint N, uint K,
                           bool add, uint row0, uint lane) {
   float acc[ROWS][NT];
-  qmvt_rows<BITS, NT, ROWS>(w, s, b, x, x_ld, R, N, K, row0, lane, acc);
+  qmvt_rows<BITS, NT, ROWS, EXACT>(w, s, b, x, x_ld, R, N, K, row0, lane, acc);
   if (lane != 0) return;
   for (int t = 0; t < NT; ++t) {
     if (uint(t) >= R) break;
@@ -337,13 +345,15 @@ NI_HC_UP_MIX3(hc_up_mix3_c2_b8, 8, 2)
 // every row's prep runs in one pass (3 barriers in all), then the row loop sits inside the run loop. Per row the
 // arithmetic is hc_up_mix2_out's, with its fma order spelled out in both, so the results stay the one-row kernel's
 // bit for bit (fn_check FN_ROWS, and hc-time at Flash-Next's shape).
-template <int BITS, int CPT>
+// MR rows at most, rank <= KM: hc_up_mix4 (MR 4, KM 512) and hc_up_mix8 (MR 8, KM 256: a block drafter's 5-8 verify rows,
+// 8.6 KB of threadgroup memory against 18 KB at KM 512), the same code per row.
+template <int BITS, int CPT, int MR, int KM>
 NI_INLINE void hc_up_mix4_impl(const device float* part, const device float* X2, const device float* stat,
                                const device float* w, const device uint32_t* W, const device bfloat* Ws,
                                const device bfloat* Wb, device float* u, device float* X, device float* y,
                                device float* inj, constant HcFoldParams& p, uint tg, uint tid, uint sg, uint lane,
-                               threadgroup float (&hs)[4][512], threadgroup float (&hsum)[4][32],
-                               threadgroup float (&inv)[4][4]) {
+                               threadgroup float (&hs)[MR][KM], threadgroup float (&hsum)[MR][KM / 16],
+                               threadgroup float (&inv)[MR][4]) {
   const uint K = p.rank, R = p.R, SD = p.S * p.D;
   // hc_up_mix2_prep for every row at once
   if (tid < 4 * R) {
@@ -391,13 +401,14 @@ NI_INLINE void hc_up_mix4_impl(const device float* part, const device float* X2,
     const uint ch = ((tg * CPT + jc) * 8 + sg) * 2 + rl / 4, s = rl % 4;
     const uint row = s * p.D + ch;
     const device uint32_t* wr = W + size_t(row) * (K * BITS / 32);
-    float m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m[MR];
+    for (uint r = 0; r < uint(MR); ++r) m[r] = 0.0f;
     for (uint k = qq * per; k < (qq + 1) * per; k += 16) {
       float q[16];
       unpack16<BITS>(wr + k * BITS / 32, q);
       const uint g = row * (K / 64) + k / 64;
       const float gs = float(Ws[g]), gb = float(Wb[g]);
-      for (uint r = 0; r < 4; ++r) {
+      for (uint r = 0; r < uint(MR); ++r) {
         if (r >= R) break;
         float d = 0.0f;
         for (uint j = 0; j < 16; ++j) d = fma(q[j], hs[r][k + j], d);
@@ -423,7 +434,7 @@ NI_INLINE void hc_up_mix4_impl(const device float* part, const device float* X2,
     }
   }
 }
-#define NI_HC_UP_MIX4(NAME, BITS, CPT)                                                                         \
+#define NI_HC_UP_MIX4(NAME, BITS, CPT, MR, KM)                                                                       \
   [[kernel]] void NAME(const device float* part [[buffer(0)]], const device float* X2 [[buffer(1)]],           \
                        const device float* stat [[buffer(2)]], const device float* w [[buffer(3)]],            \
                        const device uint32_t* W [[buffer(4)]], const device bfloat* Ws [[buffer(5)]],          \
@@ -432,17 +443,23 @@ NI_INLINE void hc_up_mix4_impl(const device float* part, const device float* X2,
                        constant HcFoldParams& p [[buffer(11)]], uint tg [[threadgroup_position_in_grid]],      \
                        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],   \
                        uint lane [[thread_index_in_simdgroup]]) {                                              \
-    threadgroup float hs[4][512];                                                                              \
-    threadgroup float hsum[4][32];                                                                             \
-    threadgroup float inv[4][4];                                                                               \
-    hc_up_mix4_impl<BITS, CPT>(part, X2, stat, w, W, Ws, Wb, u, X, y, inj, p, tg, tid, sg, lane, hs, hsum, inv); \
+    threadgroup float hs[MR][KM];                                                                              \
+    threadgroup float hsum[MR][KM / 16];                                                                       \
+    threadgroup float inv[MR][4];                                                                              \
+    hc_up_mix4_impl<BITS, CPT, MR, KM>(part, X2, stat, w, W, Ws, Wb, u, X, y, inj, p, tg, tid, sg, lane, hs, hsum, inv); \
   }
-NI_HC_UP_MIX4(hc_up_mix4_c2_b6, 6, 2)
-NI_HC_UP_MIX4(hc_up_mix4_c2_b4, 4, 2)
-NI_HC_UP_MIX4(hc_up_mix4_c2_b8, 8, 2)
-NI_HC_UP_MIX4(hc_up_mix4_c4_b4, 4, 4)
-NI_HC_UP_MIX4(hc_up_mix4_c4_b6, 6, 4)
-NI_HC_UP_MIX4(hc_up_mix4_c4_b8, 8, 4)
+NI_HC_UP_MIX4(hc_up_mix4_c2_b6, 6, 2, 4, 512)
+NI_HC_UP_MIX4(hc_up_mix4_c2_b4, 4, 2, 4, 512)
+NI_HC_UP_MIX4(hc_up_mix4_c2_b8, 8, 2, 4, 512)
+NI_HC_UP_MIX4(hc_up_mix4_c4_b4, 4, 4, 4, 512)
+NI_HC_UP_MIX4(hc_up_mix4_c4_b6, 6, 4, 4, 512)
+NI_HC_UP_MIX4(hc_up_mix4_c4_b8, 8, 4, 4, 512)
+NI_HC_UP_MIX4(hc_up_mix8_c2_b4, 4, 2, 8, 256)
+NI_HC_UP_MIX4(hc_up_mix8_c2_b6, 6, 2, 8, 256)
+NI_HC_UP_MIX4(hc_up_mix8_c2_b8, 8, 2, 8, 256)
+NI_HC_UP_MIX4(hc_up_mix8_c4_b4, 4, 4, 8, 256)
+NI_HC_UP_MIX4(hc_up_mix8_c4_b6, 6, 4, 8, 256)
+NI_HC_UP_MIX4(hc_up_mix8_c4_b8, 8, 4, 8, 256)
 
 // ---- The MoE of up to 8 rows with the decode kernels' arithmetic (moe_gate_up3 / moe_down2_w) ----
 // moe4_unique: the distinct experts of the rows' top-k (idx [R, k]): ue[u], the rows that chose it (bit mask) and
@@ -641,7 +658,7 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
 // ---- Token pairs: each simdgroup reads its 4 weight rows once for two token rows (qmvt_rows, NT = 2); the
 // ceil(R / 2) pair simdgroups of a weight block share it through the core's cache. grid (threadgroups) of
 // ceil(R / 2) x 2 simdgroups (sg = block * pairs + pair); segments as qmvs_multi.
-#define NI_QMVP_MULTI(NAME)                                                                               \
+#define NI_QMVP_MULTI(NAME, EXACT)                                                                             \
   [[kernel]] void NAME(                                                                                  \
       const device uint32_t* w0 [[buffer(0)]], const device bfloat* s0 [[buffer(1)]],                    \
       const device bfloat* b0 [[buffer(2)]], device float* y0 [[buffer(3)]],                             \
@@ -667,7 +684,8 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
     device float* Y = (seg == 0 ? y0 : seg == 1 ? y1 : seg == 2 ? y2 : y3) + 2 * pair * p.y_ld[seg];      \
     const uint Rp = min(2u, p.R - 2 * pair);                                                             \
     const device float* xp = x + 2 * pair * p.x_ld;                                                      \
-    if (p.bits[seg] == 8) qmvt_store<8, 2, 4>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane); \
-    else qmvt_store<4, 2, 4>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane);  \
+    if (p.bits[seg] == 8) qmvt_store<8, 2, 4, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane); \
+    else qmvt_store<4, 2, 4, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane);  \
   }
-NI_QMVP_MULTI(qmvp_multi)
+NI_QMVP_MULTI(qmvp_multi, false)
+NI_QMVP_MULTI(qmvp_multi_x, true)  // bitwise the decode kernels (a block drafter's 5-8 verify rows)

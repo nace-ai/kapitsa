@@ -904,10 +904,11 @@ void test_wfmt6() {
 
 // Verify kernels (qwen4v.metal) against the one-row kernels decode runs, bit for bit: the multi-row folded gated
 // residual (hc_down_skr + hc_up_mixr) against R one-row threadgroups of hc_down_sk2 + hc_up_mix2; and NI_HC_WIDE's pair
-// (hc_down_sk4 with its R stat threadgroups, hc_up_mix4_c2, hc_up_mix3_c2 for one row)
+// (hc_down_sk4 with its R stat threadgroups, hc_up_mix4_c2, hc_up_mix3_c2 for one row); 5-8 rows (a block drafter's
+// chain verify): hc_up_mix8 in place of hc_up_mix4, no hc_up_mix3
 void test_hc_rows(int bits) {
   const uint32_t D = 768, S = 4, SD = S * D, RK = 128, G = 64, KC = SD / 1024;
-  for (uint32_t R = 1; R <= 4; ++R)
+  for (uint32_t R = 1; R <= 8; ++R)
     for (int mode = 0; mode < 2; ++mode) {
       Buf X(R * SD), y(R * D), injp(R * S), w(SD), winj(S * SD, 2);
       Buf Wd(size_t(RK) * SD * bits / 32), Sd(RK * SD / G, 2), Bd(RK * SD / G, 2);
@@ -944,12 +945,15 @@ void test_hc_rows(int bits) {
       run(("hc_down_sk2" + sfx).c_str(), bind_down(a), RK / 8, KC, R, 256);
       run(("hc_up_mix2" + sfx).c_str(), bind_up(a), D / 16, R, 1, 256);
       constexpr int nr = 2, cpt = 2;
-      run(("hc_down_sk3_n" + std::to_string(nr) + sfx).c_str(), bind_down(b), RK / (8 * nr), KC, 1, 256);
-      run(("hc_up_mix3_c" + std::to_string(cpt) + sfx).c_str(), bind_up(b), D / (16 * cpt), 1, 1, 256);
+      const std::string m4 = R > 4 ? "hc_up_mix8" : "hc_up_mix4";
+      if (R <= 4) {  // hc_up_mix3 holds 4 rows
+        run(("hc_down_sk3_n" + std::to_string(nr) + sfx).c_str(), bind_down(b), RK / (8 * nr), KC, 1, 256);
+        run(("hc_up_mix3_c" + std::to_string(cpt) + sfx).c_str(), bind_up(b), D / (16 * cpt), 1, 1, 256);
+      }
       run(("hc_down_sk3_n" + std::to_string(nr) + sfx).c_str(), bind_down(c4), RK / (8 * nr), KC, 1, 256);
-      run(("hc_up_mix4_c4" + sfx).c_str(), bind_up(c4), D / (16 * 4), 1, 1, 256);
+      run((m4 + "_c4" + sfx).c_str(), bind_up(c4), D / (16 * 4), 1, 1, 256);
       run(("hc_down_sk4_n" + std::to_string(nr) + sfx).c_str(), bind_down(wd), RK / (8 * nr) + R, KC, 1, 256);
-      run(((R >= 2 ? "hc_up_mix4_c2" : "hc_up_mix3_c2") + sfx).c_str(), bind_up(wd), D / (16 * 2), 1, 1, 256);
+      run(((R >= 2 ? m4 + "_c2" : std::string("hc_up_mix3_c2")) + sfx).c_str(), bind_up(wd), D / (16 * 2), 1, 1, 256);
       auto diff = [](Buf& x, Buf& z) {
         size_t bad = 0;
         double mx = 0;
@@ -962,10 +966,10 @@ void test_hc_rows(int bits) {
                        diff(a.part, b.part) + diff(a.X2, b.X2) + diff(a.stat, b.stat);
       char nm[96];
       snprintf(nm, sizeof nm, "hc_*3%s R=%u %s == one-row", sfx.c_str(), R, mode ? "inject" : "plain");
-      report(nm, e, 0);
+      if (R <= 4) report(nm, e, 0);
       const double e4 = diff(a.X, c4.X) + diff(a.y, c4.y) + diff(a.u, c4.u) + (mode ? diff(a.inj, c4.inj) : 0.0) +
                         diff(a.part, c4.part) + diff(a.X2, c4.X2) + diff(a.stat, c4.stat);
-      snprintf(nm, sizeof nm, "hc_up_mix4%s R=%u %s == one-row", sfx.c_str(), R, mode ? "inject" : "plain");
+      snprintf(nm, sizeof nm, "%s%s R=%u %s == one-row", m4.c_str(), sfx.c_str(), R, mode ? "inject" : "plain");
       report(nm, e4, 0);
       const double ew = diff(a.X, wd.X) + diff(a.y, wd.y) + diff(a.u, wd.u) + (mode ? diff(a.inj, wd.inj) : 0.0) +
                         diff(a.part, wd.part) + diff(a.X2, wd.X2) + diff(a.stat, wd.stat);
@@ -1023,24 +1027,35 @@ void test_qmvs_rows() {
     snprintf(nm, sizeof nm, "qmvs_multi R=%u == qmv2_multi_r2", R);
     report(nm, e, 0);
     for (int i = 0; i < 4; ++i) memset(yb[i]->f(), 0, size_t(R) * Ns[i] * 4);
-    run("qmvp_multi", [&](Encoder& e) {
-      for (int i = 0; i < 4; ++i) {
-        e.buf(i * 4, Wq[i]->b); e.buf(i * 4 + 1, Sq[i]->b); e.buf(i * 4 + 2, Bq[i]->b); e.buf(i * 4 + 3, yb[i]->b);
+    for (const char* kn : {"qmvp_multi", "qmvp_multi_x"}) {
+      const bool exact = !strcmp(kn, "qmvp_multi_x");
+      for (int i = 0; i < 4; ++i) memset(yb[i]->f(), 0, size_t(R) * Ns[i] * 4);
+      run(kn, [&](Encoder& e) {
+        for (int i = 0; i < 4; ++i) {
+          e.buf(i * 4, Wq[i]->b); e.buf(i * 4 + 1, Sq[i]->b); e.buf(i * 4 + 2, Bq[i]->b); e.buf(i * 4 + 3, yb[i]->b);
+        }
+        e.buf(16, x.b); e.val(17, q);
+      }, tg, 1, 1, 64 * ((R + 1) / 2));
+      if (exact) {  // the decode kernel's fused multiply-adds spelled out: bitwise
+        e = 0;
+        for (int i = 0; i < 4; ++i) e += memcmp(ya[i]->f(), yb[i]->f(), size_t(R) * Ns[i] * 4) == 0 ? 0 : 1;
+        snprintf(nm, sizeof nm, "qmvp_multi_x R=%u == qmv2_multi_r2", R);
+        report(nm, e, 0);
+        continue;
       }
-      e.buf(16, x.b); e.val(17, q);
-    }, tg, 1, 1, 64 * ((R + 1) / 2));
-    // (two token rows per simdgroup: the compiler's fast math orders the sums differently.) The error is
-    // max |a - b| / max |b| per segment: the sum-order noise is absolute (~1e-5 on outputs up to ~100), so dividing
-    // by each element (cmp) let the smallest output of a draw decide the gate (#576)
-    e = 0;
-    for (int i = 0; i < 4; ++i) {
-      double d = 0, m = 0;
-      for (size_t j = 0; j < size_t(R) * Ns[i]; ++j)
-        d = std::max(d, std::fabs(double(yb[i]->f()[j]) - ya[i]->f()[j])), m = std::max(m, std::fabs(double(ya[i]->f()[j])));
-      e = std::max(e, d / m);
+      // (two token rows per simdgroup: the compiler's fast math orders the sums differently.) The error is
+      // max |a - b| / max |b| per segment: the sum-order noise is absolute (~1e-5 on outputs up to ~100), so dividing
+      // by each element (cmp) let the smallest output of a draw decide the gate (#576)
+      e = 0;
+      for (int i = 0; i < 4; ++i) {
+        double d = 0, m = 0;
+        for (size_t j = 0; j < size_t(R) * Ns[i]; ++j)
+          d = std::max(d, std::fabs(double(yb[i]->f()[j]) - ya[i]->f()[j])), m = std::max(m, std::fabs(double(ya[i]->f()[j])));
+        e = std::max(e, d / m);
+      }
+      snprintf(nm, sizeof nm, "qmvp_multi R=%u ~ qmv2_multi_r2", R);
+      report(nm, e, 1e-5);
     }
-    snprintf(nm, sizeof nm, "qmvp_multi R=%u ~ qmv2_multi_r2", R);
-    report(nm, e, 1e-5);
     for (int i = 0; i < 4; ++i) delete ya[i], delete yb[i];
   }
   for (int i = 0; i < 4; ++i) delete Wq[i], delete Sq[i], delete Bq[i];
