@@ -769,8 +769,11 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
   // cap never exceeds verify_depth(). Off by default until the pre-registered trace gate (multi-seed,
   // tau-conditional p_i on the shipping binary) says tau itself keeps enough negative-value rows for the
   // cap to pay. See DepthGate in dflash2.h.
+  // A chain target without the dynamic depth (verify_row_limit_ok false: Qwen4-35B-A3B) runs the gate on the depth the
+  // host verified: there it is the only per-cycle depth, and each verified row costs its experts.
+  const bool chain_gate = tg_.config().moe && !tg_.verify_row_limit_ok();
   if (const char* v = kenv("GATE"); v && *v) {
-    if (dyn_tau_ > 0) {
+    if (dyn_tau_ > 0 || chain_gate) {
       gate_p_ = std::clamp(float(atof(v)), 0.0f, 1.0f);
       if (const char* c = strchr(v, ':')) gate_win_ = std::clamp(atoi(c + 1), DepthGate::kMinN, DepthGate::kWin);
       if (gate_p_ > 0)
@@ -780,6 +783,15 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
     } else {
       logi("KFlash: NI_KFLASH_GATE ignored (it needs the dynamic depth: an MoE target with NI_KFLASH_DYN > 0)");
     }
+  }
+  // On for every chain MoE target (no trees, no dynamic depth: Qwen 4's MoE today); NI_KFLASH_CHAIN=0 keeps the fixed depth.
+  chain_best_ = chain_gate;
+  if (const char* v = kenv("CHAIN"); v && *v) chain_best_ = chain_gate && atoi(v) != 0;
+  if (chain_best_) {
+    gate_p_ = gate_p_ > 0 ? gate_p_ : 1.0f;  // the gate's windows run (its kmax is not used: kbest decides)
+    if (const char* c = kenv("CHAIN_WIN"); c && *c) gate_win_ = std::clamp(atoi(c), DepthGate::kMinN, DepthGate::kWin);
+    else gate_win_ = 16;
+    logi("KFlash: chain depth by expected tokens per ms of cycle, 1..%d proposals, window %d cycles", vdepth_, gate_win_);
   }
   if (const char* v = kenv("GATE_TRACE")) gate_trace_ = atoi(v) != 0;
   if (const char* v = kenv("EXACT_MOE")) exact_moe_ = atoi(v) != 0;
@@ -1946,6 +1958,10 @@ void DFlash2::set_tree(bool on) {
 
 void DFlash2::observe(double ms) {
   if (tree_ && kf_budget_) kf_budget_->observe(tree_buf_.as<int32_t>(), ms);
+  if (!tree_ && chain_best_ && gate_prev_k_ >= 1 && gate_prev_k_ < kB && ms > 0) {
+    double& c = chain_cost_[gate_prev_k_];
+    c = c > 0 ? 0.9 * c + 0.1 * ms : ms;
+  }
 }
 
 void DFlash2::stage_init(DFlashSeq& d) {
@@ -2502,17 +2518,30 @@ void DFlash2::encode_cycle_verify(Encoder& e, Seq& s, int P, int K, const Sampli
   // not observed. One window per mode: greedy and sampled cycles run different taus.
   const int gmode = sp.temperature > 0 ? 1 : 0;
   int Kg = K;
-  if (gate_p_ > 0) {  // (the parse refuses it without the dynamic depth, so kdyn_ is this cycle's input)
+  if (gate_p_ > 0) {  // with the dynamic depth kdyn_ is this cycle's input; on a chain target, the host's last depth
     if (gate_prev_) {
       if (gate_trace_)
-        logi("dfl_gate: prev kdyn %d a %d%s (mode %d, %u cycles)", verified(K), accepted(),
+        logi("dfl_gate: prev kdyn %d a %d%s (mode %d, %u cycles)", dyn_tau_ > 0 ? verified(K) : gate_prev_k_, accepted(),
              gate_prev_masked_ ? " (masked, unobserved)" : "", gate_prev_mode_, gate_[gate_prev_mode_].cycles);
-      if (!gate_prev_masked_) gate_[gate_prev_mode_].observe(verified(K), accepted());
+      if (!gate_prev_masked_) gate_[gate_prev_mode_].observe(dyn_tau_ > 0 ? verified(K) : gate_prev_k_, accepted());
     }
     gate_prev_ = true;
     gate_prev_masked_ = s.mask_event != nullptr;
     gate_prev_mode_ = gmode;
-    Kg = gate_[gmode].kmax(K, gate_p_, gate_win_);
+    if (chain_best_) {
+      // unmeasured depths: the measured ones' cost scaled by the rows' 27 + 3 k ms shape (Mac mini M6, 35B: 33 ms at 2
+      // proposals, 42 at 5)
+      double c[kB] = {}, ref = 0;
+      int kref = 0;
+      for (int k = 1; k <= K; ++k)
+        if (chain_cost_[k] > 0 && (kref == 0 || k == K)) kref = k, ref = chain_cost_[k];
+      for (int k = 1; k <= K; ++k)
+        c[k] = chain_cost_[k] > 0 ? chain_cost_[k] : ref > 0 ? ref * (27.0 + 3.0 * k) / (27.0 + 3.0 * kref) : 27.0 + 3.0 * k;
+      Kg = gate_[gmode].kbest(K, gate_win_, c);
+    } else {
+      Kg = gate_[gmode].kmax(K, gate_p_, gate_win_);
+    }
+    gate_prev_k_ = Kg;
   }
   const Buffer rows = kdyn_.view(4, 4);
   if (dyn_tau_ > 0) {

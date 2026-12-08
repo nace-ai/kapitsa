@@ -302,6 +302,25 @@ class DFlash2 {
       ++cycles;
     }
     void reset() { *this = DepthGate{}; }  // a request starts: warmup begins again (see gate_reset)
+    // The chain's best depth (NI_KFLASH_CHAIN): the K in 1..Kmax with the most expected tokens per ms of cycle,
+    // 1 + sum_{i < K} m_i over cost[K], m_i the marginal acceptance of position i in the window. A position with fewer
+    // than kMinN kept observations (never verified yet, or not lately: the window forgets) is taken at the last
+    // known position's rate, so a depth the window no longer covers is tried again. cost[k]: ms of a k-proposal cycle.
+    int kbest(int Kmax, int win, const double* cost) const {
+      if (Kmax < 2 || cycles < uint32_t(kMinN)) return Kmax;
+      const uint64_t m = win >= kWin ? ~uint64_t(0) : (uint64_t(1) << win) - 1;
+      double e = 1.0, best = 0.0, last = 1.0;
+      int kb = Kmax;
+      for (int k = 1; k <= Kmax && k <= kPos; ++k) {
+        const int n = __builtin_popcountll(keep[k - 1] & m);
+        const double mi = n >= kMinN ? double(__builtin_popcountll(acc[k - 1] & m)) / double(n) : last;
+        last = mi;
+        e += mi;
+        const double v = e / cost[k];
+        if (v > best) best = v, kb = k;
+      }
+      return kb;
+    }
     int kmax(int K, float p, int win) const {
       if (K < 2 || cycles < uint32_t(win)) return K;  // warmup: the first win cycles keep the static depth
       const uint64_t m = win >= kWin ? ~uint64_t(0) : (uint64_t(1) << win) - 1;
@@ -432,6 +451,9 @@ class DFlash2 {
   bool gate_prev_ = false;        // acc_/kdyn_ hold a completed chain cycle of this run (gpu_state_reset clears)
   bool gate_prev_masked_ = false; // that cycle ran under grammar masks: its acceptance is distorted, not observed
   int gate_prev_mode_ = 0;        // that cycle's mode (gate_ index)
+  bool chain_best_ = false;       // NI_KFLASH_CHAIN: the chain's depth by expected tokens per ms (DepthGate::kbest)
+  double chain_cost_[kB] = {};    // ms of a cycle verifying k proposals (EMA; 0 until measured)
+  int gate_prev_k_ = 0;           // that cycle's verified proposals when no dynamic depth runs (the host chose them)
   // KFlash (see tree()): the tree descriptor (int32 [kf::kWords]), the lattice's children tables (clq float
   // [7][16][16], ctok int, the constant successors), the builder's live-row word, the budget
   bool tree_ = false;
