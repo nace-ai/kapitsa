@@ -2783,6 +2783,11 @@ void Qwen35::enc_qmm(Encoder& e, const QLinear& L, const Buffer& xh, const Buffe
   enc_qmm_large(e, L, xh, y, M, add);
 }
 
+bool Qwen35::qmm_takes_qmtf(const QLinear& L, int M) const {
+  if (!sp_qmt_pref(L, M) && small_t(M) && sp_gemm() != SpGemm::Qmr && (qmr_ok(L) || qmms_ok(L))) return false;
+  return qmr_sel().on && qmtf_for(L, M);
+}
+
 // NI_QMM8 (read once): 8-bit g64 large-prefill GEMMs on qmr8_* (qmm3.metal: the qmr design with 8-bit
 // codes, 1.4-1.5x qmm_b8_m32_n32) instead of qmm_b8_m32_n32. 1 (default): every 8-bit linear but the trunk's
 // MoE router and shared-expert gate (the MTP head's projections, an 8-bit trunk's attention, DeltaNet and MLP
