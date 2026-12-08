@@ -1260,7 +1260,10 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
     const size_t n = strlen(b);
     return a.size() >= n && a.compare(a.size() - n, n, b) == 0;
   };
-  // weights: the 2-D projections quantized at load (codes + bf16 scale and bias per 64), the rest as stored
+  // weights: the 2-D projections quantized at load (codes + bf16 scale and bias per 64), the rest as stored. A 16 query /
+  // 2 KV head draft is padded at load to the kernels' 32 / 8 (the constructor's pad16): q 4096 rows, k and v 1024, o
+  // 4096 columns, so those are charged at the padded shapes.
+  const bool pad16 = c.value("num_attention_heads", 32) == 16 && c.value("num_key_value_heads", 8) == 2;
   size_t w = 0;
   std::error_code ec;
   for (auto& de : fs::directory_iterator(dir, ec)) {
@@ -1280,7 +1283,10 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
       if (name == "__metadata__" || !v.contains("shape")) continue;
       const auto& sh = v["shape"];
       if (sh.size() == 2 && (ends(name, "_proj.weight") || name == "fc.weight" || ends(name, "kernel_projection.weight"))) {
-        const size_t N = sh[0], K = sh[1];
+        size_t N = sh[0], K = sh[1];
+        if (pad16 && ends(name, "self_attn.q_proj.weight")) N = 4096;
+        if (pad16 && (ends(name, "self_attn.k_proj.weight") || ends(name, "self_attn.v_proj.weight"))) N = 1024;
+        if (pad16 && ends(name, "self_attn.o_proj.weight")) K = 4096;
         w += N * K * bits / 8 + 2 * N * (K / 64) * 2;
       } else if (name.find("norm.weight") != std::string::npos || name.find("codebook") != std::string::npos ||
                  name.find("base_kernel") != std::string::npos) {
@@ -1386,6 +1392,28 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
   return w + b + pf;
 }
 
+// A drafter folder's safetensors are all present and readable: every shard model.safetensors.index.json names, else at
+// least one *.safetensors (a Hugging Face snapshot's are links into blobs/, dangling while their download is unfinished).
+static bool weights_complete(const std::filesystem::path& d) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  auto ok = [&](const fs::path& p) { return fs::is_regular_file(p, ec) && fs::file_size(p, ec) > 8 && !ec; };
+  if (std::ifstream f(d / "model.safetensors.index.json"); f) {
+    try {
+      const json j = json::parse(f);
+      if (!j.contains("weight_map") || !j["weight_map"].is_object() || j["weight_map"].empty()) return false;
+      for (auto& [k, v] : j["weight_map"].items())
+        if (!v.is_string() || !ok(d / v.get<std::string>())) return false;
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+  for (auto& de : fs::directory_iterator(d, ec))
+    if (is_safetensors_name(de.path().filename().string()) && ok(de.path())) return true;
+  return false;
+}
+
 std::string DFlash2::find(const std::string& model_dir, const Qwen35Config& tc) {
   namespace fs = std::filesystem;
   auto lower = [](std::string x) {
@@ -1456,13 +1484,20 @@ std::string DFlash2::find(const std::string& model_dir, const Qwen35Config& tc) 
       if (!ent.is_directory(ec) || dn.rfind("models--", 0) != 0) continue;
       const std::string ld = lower(dn);
       if (!(ld.size() > 8 && (ld.ends_with("-dflash2") || ld.ends_with("-dflash")))) continue;
-      fs::path snap;
-      fs::file_time_type newest{};
+      // the newest snapshot whose weights are all there: an interrupted download can leave a config.json beside missing
+      // (or dangling) safetensors, which would fail the drafter's load instead of falling back to an older revision or MTP
+      std::vector<std::pair<fs::file_time_type, fs::path>> snaps;
       for (auto& s : fs::directory_iterator(ent.path() / "snapshots", ec)) {
-        const auto t = fs::last_write_time(s.path(), ec);
-        if (!ec && (snap.empty() || t > newest)) snap = s.path(), newest = t;
+        std::error_code tec;
+        const auto t = fs::last_write_time(s.path(), tec);
+        if (!tec) snaps.emplace_back(t, s.path());
       }
-      if (!snap.empty()) consider(dn, snap);
+      std::sort(snaps.begin(), snaps.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+      for (auto& [t, snap] : snaps)
+        if (weights_complete(snap)) {
+          consider(dn, snap);
+          break;
+        }
     }
   return best;
 }
