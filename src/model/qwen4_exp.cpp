@@ -1222,12 +1222,21 @@ void Qwen4Exp::enc_gr_rows(Encoder& e, const GatedRes& g, int R, const Buffer& X
         if (v && *v) return atoi(v) > 0;
         return default_on(Knob::kHcWide, ModelFacts{});
       }();
-      e.use(pipe((wide ? "hc_down_sk4_n" : "hc_down_sk3_n") + std::to_string(nr) + b));
+      // NI_HC_STAGE (on; 0 off): hc_down_sk5, sk4's grid with each row's 1024-input chunk computed once per
+      // threadgroup into threadgroup memory, where sk3 / sk4 load it again in each of the 8 simdgroups (36 KB from the
+      // caches per threadgroup at 3 rows, for 16 KB of weights). The same code per value, so bitwise sk3 / sk4's
+      // (fn_check FN_ROWS; logit_dump against NI_HC_STAGE=0: every row bitwise identical). M2 Ultra (60 cores),
+      // fn_check hc-time, R=3 down + up, best of 4: D 2048 rank 256 8-bit sk3 + mix4_c4 86.8 -> 69.3 us, sk4 + c2
+      // 67.7 -> 57.1; 4-bit 84.0 -> 66.6, 64.8 -> 54.4; Flash-Next's shape 113.6 -> 96.0, 94.2 -> 78.2. Qwen 4
+      // 35B-A3B oQ4e, ni_run, MTP depth 2, 300 greedy tokens, 3 interleaved pairs: 86.0 / 90.3 / 91.5 -> 95.8 / 94.6
+      // / 95.7 tok/s, the same ids.
+      static const bool stage = !(getenv("NI_HC_STAGE") && !strcmp(getenv("NI_HC_STAGE"), "0"));
+      e.use(pipe((stage ? "hc_down_sk5_n" : wide ? "hc_down_sk4_n" : "hc_down_sk3_n") + std::to_string(nr) + b));
       e.buf(0, X, x_row0 * SD * 4); e.buf(1, yb_); e.buf(2, inj_prev); e.buf(3, g.norm->buf);
       e.buf(4, g.inj ? g.inj.w->buf : g.norm->buf); e.buf(5, g.down.w->buf); e.buf(6, g.down.s->buf);
       e.buf(7, g.down.b->buf); e.buf(8, hpart_); e.buf(9, hx2_); e.buf(10, hstat_);
       e.val(11, fp);
-      e.dispatch(rank / (8 * nr) + (wide ? uint32_t(R) : 0u), SD / 1024, 1, 256);
+      e.dispatch(rank / (8 * nr) + (stage || wide ? uint32_t(R) : 0u), SD / 1024, 1, 256);
       // verify rows (R >= 2): hc_up_mix4, which unpacks each run of up weights once for all rows, 4 blocks of 16
       // channels per threadgroup; bitwise equal to hc_up_mix3 / hc_up_mix2 (fn_check FN_ROWS, hc-time). At Flash-Next's
       // shape (D 2560, rank 320, 6-bit), R=3 down+up 65.0 -> 54.1 us (fn_check hc-time; NI_HC_MIX4=0: hc_up_mix3)
