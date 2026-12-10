@@ -188,7 +188,7 @@ class Qwen4Exp : public Qwen35 {
 
  private:
   void load(const std::string& dir);
-  void load_mtp4(const std::string& dir);
+  void load_mtp4();  // the MTP head from the tensors load() read (qwen4_mtp_prefix), if there is one
   void alloc4();
   void alloc4_group();  // the group slot buffers; init_store calls it only while the store is incomplete
   const Tensor* norm32(const Tensor* t, float offset);  // fp32 copy of a norm weight, + offset
