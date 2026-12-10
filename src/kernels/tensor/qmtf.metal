@@ -204,3 +204,103 @@ NI_QMTF(3, 64)
 NI_QMTF(5, 64)
 NI_QMTF(8, 64)
 NI_QMTF(4, 32)
+
+// ---- qmtf_mix: the hyper-connection prefill's mix folded into qmtf128_tile (Qwen4Exp's enc_gr_prefill, 8-bit hc) ----
+// u[M, D] = (sum_{s < S} sigmoid(m[:, s*D + c]) * float(Xn[:, s*D + c])) / S,   m = X * W^T,   W [S*D, K]:
+// qmt6.metal's qmt6_mix fold on this file's 128 x 64 tile. Per stream s the tile runs qmtf128_tile's k-loop unchanged
+// (the same weight decode, X slices, matmul2d calls and barriers) over weight rows s*D + c0 .. s*D + c0 + 63, then
+// drains both halves' accumulators into the mix sums in hc_mix_impl's ascending-s order, the fp32 m value never
+// leaving registers. So each m is the bits qmtf_f8g64_m128_n64 would have stored and the mix sum is hc_mix_h's on
+// them: the fused output is bitwise that of the two dispatches it replaces. Requirements (host): qmtf128_tile's,
+// plus D % 64 == 0, N == S * D, Xn [M, S*D] half rows.
+struct QmtfMixParams {
+  uint M, N, K, x_ld, D, S, u_ld;
+};
+
+template <int F, int GS>
+NI_INLINE void qmtf_mix128_tile(const device half* X, const device uint* W, const device bfloat* S, const device bfloat* B,
+                                const device half* xnr, device half* u, constant QmtfMixParams& p, uint m0, uint c0,
+                                uint tid, uint sg, threadgroup half* ws, uint wld, uint sld) {
+  constexpr int BK = 32, WBUF = 64 * BK;
+  const uint r0 = m0 + sg * 32;
+  const bool mine = r0 < p.M;
+  const uint rb = mine && r0 + 32 > p.M ? p.M - 32 : r0;
+  auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+      (device half*)(X + size_t(rb) * p.x_ld), dextents<int32_t, 2>(p.K, 32), array<int32_t, 2>{1, int32_t(p.x_ld)});
+  typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tg_t;
+  constexpr auto desc =
+      matmul2d_descriptor(32, 32, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto tW0a = tg_t(ws, dextents<int32_t, 2>(BK, 32));
+  auto tW1a = tg_t(ws + WBUF, dextents<int32_t, 2>(BK, 32));
+  auto tW0b = tg_t(ws + 32 * BK, dextents<int32_t, 2>(BK, 32));
+  auto tW1b = tg_t(ws + WBUF + 32 * BK, dextents<int32_t, 2>(BK, 32));
+  auto x0 = tX.template slice<BK, 32>(0, 0);
+  auto acc = op.template get_destination_cooperative_tensor<decltype(x0), decltype(tW0a), float>();
+  auto acc2 = op.template get_destination_cooperative_tensor<decltype(x0), decltype(tW0a), float>();
+  auto mix = op.template get_destination_cooperative_tensor<decltype(x0), decltype(tW0a), float>();
+  auto mix2 = op.template get_destination_cooperative_tensor<decltype(x0), decltype(tW0a), float>();
+  _Pragma("clang loop unroll(full)")
+  for (uint16_t i = 0; i < mix.get_capacity(); ++i) mix[i] = 0.0f, mix2[i] = 0.0f;
+  const uint wr = tid / 2, wk = (tid % 2) * 16;
+  const uint SD = p.S * p.D;
+  for (uint s = 0; s < p.S; ++s) {
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f, acc2[i] = 0.0f;
+    const uint wn = min(s * p.D + c0 + wr, p.N - 1);
+    QmtfRaw<F> wv;
+    qmtf_raw<F, GS>(W, S, B, wld, sld, wn, wk, true, wv);
+    qmtf_dec<F>(wv, wk, ws + wr * BK + wk);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint steps = p.K / BK;
+    for (uint st = 0; st < steps; ++st) {
+      const bool more = st + 1 < steps;
+      const uint kn = (st + 1) * BK + wk;
+      if (more) qmtf_raw<F, GS>(W, S, B, wld, sld, wn, kn, (((st + 1) * BK) % GS) == 0, wv);
+      if (mine) {
+        auto xs = tX.template slice<BK, 32>(int32_t(st * BK), 0);
+        if (st & 1) {
+          op.run(xs, tW1a, acc);
+          op.run(xs, tW1b, acc2);
+        } else {
+          op.run(xs, tW0a, acc);
+          op.run(xs, tW0b, acc2);
+        }
+      }
+      if (more) qmtf_dec<F>(wv, kn, ws + ((st + 1) & 1) * WBUF + wr * BK + wk);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (mine) {
+      _Pragma("clang loop unroll(full)")
+      for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto ix = acc.get_multidimensional_index(i);
+        const uint c = c0 + ix[0], m = rb + ix[1];
+        if (m >= p.M) continue;
+        const size_t o = size_t(m) * SD + s * p.D + c;
+        mix[i] += sigmoid(acc[i]) * float(xnr[o]);
+        mix2[i] += sigmoid(acc2[i]) * float(xnr[o + 32]);
+      }
+    }
+  }
+  if (!mine) return;
+  _Pragma("clang loop unroll(full)")
+  for (uint16_t i = 0; i < mix.get_capacity(); ++i) {
+    if (!mix.is_valid_element(i)) continue;
+    const auto ix = mix.get_multidimensional_index(i);
+    const uint c = c0 + ix[0], m = rb + ix[1];
+    if (m < r0 || m >= p.M) continue;
+    u[size_t(m) * p.u_ld + c] = half(mix[i] / float(p.S));
+    u[size_t(m) * p.u_ld + c + 32] = half(mix2[i] / float(p.S));
+  }
+}
+
+// Only the 8-bit group-64 tile is dispatched (Qwen4-35B-A3B's hyper-connections); an absent line is an absent kernel.
+[[kernel, max_total_threads_per_threadgroup(128)]] void qmtf8_mix_m128_n64(
+    const device half* X [[buffer(0)]], const device uint* W [[buffer(1)]], const device bfloat* S [[buffer(2)]],
+    const device bfloat* B [[buffer(3)]], const device half* xn [[buffer(4)]], device half* u [[buffer(5)]],
+    constant QmtfMixParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half ws[2 * 64 * 32];
+  qmtf_mix128_tile<8, 64>(X, W, S, B, xn, u, p, tg.y * 128, tg.x * 64, tid, sg, ws, p.K * 8 / 32, p.K / 64);
+}
