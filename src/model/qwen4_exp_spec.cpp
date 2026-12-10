@@ -310,25 +310,37 @@ void Qwen4Exp::enc_attn4_rows(Encoder& e, const Seq& s, const Layer& L, const Qw
     enc_rows(e, {{&L.o, yb_}}, attn_out_, R);
     return;
   }
-  const uint32_t Lmax = uint32_t(pos + R);
+  // The split-K chunk follows the length, as a decode step's does (enc_attn4: from its own length). A row whose own
+  // length gives another chunk than the rows before it starts a group of its own, so every row is split as its decode
+  // step is and its sums are that step's: on 12 cores the chunk grows by 16 at 769, 961, ... tokens, and a verify across
+  // one of those lengths would otherwise split its first rows by the last row's chunk. One group (no length crossed):
+  // the dispatch as before.
   const uint32_t cores = uint32_t(std::max(1, Gpu::get().core_count()));
-  uint32_t chunk = std::max<uint32_t>(64, (Lmax + cores - 1) / cores);
-  chunk = (chunk + 15) / 16 * 16;
-  uint32_t nch = (Lmax + chunk - 1) / chunk;
-  while (nch * uint32_t(R) > 1024) {  // the partials' room (part_o_ / part_ml_)
-    chunk *= 2;
-    nch = (Lmax + chunk - 1) / chunk;
+  auto chunk_of = [cores](uint32_t len) { return (std::max<uint32_t>(64, (len + cores - 1) / cores) + 15) / 16 * 16; };
+  const size_t qrow = size_t(cfg_.hq) * cfg_.head_dim * 4;
+  for (int r0 = 0; r0 < R;) {
+    const uint32_t c0 = chunk_of(uint32_t(pos + r0 + 1));
+    int n = 1;
+    while (r0 + n < R && chunk_of(uint32_t(pos + r0 + n + 1)) == c0) ++n;
+    const uint32_t Lmax = uint32_t(pos + r0 + n);
+    uint32_t chunk = c0;
+    uint32_t nch = (Lmax + chunk - 1) / chunk;
+    while (nch * uint32_t(n) > 1024) {  // the partials' room (part_o_ / part_ml_)
+      chunk *= 2;
+      nch = (Lmax + chunk - 1) / chunk;
+    }
+    kp::AttnRows rp{uint32_t(cfg_.hq), uint32_t(cfg_.hkv), uint32_t(pos + r0), chunk, uint32_t(s.cap),
+                    1.0f / std::sqrt(float(cfg_.head_dim)), nch};
+    e.use(pipe4("attn_rows_partial"));
+    e.buf(0, qo_, size_t(r0) * qrow); e.buf(1, kc); e.buf(2, vc); e.buf(3, part_o_); e.buf(4, part_ml_);
+    e.val(5, rp);
+    e.dispatch(nch, cfg_.hkv, uint32_t(n), 32 * (cfg_.hq / cfg_.hkv));
+    e.use(pipe4("attn_rows_reduce"));
+    e.buf(0, part_o_); e.buf(1, part_ml_); e.buf(2, qg_, size_t(r0) * qrow * 2); e.buf(3, attn_out_, size_t(r0) * qrow);
+    e.val(4, rp);
+    e.dispatch(cfg_.hq, uint32_t(n), 1, cfg_.head_dim);
+    r0 += n;
   }
-  kp::AttnRows rp{uint32_t(cfg_.hq), uint32_t(cfg_.hkv), uint32_t(pos), chunk, uint32_t(s.cap),
-                  1.0f / std::sqrt(float(cfg_.head_dim)), nch};
-  e.use(pipe4("attn_rows_partial"));
-  e.buf(0, qo_); e.buf(1, kc); e.buf(2, vc); e.buf(3, part_o_); e.buf(4, part_ml_);
-  e.val(5, rp);
-  e.dispatch(nch, cfg_.hkv, uint32_t(R), 32 * (cfg_.hq / cfg_.hkv));
-  e.use(pipe4("attn_rows_reduce"));
-  e.buf(0, part_o_); e.buf(1, part_ml_); e.buf(2, qg_); e.buf(3, attn_out_);
-  e.val(4, rp);
-  e.dispatch(cfg_.hq, uint32_t(R), 1, cfg_.head_dim);
   enc_rows(e, {{&L.o, yb_}}, attn_out_, R);
 }
 
