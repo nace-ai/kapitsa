@@ -559,7 +559,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   if (q35_ && q35_->block_drafter_ok() && !lp.dflash_off && lp.dflash_left_out.empty()) {
     const std::string& dir = lp.dflash;
     if (dir.empty()) {
-      logi("DFlash2: no drafter found for %s (looked next to the model and in ~/.cache/nace-infer-models/drafters)",
+      logi("DFlash2: no drafter found for %s (looked next to the model, in ~/.cache/nace-infer-models/drafters and in the Hugging Face cache)",
            opts_.model_dir.c_str());
     } else if (lp.dflash_auto && !DFlash2::supports(*q35_)) {
       logi("DFlash2: %s does not fit this model's embedding / LM head format; not used", dir.c_str());
@@ -1156,8 +1156,8 @@ LoadPlan plan_load(const std::string& model_dir, const std::string& dflash, bool
         }
       }
     }
-  } else if (!lp.dflash_off && Qwen4Exp::is_model(model_dir)) {
-    // no block drafter binds to Qwen3.8-Flash-Next: one found (or named) is only reported, with a warning for one
+  } else if (!lp.dflash_off && Qwen4Exp::is_model(model_dir) && !Qwen4Exp::takes_block_drafter(model_dir)) {
+    // no block drafter binds to Qwen3.8-Flash-Next (Qwen4-35B-A3B's DFlash2 draft does, below): one found (or named) is only reported, with a warning for one
     // that is on disk. A name that is not a folder is reported as a name, not as a find: a typo is the one input a
     // person types here, and "found" would be the opposite of true
     if (lp.dflash_auto) {
@@ -1229,7 +1229,15 @@ DrafterUse drafter_use(const DrafterFacts& f) {
     u.kind = f.loaded_kind;
     u.source = base_name(f.loaded);
     const std::string up = parent_dir(f.loaded), model = trim_slash(f.model_dir);
+    // a Hugging Face cache snapshot (models--<owner>--<repo>/snapshots/<commit>): named by its repo, not its commit
+    const std::string repo_dir = base_name(parent_dir(up));
+    const bool hf = base_name(up) == "snapshots" && repo_dir.rfind("models--", 0) == 0;
+    if (hf) {
+      u.source = repo_dir.substr(8);
+      if (const size_t at = u.source.find("--"); at != std::string::npos) u.source.replace(at, 2, "/");
+    }
     u.reason = f.named                                                ? "named with --dflash"
+               : hf                                                   ? "found in the Hugging Face cache"
                : up == model                                          ? "found in the model's folder"
                : up == parent_dir(model) || up == parent_dir(model) + "/drafters" ? "found beside the model"
                                                                       : "found in the drafters cache";
@@ -1736,6 +1744,7 @@ int Engine::batch_rows(int n) const {
 
 bool Engine::batch_wanted() const {
   if (!dfl_ && !lili_) return false;
+  if (q35_ && !q35_->verify_multi_ok()) return false;  // its batched verify would run another model's layers
   int n = 0;  // requests decoding (not waiting for memory)
   for (const Slot& o : slots_) n += o.busy && o.decoding && o.mem_wait == Slot::MemWait::none;
   // join the running batch: it is to take every decoding request (its runner waits for them when fewer rows do not
