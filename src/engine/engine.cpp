@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <vector>
 #include <chrono>
 #include <climits>
 #include <cstring>
@@ -483,6 +484,9 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   } else {
     src = chat_template_source(opts_.model_dir);
     if (src.empty()) fatal("no chat template in %s", opts_.model_dir.c_str());
+    if (const std::string bad = chat_template_sort_left(src); !bad.empty())
+      fatal("%s: the chat template uses minja's missing `sort` filter in a form Kapitsa cannot rewrite (only `{%% set NS.V = NS.V | sort(attribute='position') %%}` is): %s",
+            opts_.model_dir.c_str(), bad.c_str());
     if (flint_) src = flint_template(src);
     tmpl_ = std::make_unique<minja::chat_template>(src, flint_ ? "<|begin_of_text|>" : "",
                                                    flint_ ? "<|end_of_text|>" : "<|im_end|>");
@@ -2320,7 +2324,135 @@ void default_preserve_thinking(ChatRequest& r, bool enabled) {
   if (enabled && !r.template_kwargs.contains("preserve_thinking")) r.template_kwargs["preserve_thinking"] = true;
 }
 
+// Whether a rendered prompt ends inside the reasoning, so the reply starts as reasoning (Hy4-flash and Qwen4 end it with
+// "<think>" and no newline; Qwen4's effort "off" renders "<think></think>", which ends otherwise).
+bool prompt_opens_thinking(const std::string& text) {
+  const auto ends_with = [&](const char* t) {
+    const size_t k = strlen(t);
+    return text.size() >= k && text.compare(text.size() - k, k, t) == 0;
+  };
+  return ends_with("<think>\n") || ends_with("<think:opensource>") || ends_with("<think>");
+}
+
 void Engine::default_template_kwargs(ChatRequest& r) const { default_preserve_thinking(r, preserve_thinking_default_); }
+
+// minja has no `sort` filter, and Qwen4's template orders a run of tool results with one: `{%- set order.pending =
+// order.pending | sort(attribute='position') -%}`, where `position` is an integer (the call's place in the assistant
+// turn). Every chat request failed on it ("Value is not callable"). That one form, `{% set NS.V = NS.V |
+// sort(attribute='position') %}` as a real tag, becomes a stable insertion sort in the same tags: each item goes before
+// the first kept item with a larger position, so ties keep their input order, as Jinja's do. Nothing else is rewritten
+// and no other `sort` is supported: a string key would need Jinja's case folding, so chat_template_sort_left finds any
+// other `| sort` in a real tag and the engine refuses the model at load. The text is read as Jinja reads it: a
+// {# comment #}, a {% raw %} body and a string literal are text, never a tag.
+struct TemplateTag {
+  size_t begin, end;  // src[begin, end) from "{{" or "{%" through its closing "}}" or "%}"
+};
+
+std::vector<TemplateTag> chat_template_tags(const std::string& src) {
+  static const std::regex endraw(R"(\{%-?\s*endraw\s*-?%\})");
+  static const std::regex raw(R"(\{%-?\s*raw\s*-?%\})");
+  std::vector<TemplateTag> tags;
+  const size_t n = src.size();
+  for (size_t i = 0; i < n;) {
+    if (src.compare(i, 2, "{#") == 0) {
+      const size_t e = src.find("#}", i + 2);
+      i = e == std::string::npos ? n : e + 2;
+    } else if (src.compare(i, 2, "{{") == 0 || src.compare(i, 2, "{%") == 0) {
+      const char close = src[i + 1] == '{' ? '}' : '%';
+      size_t k = i + 2;
+      int depth = 0;  // dictionary braces: a "}}" inside {{ }} closes the tag only outside them
+      while (k < n && !(src[k] == close && k + 1 < n && src[k + 1] == '}' && (close == '%' || depth == 0))) {
+        if (src[k] == '\'' || src[k] == '"') {  // a string literal: skip it whole
+          const char q = src[k++];
+          while (k < n && src[k] != q) k += src[k] == '\\' ? 2 : 1;
+        } else if (src[k] == '{') {
+          ++depth;
+        } else if (src[k] == '}' && depth > 0) {
+          --depth;
+        }
+        ++k;
+      }
+      const size_t end = std::min(n, k + 2);
+      if (close == '%' && std::regex_match(src.begin() + long(i), src.begin() + long(end), raw)) {
+        std::smatch m;  // the body is text up to {% endraw %}
+        const auto from = src.begin() + long(end);
+        i = std::regex_search(from, src.end(), m, endraw) ? size_t(m.position(0) + m.length(0) + (from - src.begin())) : n;
+        continue;
+      }
+      tags.push_back({i, end});
+      i = end;
+    } else {
+      ++i;
+    }
+  }
+  return tags;
+}
+
+std::string chat_template_sort_rewritten(const std::string& src_in) {
+  static const std::regex srt(
+      R"RX(\{%(-?)\s*set\s+(\w+)\.(\w+)\s*=\s*\2\.\3\s*\|\s*sort\(\s*attribute\s*=\s*(?:'position'|"position")\s*\)\s*(-?)%\})RX");
+  std::string out;
+  size_t last = 0;
+  for (const TemplateTag& t : chat_template_tags(src_in)) {
+    const auto b = src_in.begin() + long(t.begin), e = src_in.begin() + long(t.end);
+    std::smatch m;
+    if (src_in[t.begin + 1] != '%' || !std::regex_match(b, e, m, srt)) continue;
+    const std::string a = m[2].str() + "." + m[3].str();
+    // the helper names are ones the template does not contain (a template's own variable is never overwritten), and
+    // differ per sort: a name is grown by "_" until it occurs in neither the template nor the text built so far
+    const auto fresh = [&](std::string name) {
+      while (src_in.find(name) != std::string::npos || out.find(name) != std::string::npos) name += "_";
+      return name;
+    };
+    const std::string tail = "_" + m[2].str() + "_" + m[3].str();
+    const std::string srt_ns = fresh("srt" + tail), ins_ns = fresh("ins" + tail), item = fresh("srt_item" + tail),
+                      kept = fresh("srt_kept" + tail);
+    const std::string loop =
+        "{%" + m[1].str() + " set " + srt_ns + " = namespace(out=[]) -%}"
+        "{%- for " + item + " in " + a + " -%}"
+        "{%- set " + ins_ns + " = namespace(done=false, res=[]) -%}"
+        "{%- for " + kept + " in " + srt_ns + ".out -%}"
+        "{%- if not " + ins_ns + ".done and " + item + "['position'] < " + kept + "['position'] -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + item + "] -%}{%- set " + ins_ns + ".done = true -%}"
+        "{%- endif -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + kept + "] -%}"
+        "{%- endfor -%}"
+        "{%- if not " + ins_ns + ".done -%}{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + item + "] -%}{%- endif -%}"
+        "{%- set " + srt_ns + ".out = " + ins_ns + ".res -%}"
+        "{%- endfor -%}"
+        "{%- set " + a + " = " + srt_ns + ".out " + m[4].str() + "%}";
+    out.append(src_in, last, t.begin - last);
+    out += loop;
+    last = t.end;
+  }
+  if (last == 0) return src_in;
+  out.append(src_in, last, std::string::npos);
+  return out;
+}
+
+// The first line of a template with a `| sort` filter in a real tag outside its string literals (minja cannot run it,
+// and a request would fail on it every time); "" when there is none. The engine refuses such a template at load.
+std::string chat_template_sort_left(const std::string& src) {
+  for (const TemplateTag& t : chat_template_tags(src)) {
+    for (size_t k = t.begin; k < t.end; ++k) {
+      if (src[k] == '\'' || src[k] == '"') {
+        const char q = src[k++];
+        while (k < t.end && src[k] != q) k += src[k] == '\\' ? 2 : 1;
+      } else if (src[k] == '|') {
+        size_t w = k + 1;
+        while (w < t.end && std::isspace(static_cast<unsigned char>(src[w]))) ++w;
+        if (src.compare(w, 4, "sort") == 0 &&
+            (w + 4 >= src.size() || !(std::isalnum(static_cast<unsigned char>(src[w + 4])) || src[w + 4] == '_'))) {
+          const size_t b = src.rfind('\n', k), e = src.find('\n', k), from = b == std::string::npos ? 0 : b + 1;
+          std::string line = src.substr(from, e == std::string::npos ? std::string::npos : e - from);
+          const size_t f = line.find_first_not_of(" \t");
+          return f == std::string::npos ? line : line.substr(f);
+        }
+      }
+    }
+  }
+  return "";
+}
 
 std::string chat_template_source(const std::string& model_dir) {
   std::string src = read_file(model_dir + "/chat_template.jinja");
@@ -2338,6 +2470,7 @@ std::string chat_template_source(const std::string& model_dir) {
   // template renders its tools so; flint_template drops it too)
   static const std::string ea = "tojson(ensure_ascii=False)";
   for (size_t at = 0; (at = src.find(ea, at)) != std::string::npos; at += 6) src.replace(at, ea.size(), "tojson");
+  src = chat_template_sort_rewritten(src);
   return src;
 }
 

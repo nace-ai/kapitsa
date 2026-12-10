@@ -3718,6 +3718,174 @@ void chat_template_format_unit() {
   rmdir(dir.c_str());
 }
 
+// Qwen4's chat template orders a run of tool results by their call's position with `| sort(attribute='position')`, which
+// minja lacks: chat_template_source turns it into a loop. The template's own ordering block (Qwen4-35B-A3B's
+// chat_template.jinja, lines 126-173, unchanged) lists the roles and call ids of `order.messages`, which it ends with.
+void chat_template_qwen4_sort_unit() {
+  char tmpl[] = "/tmp/api_test_sort.XXXXXX";
+  if (!mkdtemp(tmpl)) {
+    check(false, "template sort: mkdtemp");
+    return;
+  }
+  const std::string dir = tmpl;
+  const std::string tail = "{%- for m in order.messages -%}{{ m.get('role') }}:{{ m.get('tool_call_id') or '-' }};{%- endfor -%}";
+  const std::string src0 = std::string(R"JINJA({#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {#- Do not reorder media independently of the processor's already-collected inputs. -#}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%})JINJA") + "\n" + tail;
+  FILE* f = fopen((dir + "/chat_template.jinja").c_str(), "w");
+  if (f) fputs(src0.c_str(), f), fclose(f);
+  const std::string src = chat_template_source(dir);
+  check(src.find("sort(attribute=") == std::string::npos, "template sort: the sort call is rewritten");
+  const auto render = [&](const nlohmann::json& messages) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(nlohmann::json{{"messages", messages}}.dump())));
+      return minja::Parser::parse(src, {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("(error: ") + e.what() + ")";
+    }
+  };
+  using J = nlohmann::json;
+  const J calls = J::array({{{"id", "a"}}, {{"id", "b"}}, {{"id", "c"}}});
+  const J asst = {{"role", "assistant"}, {"content", ""}, {"tool_calls", calls}};
+  const auto tool = [](const char* id) { return J{{"role", "tool"}, {"tool_call_id", id}, {"content", "r"}}; };
+  const J user = {{"role", "user"}, {"content", "hi"}};
+  std::string out = render(J::array({user, asst, tool("c"), tool("a"), tool("b"), user}));
+  check(out == "user:-;assistant:-;tool:a;tool:b;tool:c;user:-;", "template sort: results come out in their calls' order", out);
+  out = render(J::array({user, asst, tool("a"), tool("b"), tool("c")}));
+  check(out == "user:-;assistant:-;tool:a;tool:b;tool:c;", "template sort: already ordered, a run at the end", out);
+  // a result whose id matches no call leaves the run as it came
+  out = render(J::array({user, asst, tool("c"), tool("zz"), tool("a")}));
+  check(out == "user:-;assistant:-;tool:c;tool:zz;tool:a;", "template sort: an unresolved id keeps the order", out);
+  unlink((dir + "/chat_template.jinja").c_str());
+  rmdir(dir.c_str());
+}
+
+// A prompt ending in the think tag, with or without a newline, starts the reply inside the reasoning; Qwen4's
+// effort "off" (`<think></think>`) and a prompt with text after the tag do not.
+void prompt_opens_thinking_unit() {
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>"), "thinking: a prompt ending in <think> (Qwen4, Hy4-flash) opens it");
+  check(prompt_opens_thinking("<|im_start|>assistant\n<think>\n"), "thinking: a prompt ending in <think> and a newline opens it");
+  check(prompt_opens_thinking("x<think:opensource>"), "thinking: <think:opensource> opens it");
+  check(!prompt_opens_thinking("<|im_start|>assistant\n<think></think>"), "thinking: <think></think> (effort off) does not");
+  check(!prompt_opens_thinking("<think>\n\n</think>\n\n"), "thinking: a closed block does not");
+  check(!prompt_opens_thinking("<think>x"), "thinking: text after the tag does not");
+  check(!prompt_opens_thinking(""), "thinking: an empty prompt does not");
+}
+
+// chat_template_sort_rewritten rewrites one form only, as a real tag: `set NS.V = NS.V | sort(attribute='position')`
+// (other names, either quote, any spacing, the tag's whitespace dashes kept; stable, integer positions). Anything
+// that only prints that text stays verbatim, and chat_template_sort_left names every other `| sort` in a real tag.
+void chat_template_sort_variants_unit() {
+  using J = nlohmann::json;
+  const auto render = [](const std::string& tpl, bool rewrite = true) {
+    try {
+      const auto ctx = minja::Context::make(minja::Value(nlohmann::ordered_json::parse(J::object().dump())));
+      return minja::Parser::parse(rewrite ? chat_template_sort_rewritten(tpl) : tpl, {false, false, false})->render(ctx);
+    } catch (const std::exception& e) {
+      return std::string("(error: ") + e.what() + ")";
+    }
+  };
+  const std::string decl = "{%- set st = namespace(l=[{'position': 2, 'v': 'a'}, {'position': 1, 'v': 'b'}, {'position': 2, 'v': 'c'}, {'position': 1, 'v': 'd'}]) -%}";
+  const std::string show = "{% for x in st.l %}{{ x.v }}{% endfor %}";
+  const std::string tag = "{% set st.l = st.l | sort(attribute='position') %}";
+  std::string out = render(decl + "{%- set st.l = st.l | sort(attribute='position') -%}" + show);
+  check(out == "bdac", "sort rewrite: stable, ties in input order", out);
+  out = render(decl + "{% set st.l = st.l|sort(attribute=\"position\") %}" + show);
+  check(out == "bdac", "sort rewrite: double quotes, no spaces, no dashes", out);
+  out = render("A\n{% set st = namespace(l=[{'position': 1}]) %}\nB{% set st.l = st.l | sort( attribute = 'position' ) %}\nC");
+  check(out == "A\n\nB\nC", "sort rewrite: the tag's whitespace is kept when it has no dashes", out);
+  out = render("{%- set p = namespace(l=[{'position': 3, 'v': 'x'}, {'position': 1, 'v': 'y'}], m=[{'position': 2, 'v': 'u'}, {'position': 0, 'v': 'w'}]) -%}"
+               "{%- set p.l = p.l | sort(attribute='position') -%}{%- set p.m = p.m | sort(attribute='position') -%}"
+               "{% for x in p.l %}{{ x.v }}{% endfor %}{% for x in p.m %}{{ x.v }}{% endfor %}");
+  check(out == "yxwu", "sort rewrite: two sorts in one template", out);
+  out = render("{%- set c = namespace(l=[{'position': 10, 'v': 'x'}, {'position': 9, 'v': 'y'}, {'position': 100, 'v': 'z'}]) -%}"
+               "{%- set c.l = c.l | sort(attribute='position') -%}{% for x in c.l %}{{ x.v }}{% endfor %}");
+  check(out == "yxz", "sort rewrite: integer positions compare as integers (9, 10, 100)", out);
+  check(chat_template_sort_rewritten("no sort here") == "no sort here", "sort rewrite: a template without it is unchanged");
+  // the rewrite's helper names never overwrite the template's own variables
+  out = render("{%- set srt_st_l = 'keep1' -%}{%- set ins_st_l = 'keep2' -%}{%- set srt_item_st_l = 'keep3' -%}{%- set srt_kept_st_l = 'keep4' -%}{%- set item = 'keep5' -%}{%- set kept = 'keep6' -%}"
+               + decl + tag + show + "|{{ srt_st_l }}{{ ins_st_l }}{{ srt_item_st_l }}{{ srt_kept_st_l }}{{ item }}{{ kept }}");
+  check(out == "bdac|keep1keep2keep3keep4keep5keep6", "sort rewrite: a template's own srt_/ins_/item/kept variables survive the rewrite", out);
+  out = render(decl + tag + "{%- set srt_st_l = 'later' -%}" + show + "{{ srt_st_l }}");
+  check(out == "bdaclater", "sort rewrite: a variable set after the sort and named like its helper is the template's", out);
+  out = render("{%- set p = namespace(l=[{'position': 2, 'v': 'x'}, {'position': 1, 'v': 'y'}]) -%}{%- set p.l = p.l | sort(attribute='position') -%}"
+               "{%- set p.l = p.l | sort(attribute='position') -%}{% for x in p.l %}{{ x.v }}{% endfor %}");
+  check(out == "yx", "sort rewrite: the same sort twice (their helper names differ)", out);
+  // text that only prints the tag stays as it is
+  const std::string raw = "{% raw %}" + tag + "{% endraw %}";
+  check(chat_template_sort_rewritten(raw) == raw, "sort rewrite: a raw block is not rewritten");
+  const std::string str = "{{ \"{% set st.l = st.l | sort(attribute='position') %}\" }}";
+  check(chat_template_sort_rewritten(str) == str, "sort rewrite: a string literal is not rewritten");
+  check(render(str) == "{% set st.l = st.l | sort(attribute='position') %}", "sort rewrite: a string literal prints the tag verbatim", render(str));
+  const std::string cmt = "{# " + tag + " #}x";
+  check(chat_template_sort_rewritten(cmt) == cmt, "sort rewrite: a comment is not rewritten");
+  check(render(cmt) == "x", "sort rewrite: a comment renders nothing", render(cmt));
+  check(chat_template_sort_left(raw).empty() && chat_template_sort_left(str).empty() && chat_template_sort_left(cmt).empty(),
+        "sort left: a raw block, a string and a comment naming sort pass");
+  check(chat_template_sort_left(chat_template_sort_rewritten(decl + tag)).empty(), "sort left: nothing after the rewrite");
+  // every other sort is refused, with its line
+  const std::string other = "{{ a }}\n  {%- set st.l = st.l | sort(attribute='name') -%}";
+  check(chat_template_sort_rewritten(other) == other, "sort rewrite: another attribute is not rewritten");
+  check(chat_template_sort_left(other) == "{%- set st.l = st.l | sort(attribute='name') -%}", "sort left: another attribute is refused, its line named", chat_template_sort_left(other));
+  check(!chat_template_sort_left("{% set a = a | sort(attribute='position', reverse=true) %}").empty(), "sort left: reverse is refused");
+  check(!chat_template_sort_left("{% for x in items | sort(attribute='position') %}{% endfor %}").empty(), "sort left: a sort in a for is refused");
+  check(!chat_template_sort_left("{{ x | sort }}").empty() && !chat_template_sort_left("{{ x|sort }}").empty(), "sort left: a bare sort is refused");
+  check(chat_template_sort_left("{# c #}\n{{ x }}\n  {%- if y | sort -%}").find("if y | sort") != std::string::npos, "sort left: a real filter after a comment is found");
+  check(chat_template_sort_left("lists are shown | sort of {{ x }}").empty(), "sort left: text outside tags passes");
+  // dictionary braces: a "}}" inside {{ }} closes the tag only outside them
+  check(!chat_template_sort_left("{{ [{'outer': {'inner': 1}}] | sort }}").empty(), "sort left: a sort after nested dictionary braces is refused");
+  check(!chat_template_sort_left("{{ {'a': 1}}} {% if x | sort %}{% endif %}").empty(), "sort left: a tag that ends right after a dictionary is closed there, the next sort is found");
+  check(chat_template_sort_left("{{ {'a': {'b': 1}} }}{{ '| sort' }}").empty(), "sort left: nested dictionary braces then a string naming sort passes");
+  check(!chat_template_sort_left("{% set d = {'k': {'j': 1}} | sort %}").empty(), "sort left: a sort after a dictionary in a {% %} tag is refused");
+  check(chat_template_sort_left("{{ sorted_items }} {{ x | sorted }}").empty(), "sort left: a longer word is not sort");
+  check(chat_template_sort_left("{% raw %}{{ x | sort }}{% endraw %}{{ y }}").empty(), "sort left: a raw body passes");
+}
+
 // GLM and Hy4 output parsing on a byte-level vocabulary: issue 1400's malformed calls, typed values, and Hy4's
 // :opensource tags as added (non-special) tokens. No model folder needed.
 void glm_hy4_parser_unit() {
@@ -4586,6 +4754,9 @@ int main(int argc, char** argv) {
   disk_wait_unit();
   disk_saved_unit();
   chat_template_format_unit();
+  chat_template_qwen4_sort_unit();
+  prompt_opens_thinking_unit();
+  chat_template_sort_variants_unit();
   disk_retry_wiring_unit();
   disk_restore_overlapping_reads_unit();
   disk_startup_nonblocking_unit();
