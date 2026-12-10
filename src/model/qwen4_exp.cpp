@@ -179,6 +179,12 @@ bool Qwen4Exp::tattn(const Qwen35Config& c) {
   return false;
 }
 
+static bool qsa_mask_tensor(const Qwen35Config& c) {
+  static const bool enabled = profile_switch("NI_QSA_MASK_TENSOR", false,
+                                             "Qwen4 bitmask attention on the matrix units (NI_QSA_MASK_TENSOR)");
+  return enabled && c.head_dim == 256 && c.hkv > 0 && c.hq == 8 * c.hkv && qmt_on();
+}
+
 bool Qwen4Exp::tattn(const std::string& dir) { return is_model(dir) && tattn(read_config(dir)); }
 
 bool Qwen4Exp::tattn_chunks(const std::string& dir) {
@@ -808,6 +814,7 @@ std::string Qwen4Exp::disk_format() const {
   std::string format = std::string(b) + Qwen35::disk_format();
   if (tattn(cfg_)) format += "; prefill: sparse attention on the matrix units";
   if (qsa_fusable(1)) format += "; qsa: fused";
+  if (qsa_mask_tensor(cfg_)) format += "; prefill: bitmask attention on the matrix units";
   return format;
 }
 
@@ -1750,13 +1757,25 @@ void Qwen4Exp::enc_attn4_prefill(Encoder& e, Seq& s, int li, const Layer& L, con
     } else {
       const uint32_t mwords = uint32_t(pos0 + T + 31) / 32;
       for (int r0 = 0; r0 < T; r0 += per) enc_qsa_mask(e, s.ixb[size_t(li)], std::min(per, T - r0), pos0 + r0, r0, mwords);
+      const bool grouped = qsa_mask_tensor(cfg_);
+      const uint32_t query_rows = grouped ? 8 : 32;
+      const uint32_t blocks = (uint32_t(T) + query_rows - 1) / query_rows;
+      if (grouped) {
+        const uint32_t stride = (mwords + 31) / 32;
+        const size_t bytes = size_t(blocks) * stride * sizeof(uint32_t);
+        if (qmask_tiles_.size < bytes) regrow(e, qmask_tiles_, bytes, "qsa_tile_mask");
+        e.use(pipe("attn_mask_tiles"));
+        e.buf(0, qmask_); e.buf(1, qmask_tiles_); e.val(2, uint32_t(T)); e.val(3, mwords); e.val(4, query_rows);
+        e.dispatch(stride, blocks, 1, 32);
+      }
       kp::AttnPref fp{uint32_t(T), uint32_t(cfg_.hq), uint32_t(cfg_.hkv), uint32_t(pos0), uint32_t(s.cap),
                       1.0f / std::sqrt(float(cfg_.head_dim))};
-      e.use(pipe("attn_prefill11m"));
+      e.use(pipe(grouped ? "qattn_t_mask_g8d2s8" : "attn_prefill11m"));
       e.buf(0, qo_); e.buf(1, s.kc[size_t(li)]); e.buf(2, s.vc[size_t(li)]); e.buf(3, qg_); e.buf(4, attn_out_);
       e.val(5, fp);
       e.buf(6, qmask_); e.val(7, mwords);
-      e.dispatch(uint32_t(T + 31) / 32, uint32_t(cfg_.hq), 1, 256);
+      if (grouped) e.buf(8, qmask_tiles_);
+      e.dispatch(blocks, uint32_t(grouped ? cfg_.hkv : cfg_.hq), 1, 256);
     }
   } else {
     enc_attn_prefill(e, s.kc[size_t(li)], s.vc[size_t(li)], T, pos0, s.cap);
