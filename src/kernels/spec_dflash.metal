@@ -304,6 +304,7 @@ struct DflAttnParams {
   uint chunk;   // context positions per split (multiple of 16)
   uint nsplit;
   float scale;
+  uint causal;  // 1: block row r sees block keys 0..r only (the drafter's is_causal)
 };
 
 // Draft attention, one split of the context of one kv head (SPEC §5): 4 simdgroups = the 4 q heads
@@ -377,7 +378,7 @@ struct DflAttnParams {
     const bool kvalid = blk ? kl < 8 : j < j_end;
     for (int i = 0; i < 4; ++i) {
       const uint r = 4 * rg + i;
-      const bool vis = kvalid && (blk || j + (kDflRing - 1) >= P + r);
+      const bool vis = kvalid && (blk ? (p.causal == 0 || kl <= r) : j + (kDflRing - 1) >= P + r);
       sc[i] = vis ? sc[i] * p.scale : -INFINITY;
     }
     float tm[4], tmo[4];
@@ -526,7 +527,7 @@ struct DflAttnParams {
       _Pragma("clang loop unroll(full)")
       for (int e = 0; e < 2; ++e) {
         const uint kk = kb * 8 + fn + e, j = j0 + kk;
-        const bool vis = blk ? kk < 8 : (j < j_end && j + (kDflRing - 1) >= P + fm);
+        const bool vis = blk ? kk < 8 && (p.causal == 0 || kk <= fm) : (j < j_end && j + (kDflRing - 1) >= P + fm);
         const float v = vis ? sf[kb].thread_elements()[e] : -INFINITY;
         sv[kb * 2 + e] = v;
         tmax = max(tmax, v);
@@ -583,6 +584,7 @@ struct DflAttnQkParams {
   uint P, lo, chunk, nsplit;  // as DflAttnParams (chunk 0: dfl_attn_geom's split plan)
   float scale, eps;
   uint q_ld, kv_ld;
+  uint causal;  // as DflAttnParams
 };
 // NB block rows (8, or 16 = two row tiles: threadgroup z picks the tile of 8 query rows; every tile sees all NB block keys)
 template <uint NB>
@@ -708,7 +710,7 @@ NI_INLINE void dfl_attn_qk_impl(const device float* q, const device float* kv, c
       _Pragma("clang loop unroll(full)")
       for (int e = 0; e < 2; ++e) {
         const uint kk = kb * 8 + fn + e, j = j0 + kk;
-        const bool vis = blk ? kk < NB : (j < j_end && j + (kDflRing - 1) >= P + qrow);
+        const bool vis = blk ? kk < NB && (p.causal == 0 || kk <= qrow) : (j < j_end && j + (kDflRing - 1) >= P + qrow);
         const float v = vis ? sf[kb].thread_elements()[e] : -INFINITY;
         sv[kb * 2 + e] = v;
         tmax = max(tmax, v);

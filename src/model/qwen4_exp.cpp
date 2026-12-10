@@ -129,6 +129,15 @@ bool Qwen4Exp::is_model(const std::string& dir) {
   return qwen_layout(r) == QwenLayout::qwen4exp;
 }
 
+bool Qwen4Exp::takes_block_drafter(const std::string& dir) {
+  const auto rp = json_file(dir + "/config.json");
+  const json& r = *rp;
+  if (!r.is_object()) return false;
+  const json& t = r.contains("text_config") && r["text_config"].is_object() ? r["text_config"] : r;
+  const std::string mt = r.value("model_type", t.value("model_type", std::string()));
+  return (mt == "qwen4_moe" || mt == "qwen4_moe_text") && t.value("hc_count", 1) > 1;
+}
+
 float Qwen4Exp::norm_offset(double m) { return m <= 0.25 ? 1.0f : m >= 0.75 ? 0.0f : -1.0f; }
 
 std::optional<double> Qwen4Exp::indexer_norm_mean(const std::string& dir, const std::string& ix) {
@@ -1128,6 +1137,7 @@ q20::Experts Qwen4Exp::q20_rows_fetch(Encoder& e, const Layer& L, int R, const B
 // injM_) as the next block's mix will inject it, into the armed hook's slot for that layer (Qwen35::set_capture; rows
 // outside its positions are skipped). Reads only, so the target's outputs do not change.
 void Qwen4Exp::enc_capture4(Encoder& e, int layer, int pos0, int R) {
+  if (cfg_.hc_next_mix) return;  // next_layer_mix: enc_capture_mix at layer + 1's mix
   if (!cap_ || layer >= int(cap_->slot.size()) || cap_->slot[size_t(layer)] < 0) return;
   const int lo = std::max(pos0, cap_->pos_base), hi = std::min(pos0 + R, cap_->pos_base + cap_->rows);
   if (lo >= hi) return;
@@ -1145,8 +1155,28 @@ void Qwen4Exp::enc_capture4(Encoder& e, int layer, int pos0, int R) {
 // Whether layer `layer`'s enc_capture4 skips — its early-returns exactly, so the NI_HC_PRECOMB fold
 // gate never takes yb_ away from an armed capture.
 bool Qwen4Exp::capture_noop(int layer, int pos0, int R) const {
+  if (cfg_.hc_next_mix) return true;  // its capture reads the next layer's mix, not yb_
   if (!cap_ || layer >= int(cap_->slot.size()) || cap_->slot[size_t(layer)] < 0) return true;
   return std::max(pos0, cap_->pos_base) >= std::min(pos0 + R, cap_->pos_base + cap_->rows);
+}
+
+// next_layer_mix (Qwen4-35B-A3B's draft): rows [pos0, pos0 + R) of target layer id `layer` are layer + 1's attention-side
+// mix of the streams, its block input u (fp32 rows of a decode or verify pass, half rows of a prefill chunk, u_ld apart),
+// as bf16 into the armed hook's slot for `layer`. Called right after that mix; reads only.
+void Qwen4Exp::enc_capture_mix(Encoder& e, int layer, int pos0, int R, const Buffer& u, uint32_t u_ld, bool half) {
+  if (!cfg_.hc_next_mix || layer < 0) return;
+  if (!cap_ || layer >= int(cap_->slot.size()) || cap_->slot[size_t(layer)] < 0) return;
+  const int lo = std::max(pos0, cap_->pos_base), hi = std::min(pos0 + R, cap_->pos_base + cap_->rows);
+  if (lo >= hi) return;
+  const uint32_t D = uint32_t(cfg_.hidden), r0 = uint32_t(lo - pos0);
+  const struct {
+    uint32_t R, D, u_ld, ld, col0, dst_row0;
+  } p{uint32_t(hi - lo), D, u_ld, cap_->ld, uint32_t(cap_->slot[size_t(layer)]) * D, uint32_t(lo - cap_->pos_base)};
+  e.use(pipe(half ? "hc_capture_rows_h" : "hc_capture_rows_f"));
+  e.buf(0, u, size_t(r0) * u_ld * (half ? 2 : 4));
+  e.buf(1, cap_->dst);
+  e.val(2, p);
+  e.dispatch((D + 255) / 256, p.R, 1, 256);
 }
 
 // ---- encoders ----
@@ -1210,7 +1240,10 @@ void Qwen4Exp::enc_gr_rows(Encoder& e, const GatedRes& g, int R, const Buffer& X
     // threadgroup of the up projection; decode logits bitwise equal to hc_down_sk2 / hc_up_mix2's (NI_HC3=0: those)
     static const bool hc3 = !(getenv("NI_HC3") && !strcmp(getenv("NI_HC3"), "0"));
     constexpr int nr = 2, cpt = 2;
-    if (hc3 && R <= 4 && rank <= 512 && rank % (8 * nr) == 0 && D % (16 * cpt) == 0) {
+    // 5-8 rows (a block drafter's chain verify): the same kernels, the up projection on hc_up_mix8 (rank <= 256: its
+    // rows' h in 8.6 KB of threadgroup memory), bitwise the R <= 4 kernels' code per row
+    const bool r8 = R > 4 && R <= 8 && rank <= 256 && D % 64 == 0;
+    if (hc3 && (R <= 4 || r8) && rank <= 512 && rank % (8 * nr) == 0 && D % (16 * cpt) == 0) {
       // NI_HC_WIDE (on by default on the wide class, the 40-core M5 Max; 1 on the other Macs, 0 off): wider grids for
       // the pair, the stats in R threadgroups of their own beside the down projection's dots (hc_down_sk4; hc_down_sk3
       // runs them after the dots of its row block 0) and the verify rows' up projection on 2 blocks of 16 channels per
@@ -1234,7 +1267,7 @@ void Qwen4Exp::enc_gr_rows(Encoder& e, const GatedRes& g, int R, const Buffer& X
       static const bool mix4 = !(getenv("NI_HC_MIX4") && !strcmp(getenv("NI_HC_MIX4"), "0"));
       const bool m4 = mix4 && R >= 2 && D % 64 == 0;
       const int ucpt = m4 && !wide ? 4 : cpt;
-      e.use(pipe((m4 ? "hc_up_mix4_c" : "hc_up_mix3_c") + std::to_string(ucpt) + b));
+      e.use(pipe((r8 ? "hc_up_mix8_c" : m4 ? "hc_up_mix4_c" : "hc_up_mix3_c") + std::to_string(ucpt) + b));
       e.buf(0, hpart_); e.buf(1, hx2_); e.buf(2, hstat_); e.buf(3, g.norm->buf);
       e.buf(4, g.up.w->buf); e.buf(5, g.up.s->buf); e.buf(6, g.up.b->buf); e.buf(7, u);
       e.buf(8, X, x_row0 * SD * 4); e.buf(9, yb_); e.buf(10, inj_out);
@@ -1778,6 +1811,7 @@ void Qwen4Exp::enc_step_layers(Encoder& e, Seq& s, int pos, const PleWait& pw) {
       enc_ple_rows(e, s, 1, pos, pw.rows);
     }
     enc_gr_rows(e, F.ga, 1, x_, 0, i > 0 && i != c4_.ple_layer, injM_, injA_, xrn_, uint32_t(D));
+    enc_capture_mix(e, i - 1, pos, 1, xrn_, uint32_t(D), false);
     if (L.linear) enc_gdn4(e, s, i, L, xrn_);
     else enc_attn4(e, s, i, L, F, pos, xrn_);
     enc_gr_rows(e, F.gm, 1, x_, 0, true, injA_, injM_, xrn_, uint32_t(D));
@@ -1813,6 +1847,7 @@ void Qwen4Exp::enc_prefill_layer(Encoder& e, Seq& s, int i, int pos0, int T, con
     enc_ple_prefill(e, s, T, pos0, rows, snap, snap_row);
   }
   enc_gr_prefill(e, F.ga, T, x_, i > 0 && i != c4_.ple_layer, injM_, injA_);
+  enc_capture_mix(e, i - 1, pos0, T, xh_, uint32_t(cfg_.hidden), true);
   if (L.linear) {
     enc_proj(e, {{&L.qkv, qkv_, false}, {&L.z, zb_, false}, {&L.b, bb_, false}, {&L.a, ab_, false}}, xh_, T);
     enc_gdn_prefill_par(e, s, i, L, T, snap, snap_row);

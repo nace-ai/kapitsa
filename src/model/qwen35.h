@@ -110,6 +110,9 @@ struct Qwen35Config {
   bool norm_topk = true;
   bool iq = false;  // routed experts in llama.cpp's IQ blocks (GGUF imports): their own MoE kernels (qwen35_iq.cpp)
   int hc = 1;       // residual streams: Qwen3.8-Flash-Next's hyper-connections keep 4 (text_config.hc_count)
+  // Qwen4-35B-A3B (model_type qwen4_moe): its DFlash2 draft reads at each target layer id the next layer's attention-
+  // side mix of the streams (dflash_config.target_hidden_reduction next_layer_mix), Flash-Next's the streams' mean
+  bool hc_next_mix = false;
   std::vector<int> eos;
   int group_size = 64;
 };
@@ -430,6 +433,13 @@ class Qwen35 : public Model {
   // Drafter's dynamic verify depth (DFlash2, MoE only): while set, the 8-row verify routes experts only
   // for rows < min(R, rows[0]) (uint read by the GPU); later rows' outputs are garbage and must not be used.
   void set_verify_row_limit(const Buffer* rows) { v8_rlim_ = rows; }
+  // Whether the verify reads that limit and skips the rows past it (Qwen35's 8-row MoE plan): a block drafter's dynamic
+  // verify depth pays only where it does. Elsewhere every drafted row costs its experts anyway, and the limit would only
+  // drop tokens the verify already computed.
+  virtual bool verify_row_limit_ok() const { return true; }
+  // Whether encode_verify_multi (several requests' rows in one batched verify, qwen35_v8.cpp) runs this model: it
+  // encodes Qwen35's own layers, so a subclass with other layers (Qwen4Exp) must not be batched through it.
+  virtual bool verify_multi_ok() const { return true; }
   // Row-independent MoE numerics in the 8-row verify (every routed expert as an MMA tile, no scalar
   // passes for 1-2-row experts): a row's logits then depend only on the rows before it, not on how the
   // other rows route. A speculative sampler that needs p(. | prefix) exactly sets it (~3% slower verify).
@@ -742,7 +752,9 @@ class Qwen35 : public Model {
   static bool mrope(const Seq& s) { return s.rope_n > 0 || s.rope_delta != 0; }
   void enc_mrope_args(Encoder& e, const Seq& s);
   // in: the rows' (already normalized) input instead of norm(x); it must be xrn_ (Qwen4Exp)
-  void enc_moe_rows(Encoder& e, const Layer& L, int R, const Buffer& x, bool mtp_layer, const Buffer* in = nullptr);
+  // routed: the caller already wrote the router's top-k (ridx_ / rwts_) for these rows; only the experts run
+  void enc_moe_rows(Encoder& e, const Layer& L, int R, const Buffer& x, bool mtp_layer, const Buffer* in = nullptr,
+                    bool routed = false);
   // ---- 8-row verify path (qwen35_v8.cpp) ----
   void load_v8_packed_coeff();
   void v8_alloc();
