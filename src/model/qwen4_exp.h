@@ -156,7 +156,14 @@ class Qwen4Exp : public Qwen35 {
   }
   void encode_logits_rows(Encoder& e, int T, const Buffer& out) override;
   // speculative decoding (qwen4_exp_spec.cpp)
-  int default_spec_depth() const override { return 2; }
+  // One draft, not two: a verify of R rows routes each row to its own 8 of 256 experts, so a cycle reads the union
+  // of its rows' expert weights, and this model's decode is bound by exactly those reads. Depth 2 verifies 3 rows
+  // instead of 2. On an M5 Air (10-core, 32 GB, this 4-bit pack, temperature 0, 400 tokens): 65.0 tok/s at depth 2
+  // against 72.7 at depth 1, byte-identical text; at 51K context 47.6 against 49.4, the gain smaller there because
+  // the attention reads grow with the context and dilute it. Depth 3 and 4 are slower still (53.3, 34.4) and stop
+  // reproducing the same text, so they are not an option. The base class already defaults MoE to 1 for this reason
+  // (qwen35.h, "its verify reads the union of the rows' experts"); this backend predates that note and kept 2.
+  int default_spec_depth() const override { return 1; }
   size_t hidden_row_bytes() const override { return size_t(c4_.hc) * size_t(cfg_.hidden) * 4; }
   void encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const Buffer& h, int h_row0, int draft_out,
                   bool h_trunk = true) override;
