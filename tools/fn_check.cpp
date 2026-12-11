@@ -903,8 +903,9 @@ void test_wfmt6() {
 
 
 // Verify kernels (qwen4v.metal) against the one-row kernels decode runs, bit for bit: the multi-row folded gated
-// residual (hc_down_skr + hc_up_mixr) against R one-row threadgroups of hc_down_sk2 + hc_up_mix2; and NI_HC_WIDE's pair
-// (hc_down_sk4 with its R stat threadgroups, hc_up_mix4_c2, hc_up_mix3_c2 for one row)
+// residual (hc_down_skr + hc_up_mixr) against R one-row threadgroups of hc_down_sk2 + hc_up_mix2; NI_HC_WIDE's pair
+// (hc_down_sk4 with its R stat threadgroups, hc_up_mix4_c2, hc_up_mix3_c2 for one row); and hc_down_sk5 (its
+// activations staged in threadgroup memory) with the default up kernels
 void test_hc_rows(int bits) {
   const uint32_t D = 768, S = 4, SD = S * D, RK = 128, G = 64, KC = SD / 1024;
   for (uint32_t R = 1; R <= 4; ++R)
@@ -922,8 +923,9 @@ void test_hc_rows(int bits) {
         Out(uint32_t R, uint32_t SD, uint32_t D, uint32_t S, uint32_t KC, uint32_t RK)
             : X(R * SD), y(R * D), u(R * D), inj(R * S), part(KC * R * RK * 2), X2(R * SD), stat(R * KC * 10) {}
       };
-      Out a(R, SD, D, S, KC, RK), b(R, SD, D, S, KC, RK), c4(R, SD, D, S, KC, RK), wd(R, SD, D, S, KC, RK);
-      for (Out* o : {&a, &b, &c4, &wd}) {
+      Out a(R, SD, D, S, KC, RK), b(R, SD, D, S, KC, RK), c4(R, SD, D, S, KC, RK), wd(R, SD, D, S, KC, RK),
+          s5(R, SD, D, S, KC, RK);
+      for (Out* o : {&a, &b, &c4, &wd, &s5}) {
         memcpy(o->X.f(), X.f(), R * SD * 4);
         memcpy(o->y.f(), y.f(), R * D * 4);
       }
@@ -950,6 +952,8 @@ void test_hc_rows(int bits) {
       run(("hc_up_mix4_c4" + sfx).c_str(), bind_up(c4), D / (16 * 4), 1, 1, 256);
       run(("hc_down_sk4_n" + std::to_string(nr) + sfx).c_str(), bind_down(wd), RK / (8 * nr) + R, KC, 1, 256);
       run(((R >= 2 ? "hc_up_mix4_c2" : "hc_up_mix3_c2") + sfx).c_str(), bind_up(wd), D / (16 * 2), 1, 1, 256);
+      run(("hc_down_sk5_n" + std::to_string(nr) + sfx).c_str(), bind_down(s5), RK / (8 * nr) + R, KC, 1, 256);
+      run(((R >= 2 ? "hc_up_mix4_c4" : "hc_up_mix3_c2") + sfx).c_str(), bind_up(s5), D / (16 * (R >= 2 ? 4 : 2)), 1, 1, 256);
       auto diff = [](Buf& x, Buf& z) {
         size_t bad = 0;
         double mx = 0;
@@ -971,6 +975,10 @@ void test_hc_rows(int bits) {
                         diff(a.part, wd.part) + diff(a.X2, wd.X2) + diff(a.stat, wd.stat);
       snprintf(nm, sizeof nm, "hc wide (sk4 + c2)%s R=%u %s == one-row", sfx.c_str(), R, mode ? "inject" : "plain");
       report(nm, ew, 0);
+      const double e5 = diff(a.X, s5.X) + diff(a.y, s5.y) + diff(a.u, s5.u) + (mode ? diff(a.inj, s5.inj) : 0.0) +
+                        diff(a.part, s5.part) + diff(a.X2, s5.X2) + diff(a.stat, s5.stat);
+      snprintf(nm, sizeof nm, "hc staged (sk5)%s R=%u %s == one-row", sfx.c_str(), R, mode ? "inject" : "plain");
+      report(nm, e5, 0);
     }
 }
 
@@ -1207,9 +1215,24 @@ void test_qmvs_single() {
 
 // hc-time: the folded gated residual at Flash-Next's shape (D 2560, S 4, rank 320, 6-bit) for R = 1..4 rows, over
 // NL distinct weight sets (so that the weights stream from DRAM as in a step, not from the caches): per variant
-// reps x NL down+up pairs behind one commit, best of 3; then every variant's outputs against the one-row kernels
+// reps x NL down+up pairs behind one commit, best of 3; then every variant's outputs against the one-row kernels.
+// FN_HC_SHAPE=D,rank,bits another shape (the Qwen 4 35B-A3B's: 2048,256,8 or 2048,256,4)
 void test_hc_timing() {
-  const uint32_t D = 2560, S = 4, SD = S * D, RK = 320, G = 64, KC = SD / 1024, NL = 96, bits = 6;
+  uint32_t D = 2560, RK = 320, bits = 6;
+  if (const char* sh = getenv("FN_HC_SHAPE"))
+    if (sscanf(sh, "%u,%u,%u", &D, &RK, &bits) != 3 || (bits != 4 && bits != 6 && bits != 8)) {
+      fprintf(stderr, "FN_HC_SHAPE=D,rank,bits (bits 4, 6 or 8)\n");
+      ++g_fail;
+      return;
+    }
+  // Qwen4Exp::enc_gr_rows' guards for the multi-row kernels: their hs[4][512] / hsum[4][32] hold rank <= 512, and every
+  // variant below (nr up to 2, cpt up to 4) needs rank % (8 * nr) == 0, D % (16 * cpt) == 0 and S * D % 1024 == 0.
+  if (RK > 512 || RK % 64 != 0 || D % 64 != 0 || (4 * D) % 1024 != 0) {
+    fprintf(stderr, "FN_HC_SHAPE: rank a multiple of 64 up to 512, D a multiple of 256\n");
+    ++g_fail;
+    return;
+  }
+  const uint32_t S = 4, SD = S * D, G = 64, KC = SD / 1024, NL = 96;
   const int reps = getenv("FN_REPS") ? atoi(getenv("FN_REPS")) : 4;
   std::vector<Buf*> Wd, Sd, Bd, Wu, Su, Bu;
   for (uint32_t l = 0; l < NL; ++l) {
@@ -1220,14 +1243,17 @@ void test_hc_timing() {
     const float sc = 0.0003f;
     Sd[l]->fill_bf16(sc / 2, sc), Bd[l]->fill_bf16(-sc * 32, 0), Su[l]->fill_bf16(sc, 2 * sc), Bu[l]->fill_bf16(-sc * 64, 0);
   }
-  // stats: hc_down_sk4's R stat threadgroups beside the dots
-  struct V { const char *down, *up; uint32_t nr, cpt; bool one_row, stats; };
-  const V vs[] = {{"hc_down_sk2_b6", "hc_up_mix2_b6", 1, 1, true, false},
-                  {"hc_down_sk3_n2_b6", "hc_up_mix3_c2_b6", 2, 2, false, false},
-                  {"hc_down_sk3_n2_b6", "hc_up_mix4_c2_b6", 2, 2, false, false},
-                  {"hc_down_sk3_n2_b6", "hc_up_mix4_c4_b6", 2, 4, false, false},
-                  {"hc_down_sk4_n2_b6", "hc_up_mix3_c2_b6", 2, 2, false, true},
-                  {"hc_down_sk4_n2_b6", "hc_up_mix4_c2_b6", 2, 2, false, true}};
+  // stats: hc_down_sk4 / sk5's R stat threadgroups beside the dots
+  struct V { std::string down, up; uint32_t nr, cpt; bool one_row, stats; };
+  const std::string b = "_b" + std::to_string(bits);
+  const V vs[] = {{"hc_down_sk2" + b, "hc_up_mix2" + b, 1, 1, true, false},
+                  {"hc_down_sk3_n2" + b, "hc_up_mix3_c2" + b, 2, 2, false, false},
+                  {"hc_down_sk3_n2" + b, "hc_up_mix4_c2" + b, 2, 2, false, false},
+                  {"hc_down_sk3_n2" + b, "hc_up_mix4_c4" + b, 2, 4, false, false},
+                  {"hc_down_sk4_n2" + b, "hc_up_mix3_c2" + b, 2, 2, false, true},
+                  {"hc_down_sk4_n2" + b, "hc_up_mix4_c2" + b, 2, 2, false, true},
+                  {"hc_down_sk5_n2" + b, "hc_up_mix4_c4" + b, 2, 4, false, true},
+                  {"hc_down_sk5_n2" + b, "hc_up_mix4_c2" + b, 2, 2, false, true}};
   constexpr int NV = sizeof vs / sizeof vs[0];
   for (uint32_t R = 1; R <= 4; ++R) {
     Buf X(R * SD), y(R * D), injp(R * S), w(SD), winj(S * SD, 2);
@@ -1268,7 +1294,7 @@ void test_hc_timing() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (t) best = std::min(best, ms * 1000.0 / (n * NL));
       }
-      printf("  %s+%s %.1f us", c.down + 8, c.up + 6, best);
+      printf("  %s+%s %.1f us", c.down.c_str() + 8, c.up.c_str() + 6, best);
       for (Buf* b : {oX, oy, ou, oi, op, o2, os}) out.push_back(b);
     }
     printf("\n");
@@ -1286,7 +1312,7 @@ void test_hc_timing() {
         }
       }
       char nm[96];
-      snprintf(nm, sizeof nm, "R=%u %s+%s == one-row", R, vs[v].down + 8, vs[v].up + 6);
+      snprintf(nm, sizeof nm, "R=%u %s+%s == one-row", R, vs[v].down.c_str() + 8, vs[v].up.c_str() + 6);
       report(nm, bad, 0);
     }
   }
