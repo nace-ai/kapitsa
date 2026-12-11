@@ -1225,6 +1225,13 @@ void test_hc_timing() {
       ++g_fail;
       return;
     }
+  // Qwen4Exp::enc_gr_rows' guards for the multi-row kernels: their hs[4][512] / hsum[4][32] hold rank <= 512, and every
+  // variant below (nr up to 2, cpt up to 4) needs rank % (8 * nr) == 0, D % (16 * cpt) == 0 and S * D % 1024 == 0.
+  if (RK > 512 || RK % 64 != 0 || D % 64 != 0 || (4 * D) % 1024 != 0) {
+    fprintf(stderr, "FN_HC_SHAPE: rank a multiple of 64 up to 512, D a multiple of 256\n");
+    ++g_fail;
+    return;
+  }
   const uint32_t S = 4, SD = S * D, G = 64, KC = SD / 1024, NL = 96;
   const int reps = getenv("FN_REPS") ? atoi(getenv("FN_REPS")) : 4;
   std::vector<Buf*> Wd, Sd, Bd, Wu, Su, Bu;
