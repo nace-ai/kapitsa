@@ -86,6 +86,10 @@ def cli_checks(build, model):
         ("chat: a schema no value satisfies", "chat",
          {"response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "integer", "minimum": 3, "maximum": 1}}}},
          ("error", "response_format")),
+        ("chat: allOf preserves exact integer maximum", "chat",
+         {"response_format": {"type": "json_schema", "json_schema": {"schema": {
+             "type": "integer", "enum": [9007199254740993], "maximum": 9007199254740993,
+             "allOf": [{"maximum": 9007199254740994}]}}}}, "JSON"),
         ("chat: integer enum outside its bounds", "chat",
          {"response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "integer", "enum": [0, 1], "minimum": 2}}}},
          ("error", "response_format")),

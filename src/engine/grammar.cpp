@@ -528,9 +528,13 @@ class Compiler {
         if ((o.is_boolean() && !o.get<bool>()) || (v.is_boolean() && !v.get<bool>())) o = false;
         else if (o.is_boolean()) o = v;
         else if (!v.is_boolean()) o = ojson{{"allOf", ojson::array({o, v})}};
-      } else if (k == "minimum" || k == "exclusiveMinimum" || k == "minItems" || k == "minLength") {
+      } else if (k == "minimum" || k == "exclusiveMinimum") {
+        if (o.is_number() && v.is_number() && compare_numbers(o, v) < 0) o = v;
+      } else if (k == "maximum" || k == "exclusiveMaximum") {
+        if (o.is_number() && v.is_number() && compare_numbers(o, v) > 0) o = v;
+      } else if (k == "minItems" || k == "minLength") {
         if (o.is_number() && v.is_number()) o = std::max(o.get<double>(), v.get<double>());
-      } else if (k == "maximum" || k == "exclusiveMaximum" || k == "maxItems" || k == "maxLength") {
+      } else if (k == "maxItems" || k == "maxLength") {
         if (o.is_number() && v.is_number()) o = std::min(o.get<double>(), v.get<double>());
       } else if (k == "enum" && o.is_array() && v.is_array()) {
         ojson both = ojson::array();
