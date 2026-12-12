@@ -409,6 +409,46 @@ void tool_cases(std::vector<std::pair<std::string, std::shared_ptr<const Grammar
     }
     check(threw, "allowed_tools auto: refuses an undeclared tool instead of dropping the grammar");
   }
+  {  // Chat, Responses and Messages auto mode with parallel calls disabled.
+    OutputSpec s;
+    s.parallel = false;
+    auto g = output_grammar(s, tools);
+    check(g != nullptr, "auto one-call: produces a grammar");
+    if (g) {
+      GrammarMatcher m(g, nullptr);
+      check(feed_text(m, "I will check.") == Fed::kAccepted, "auto one-call: accepts free text");
+      check(feed_text(m, "I will check.\n" + weather) == Fed::kAccepted,
+            "auto one-call: accepts text and one call");
+      check(feed_text(m, "I will check.\n" + call("run_shell", {})) == Fed::kAccepted,
+            "auto one-call: accepts free arguments without a required parameter");
+      check(feed_text(m, "I will check.\n" + weather + "\n" + shell) != Fed::kAccepted,
+            "auto one-call: rejects a second call after text");
+      check(feed_text(m, "I will check.\n" + shell + "\n" + weather) != Fed::kAccepted,
+            "auto one-call: rejects a second call with another tool name");
+      check(feed_text(m, weather + shell) != Fed::kAccepted,
+            "auto one-call: rejects two calls without a separator");
+      instances->push_back({"auto one-call", "I will check.\n" + call("run_shell", {})});
+      grammars->push_back({"auto one-call", g});
+    }
+    s.strict_tools = {"get_weather"};
+    g = output_grammar(s, tools);
+    check(g != nullptr, "auto one-call with strict tool: produces a grammar");
+    if (g) {
+      GrammarMatcher m(g, nullptr);
+      check(feed_text(m, "I will check.\n" + weather) == Fed::kAccepted,
+            "auto one-call with strict tool: accepts valid strict arguments");
+      check(feed_text(m, "I will check.\n" + shell) == Fed::kAccepted,
+            "auto one-call with strict tool: keeps other tools free");
+      check(feed_text(m, "I will check.\n" + weather + "\n" + shell) != Fed::kAccepted,
+            "auto one-call with strict tool: rejects a second call");
+    }
+    check(output_grammar(s, ojson::array()) == nullptr,
+          "auto one-call without tools: keeps the unconstrained fallback");
+    s.parallel = true;
+    s.strict_tools.clear();
+    check(output_grammar(s, tools) == nullptr,
+          "auto parallel calls: keeps the unconstrained fallback");
+  }
   {
     OutputSpec s;
     s.strict_tools = {"get_weather"};

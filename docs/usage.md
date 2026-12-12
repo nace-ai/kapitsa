@@ -848,7 +848,10 @@ messages what the reply should contain.
   at most once, no others where the schema closes the object, values of the declared types (an argument declared
   `"type": "string"` is written as raw text, as the template writes it: one of its `enum` values if it has them, its
   length, `pattern` and `format` not held; others as JSON following their schema). One call or more, or one
-  with `"parallel_tool_calls": false` (Messages: `"disable_parallel_tool_use": true`). A tool marked `"strict": true`
+  with `"parallel_tool_calls": false` (Messages: `"disable_parallel_tool_use": true`). In auto mode this permits a
+  text reply or at most one call. This limit needs the Qwen XML tool-call grammar. For Inkling-2, Flint and Hy4-flash,
+  omit the limit and use auto with non-strict tools. To allow parallel calls in Chat or Responses, omit the setting or
+  set `"parallel_tool_calls": true`. In Messages, set `"disable_parallel_tool_use": false`. A tool marked `"strict": true`
   has its arguments held to its schema whenever the model calls it, with `tool_choice` `auto` too (the model may still
   answer in text). In Responses a function without `strict` is not strict (OpenAI's API makes it strict by default:
   coding agents send their tools without it and stay unconstrained).

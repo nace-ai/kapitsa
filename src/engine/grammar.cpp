@@ -845,7 +845,7 @@ std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojso
   } else {
     bool any_strict = false;
     for (const Offered& x : offered) any_strict = any_strict || x.strict;
-    if (!fmt && !any_strict && spec.allowed.empty()) return nullptr;
+    if (!fmt && !any_strict && spec.allowed.empty() && spec.parallel) return nullptr;
     for (const Offered& x : offered)
       if (callable(x.name)) calls.push_back({&x, x.strict});
     if (calls.empty() && !fmt) return nullptr;  // (text, and no tool to call)
