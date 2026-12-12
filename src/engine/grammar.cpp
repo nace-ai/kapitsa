@@ -923,8 +923,8 @@ using Frame = GrammarState::Frame;
 using Thread = std::vector<Frame>;
 
 enum FK : uint8_t { F_PROG, F_OBJ, F_KEY, F_ARR, F_STR, F_NUM, F_LIT, F_CALL, F_PARAMS, F_RAW };
-enum : uint8_t { P_START, P_DONE, P_RECOVERED };
-enum : uint16_t { R_LEADING, R_MARKER, R_NAME, R_BODY, R_END, R_OFF };
+enum : uint8_t { P_START, P_DONE };
+enum : uint16_t { R_LEADING, R_MARKER, R_NAME, R_BODY, R_END, R_OFF, R_CLOSED };
 enum : uint8_t { O_OPEN, O_FIRST, O_COLON, O_VALUE, O_AFTER, O_NEXT };
 enum : uint8_t { A_OPEN, A_FIRST, A_AFTER, A_ITEM };
 enum : uint8_t { N_START, N_MINUS, N_ZERO, N_INT, N_DOT, N_FRAC, N_E, N_ESIGN, N_EXP };
@@ -1090,7 +1090,8 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
               return;
             }
             if (sym == kSymClose && g.recover_lead && f.n == R_END) {
-              f.st = P_RECOVERED;
+              f.st = P_DONE;
+              f.n = R_CLOSED;
               return;
             }
             if (sym > 255) { dead(); return; }
@@ -1135,11 +1136,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
           dead();
           return;
         }
-        if (f.st == P_RECOVERED) {
-          if (sym <= 255 && is_ws(sym)) return;
-          dead();
-          return;
-        }
+        if (g.recover_lead && f.n == R_CLOSED && is_ws(sym)) return;
         // after the value, or a call
         if (f.x == 1 || !g.parallel) {
           dead();
@@ -1627,7 +1624,7 @@ bool can_end(const Grammar& g, const Thread& w) {
     const Frame& f = w[k];
     const GNode& nd = g.nodes[f.kind == F_CALL ? 0 : size_t(f.node)];
     switch (f.kind) {
-      case F_PROG: return f.st == P_DONE || f.st == P_RECOVERED || (f.st == P_START && g.top == Grammar::Top::kTextOrCalls);
+      case F_PROG: return f.st == P_DONE || (f.st == P_START && g.top == Grammar::Top::kTextOrCalls);
       case F_NUM:
         if (!num_complete(nd, f)) return false;
         continue;
