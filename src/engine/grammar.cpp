@@ -283,14 +283,23 @@ class Compiler {
           n.alts.push_back(plain ? value(a, depth + 1) : value(merge(base, deref(a, depth)), depth + 1));
         return n.alts.size() == 1 ? n.alts[0] : add(std::move(n));
       }
-    if (s.contains("const")) return lit({json_text(s["const"])});
+    if (s.contains("const")) {
+      const ojson& v = s["const"];
+      const std::vector<std::string> types = type_list(s);
+      const bool integer = integer_literals(types);
+      if (integer && (!literal_matches_type(v, types, s, integer) || !literal_in_bounds(v, s)))
+        return Grammar::kNever;
+      return lit({json_text(v)});
+    }
     if (s.contains("enum")) {
       const ojson& e = s["enum"];
       if (!e.is_array() || e.empty()) throw GrammarError("enum must be a non-empty array");
       std::vector<std::string> texts;
       const std::vector<std::string> types = type_list(s);
+      const bool integer = integer_literals(types);
       for (const ojson& v : e)
-        if (types.empty() || type_matches(v, types)) texts.push_back(json_text(v));
+        if (literal_matches_type(v, types, s, integer) && (!integer || literal_in_bounds(v, s)))
+          texts.push_back(json_text(v));
       return texts.empty() ? Grammar::kNever : lit(texts);
     }
     std::vector<std::string> types = type_list(s);
@@ -371,6 +380,55 @@ class Compiler {
         return true;
     }
     return false;
+  }
+
+  static bool integer_literals(const std::vector<std::string>& types) {
+    return types.empty() || std::find(types.begin(), types.end(), "integer") != types.end();
+  }
+
+  static bool literal_matches_type(const ojson& v, const std::vector<std::string>& types, const ojson& s, bool integer) {
+    return types.empty() || type_matches(v, types) ||
+           (integer && v.is_null() && s.contains("nullable") && s["nullable"].is_boolean() && s["nullable"].get<bool>());
+  }
+
+  static __int128 integral_number(const ojson& v) {
+    return v.is_number_unsigned() ? __int128(v.get<uint64_t>()) : __int128(v.get<int64_t>());
+  }
+
+  // Compare a stored integer and a floating-point number without rounding the integer to double.
+  static int compare_int_float(__int128 i, double f) {
+    if (f >= 0x1p65) return -1;
+    if (f <= -0x1p65) return 1;
+    const __int128 whole = __int128(f);
+    if (i != whole) return i < whole ? -1 : 1;
+    const double fraction = f - double(whole);
+    return fraction > 0 ? -1 : fraction < 0 ? 1 : 0;
+  }
+
+  static int compare_numbers(const ojson& a, const ojson& b) {
+    if (a.is_number_float() && b.is_number_float()) {
+      const double x = a.get<double>(), y = b.get<double>();
+      return x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (a.is_number_float()) return -compare_int_float(integral_number(b), a.get<double>());
+    if (b.is_number_float()) return compare_int_float(integral_number(a), b.get<double>());
+    const __int128 x = integral_number(a), y = integral_number(b);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+
+  static bool literal_in_bounds(const ojson& v, const ojson& s) {
+    if (!v.is_number() || (v.is_number_float() && std::floor(v.get<double>()) != v.get<double>())) return true;
+    auto bound = [&](const char* key, bool lower, bool exclusive) {
+      if (!s.contains(key) || !s[key].is_number()) return true;
+      const int c = compare_numbers(v, s[key]);
+      return lower ? (exclusive ? c > 0 : c >= 0) : (exclusive ? c < 0 : c <= 0);
+    };
+    auto draft4 = [&](const char* key) {
+      return s.contains(key) && s[key].is_boolean() && s[key].get<bool>();
+    };
+    return bound("minimum", true, draft4("exclusiveMinimum")) &&
+           bound("maximum", false, draft4("exclusiveMaximum")) &&
+           bound("exclusiveMinimum", true, true) && bound("exclusiveMaximum", false, true);
   }
 
   static std::vector<std::string> inferred(const ojson& s) {
@@ -470,9 +528,13 @@ class Compiler {
         if ((o.is_boolean() && !o.get<bool>()) || (v.is_boolean() && !v.get<bool>())) o = false;
         else if (o.is_boolean()) o = v;
         else if (!v.is_boolean()) o = ojson{{"allOf", ojson::array({o, v})}};
-      } else if (k == "minimum" || k == "exclusiveMinimum" || k == "minItems" || k == "minLength") {
+      } else if (k == "minimum" || k == "exclusiveMinimum") {
+        if (o.is_number() && v.is_number() && compare_numbers(o, v) < 0) o = v;
+      } else if (k == "maximum" || k == "exclusiveMaximum") {
+        if (o.is_number() && v.is_number() && compare_numbers(o, v) > 0) o = v;
+      } else if (k == "minItems" || k == "minLength") {
         if (o.is_number() && v.is_number()) o = std::max(o.get<double>(), v.get<double>());
-      } else if (k == "maximum" || k == "exclusiveMaximum" || k == "maxItems" || k == "maxLength") {
+      } else if (k == "maxItems" || k == "maxLength") {
         if (o.is_number() && v.is_number()) o = std::min(o.get<double>(), v.get<double>());
       } else if (k == "enum" && o.is_array() && v.is_array()) {
         ojson both = ojson::array();
