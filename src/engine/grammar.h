@@ -65,9 +65,9 @@ struct GrammarState {
   struct Frame {
     uint32_t node = 0;  // grammar node (a tool's index for a call)
     uint8_t kind = 0, st = 0;
-    uint16_t n = 0;     // whitespace run, digit counts, the property being written
+    uint16_t n = 0;     // whitespace run and digit counts
     uint32_t a = 0;     // trie node, literal offset, lexical state, item count, property index
-    uint64_t x = 0;     // properties seen (an object's first 64), a number's magnitude, a key's name trie node
+    uint64_t x = 0;     // seen-property word, number magnitude, or key name trie node
     bool operator==(const Frame& o) const {
       return node == o.node && kind == o.kind && st == o.st && n == o.n && a == o.a && x == o.x;
     }
