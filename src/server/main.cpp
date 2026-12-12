@@ -38,6 +38,7 @@
 #include "metal/gpu.h"
 #include "server/control.h"
 #include "server/engine_view.h"
+#include "server/model_routes.h"
 #include "server/pre_route.h"
 #include "server/cli.h"
 #include "server/http_stream.h"
@@ -1604,50 +1605,52 @@ int ni::server::run_service(Options o) {
       res.set_content(R"({"error":{"message":"model not found","type":"invalid_request_error"}})", "application/json");
     }
   });
-  srv.Post("/v1/models/switch", [model_mgr](const httplib::Request& req, httplib::Response& res) {
-    if (!model_mgr->allow_switch()) {
-      res.status = 403;
-      res.set_content(R"j({"error":{"message":"model switching is off (start the server with --allow-switch)","type":"invalid_request_error"}})j", "application/json");
-      return;
+  auto map_model_err = [](const ModelManager::Error& src) -> server::ModelRouteError {
+    server::ModelRouteErrorCode code = server::ModelRouteErrorCode::Invalid;
+    switch (src.code) {
+      case ModelManager::Error::Code::Invalid: code = server::ModelRouteErrorCode::Invalid; break;
+      case ModelManager::Error::Code::NotFound: code = server::ModelRouteErrorCode::NotFound; break;
+      case ModelManager::Error::Code::Busy: code = server::ModelRouteErrorCode::Busy; break;
+      case ModelManager::Error::Code::LoadFailed: code = server::ModelRouteErrorCode::LoadFailed; break;
     }
-    if (model_mgr->switching()) {
-      res.status = 503;
-      res.set_header("Retry-After", std::to_string(model_mgr->retry_after_s()));
-      res.set_content(R"({"error":{"message":"another model switch is in progress","type":"server_error"}})", "application/json");
-      return;
-    }
-    std::string target;
-    try {
-      json b = json::parse(req.body);
-      target = b.value("model", "");
-    } catch (...) {
-      target = req.get_param_value("model");
-    }
-    if (target.empty()) {
-      res.status = 400;
-      res.set_content(R"({"error":{"message":"Missing 'model' parameter","type":"invalid_request_error"}})", "application/json");
-      return;
-    }
-    const std::string prev = model_mgr->current_model_id();
-    ModelManager::Error err;
-    auto eng = model_mgr->switch_to(target, &err);
-    if (!eng) {
-      const bool busy = err.code == ModelManager::Error::Code::Busy;
-      res.status = busy ? 503 : 400;
-      if (busy) res.set_header("Retry-After", std::to_string(err.retry_s));
-      json eb{{"error", {{"message", err.message.empty() ? "Failed to switch model" : err.message}, {"type", busy ? "server_error" : "invalid_request_error"}}}};
-      res.set_content(eb.dump(), "application/json");
-      return;
-    }
-    json j{
-      {"status", "ok"},
-      {"model", eng->model_id()},
-      {"previous_model", prev},
-      {"context_length", eng->context_length()},
-      {"context_fit", eng->context_fit()},
-      {"slots", eng->slots()}
-    };
-    res.set_content(j.dump(), "application/json");
+    return {code, src.message, src.retry_s};
+  };
+  srv.Post("/v1/models/switch", [model_mgr, map_model_err](const httplib::Request& req, httplib::Response& res) {
+    server::handle_model_switch(req, res, {
+      .allow_switch = [model_mgr] { return model_mgr->allow_switch(); },
+      .switching = [model_mgr] { return model_mgr->switching(); },
+      .retry_after_s = [model_mgr] { return model_mgr->retry_after_s(); },
+      .switch_to = [model_mgr, map_model_err](const std::string& target, bool local_only,
+                                              server::SwitchResult* out, server::ModelRouteError* err_out) {
+        const std::string prev = model_mgr->current_model_id();
+        ModelManager::Error err;
+        auto eng = model_mgr->switch_to(target, &err, local_only);
+        if (!eng) {
+          if (err_out) *err_out = map_model_err(err);
+          return false;
+        }
+        if (out) {
+          *out = {eng->model_id(), prev, eng->context_length(), eng->context_fit(), eng->slots()};
+        }
+        return true;
+      },
+    });
+  });
+  srv.Post("/v1/models/unload", [model_mgr, map_model_err](const httplib::Request& req, httplib::Response& res) {
+    server::handle_model_unload(req, res, {
+      .allow_switch = [model_mgr] { return model_mgr->allow_switch(); },
+      .switching = [model_mgr] { return model_mgr->switching(); },
+      .retry_after_s = [model_mgr] { return model_mgr->retry_after_s(); },
+      .unload = [model_mgr, map_model_err](bool* unloaded_out, std::string* prev_out,
+                                           server::ModelRouteError* err_out) {
+        ModelManager::Error err;
+        if (!model_mgr->unload(unloaded_out, prev_out, &err)) {
+          if (err_out) *err_out = map_model_err(err);
+          return false;
+        }
+        return true;
+      },
+    });
   });
 
   // After a reply: prefill the conversation as its next request will render it (NI_HISTORY_PREFILL), in its own thread
