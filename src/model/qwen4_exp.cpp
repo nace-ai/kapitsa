@@ -1731,6 +1731,7 @@ void Qwen4Exp::enc_attn4_prefill(Encoder& e, Seq& s, int li, const Layer& L, con
   if (mrope(s)) enc_mrope_args(e, s);
   e.dispatch(cfg_.hq + 2 * cfg_.hkv, uint32_t(T), 1, cfg_.head_dim);
   enc_qsa(e, s, F, iqk_, F.iqk.N, T, pos0, s.ixk[size_t(li)], s.ixb[size_t(li)]);
+  bool half_output = false;
   if (qsa_sparse(pos0 + T - 1)) {
     // rows in passes whose score scratch stays within ~64 MB (every row of a 2048-row chunk up to a 32k context)
     const int nbmax = (pos0 + T) / c4_.ix_ratio;
@@ -1750,18 +1751,32 @@ void Qwen4Exp::enc_attn4_prefill(Encoder& e, Seq& s, int li, const Layer& L, con
     } else {
       const uint32_t mwords = uint32_t(pos0 + T + 31) / 32;
       for (int r0 = 0; r0 < T; r0 += per) enc_qsa_mask(e, s.ixb[size_t(li)], std::min(per, T - r0), pos0 + r0, r0, mwords);
+      static const bool reuse_kv = env_int("NI_QSA_MASK_GQA8", 0) != 0;
+      half_output = reuse_kv && cfg_.head_dim == 256 && cfg_.hkv > 0 && cfg_.hq == 8 * cfg_.hkv && pos0 >= 4096;
+      const bool grouped = half_output;
+      const uint32_t query_rows = grouped ? 4 : 32;
+      const uint32_t blocks = (uint32_t(T) + query_rows - 1) / query_rows;
+      if (grouped) {
+        const uint32_t stride = (mwords + 31) / 32;
+        const size_t bytes = size_t(blocks) * stride * sizeof(uint32_t);
+        if (qmask_tiles_.size < bytes) regrow(e, qmask_tiles_, bytes, "qsa_tile_mask");
+        e.use(pipe("attn_mask_tiles"));
+        e.buf(0, qmask_); e.buf(1, qmask_tiles_); e.val(2, uint32_t(T)); e.val(3, mwords); e.val(4, query_rows);
+        e.dispatch(stride, blocks, 1, 32);
+      }
       kp::AttnPref fp{uint32_t(T), uint32_t(cfg_.hq), uint32_t(cfg_.hkv), uint32_t(pos0), uint32_t(s.cap),
                       1.0f / std::sqrt(float(cfg_.head_dim))};
-      e.use(pipe("attn_prefill11m"));
-      e.buf(0, qo_); e.buf(1, s.kc[size_t(li)]); e.buf(2, s.vc[size_t(li)]); e.buf(3, qg_); e.buf(4, attn_out_);
-      e.val(5, fp);
+      e.use(pipe(grouped ? "attn_prefill11m_g8" : "attn_prefill11m"));
+      e.buf(0, qo_); e.buf(1, s.kc[size_t(li)]); e.buf(2, s.vc[size_t(li)]); e.buf(3, qg_);
+      e.buf(4, half_output ? hh_ : attn_out_); e.val(5, fp);
       e.buf(6, qmask_); e.val(7, mwords);
-      e.dispatch(uint32_t(T + 31) / 32, uint32_t(cfg_.hq), 1, 256);
+      if (grouped) e.buf(8, qmask_tiles_);
+      e.dispatch(blocks, uint32_t(grouped ? cfg_.hkv : cfg_.hq), 1, 256);
     }
   } else {
     enc_attn_prefill(e, s.kc[size_t(li)], s.vc[size_t(li)], T, pos0, s.cap);
   }
-  enc_rows_half(e, attn_out_, nullptr, hh_, T, cfg_.hq * cfg_.head_dim);
+  if (!half_output) enc_rows_half(e, attn_out_, nullptr, hh_, T, cfg_.hq * cfg_.head_dim);
   enc_qmm(e, L.o, hh_, yb_, T, false);
 }
 
