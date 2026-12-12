@@ -161,11 +161,56 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
     return nullptr;
   }
 
-  // Explicitly switch the active model
-  std::shared_ptr<Engine> switch_to(const std::string& target_model, Error* error_out = nullptr) {
+  // Explicitly switch the active model. When `local_only` is true, refuse targets that are not already downloaded
+  // locally instead of pulling from the hub.
+  std::shared_ptr<Engine> switch_to(const std::string& target_model, Error* error_out = nullptr,
+                                    bool local_only = false) {
     std::shared_ptr<RequestGuard> guard;
-    switch_to_impl(target_model, error_out, &guard);
+    switch_to_impl(target_model, error_out, &guard, false, local_only);
     return guard ? guard->get() : nullptr;
+  }
+  // Explicitly release the active model's GPU weights while keeping the server alive and caches/files intact.
+  // Waits for in-flight requests to finish; idempotent when already unloaded.
+  bool unload(bool* unloaded_out = nullptr, std::string* previous_model_out = nullptr,
+              Error* error_out = nullptr, bool control = false) {
+    if (!allow_switch_ && !control) {
+      if (error_out) *error_out = {Error::Code::Invalid, "model switching is off (start the server with --allow-switch)"};
+      return false;
+    }
+    if (switching_.exchange(true)) {
+      if (error_out) *error_out = {Error::Code::Busy, "another model load is in progress", retry_after_s_.load()};
+      return false;
+    }
+    retry_after_s_ = 2;
+    struct Clear {
+      ModelManager& m;
+      ~Clear() {
+        m.switching_ = false;
+        m.retry_after_s_ = 30;
+      }
+    } clear{*this};
+
+    std::unique_lock<std::shared_mutex> lk(rw_mu_);
+    if (!engine_) {
+      unloaded_ = true;
+      if (unloaded_out) *unloaded_out = false;
+      if (previous_model_out) previous_model_out->clear();
+      return true;
+    }
+    wait_for_requests(lk);
+    if (!engine_) {
+      unloaded_ = true;
+      if (unloaded_out) *unloaded_out = false;
+      if (previous_model_out) previous_model_out->clear();
+      return true;
+    }
+    const std::string prev = info_.model_id.empty() ? engine_->model_id() : info_.model_id;
+    logi("explicit unload: releasing %s from the GPU; the next request loads it again", ref_.name.c_str());
+    release_engine_locked();
+    if (tui_) ui::note(ref_.name + " unloaded; the next request loads it again");
+    if (unloaded_out) *unloaded_out = true;
+    if (previous_model_out) *previous_model_out = prev;
+    return true;
   }
   // POST /model on the control socket: its user controls the process, so --allow-switch does not apply
   // (docs/control-socket.md, "Model switch")
@@ -178,7 +223,8 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
  private:
   // An on-demand switch registers its request before releasing the selected engine's lock.
   std::shared_ptr<Engine> switch_to_impl(const std::string& target_model, Error* error_out,
-                                         std::shared_ptr<RequestGuard>* request_out, bool control = false) {
+                                         std::shared_ptr<RequestGuard>* request_out, bool control = false,
+                                         bool local_only = false) {
     if (!allow_switch_ && !control) {
       if (error_out) error_out->message = "model switching is off (start the server with --allow-switch)";
       return nullptr;
@@ -220,9 +266,18 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
       return nullptr;
     }
 
+    if (local_only && new_ref.kind != hub::ModelRef::kLocal && !hub::is_complete(new_ref.dir)) {
+      if (error_out) {
+        *error_out = {Error::Code::Invalid,
+                      "Model '" + target_model + "' is not downloaded locally and local_only is true"};
+      }
+      return nullptr;
+    }
+
     EngineOptions new_opt = base_opt_;
     try {
-      new_opt.opened_model = std::make_shared<const hub::OpenedModel>(hub::open_for_load(new_ref, {}));
+      new_opt.opened_model = std::make_shared<const hub::OpenedModel>(
+          local_only ? hub::open_for_load(new_ref.dir) : hub::open_for_load(new_ref, {}));
       new_opt.model_dir = new_opt.opened_model->dir;
     } catch (const std::exception& e) {
       if (error_out) *error_out = {Error::Code::LoadFailed, e.what()};
@@ -653,6 +708,18 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
       lk.lock();
     }
   }
+  // (rw_mu_ held exclusively, engine_ non-null, in_flight_ == 0)
+  void release_engine_locked() {
+    const size_t before = Gpu::get().allocated_bytes();
+    stop_prefill();
+    engine_->save_kflash();
+    engine_->save_disk_cache();
+    engine_.reset();
+    unloaded_ = true;
+    const size_t after = Gpu::get().allocated_bytes();
+    logi("released %s: GPU memory %.1f -> %.1f GB", ref_.name.c_str(), before / 1e9, after / 1e9);
+    publish_state("released");
+  }
   // Release the engine if the server has been idle for idle_s_ (and, by default, macOS is short of memory).
   // The checks are repeated under the exclusive lock: a request registers under the shared one, so none can slip in.
   void try_unload() {
@@ -671,17 +738,9 @@ class ModelManager : public std::enable_shared_from_this<ModelManager> {
     } clear{*this};
     std::unique_lock<std::shared_mutex> lk(rw_mu_);
     if (!engine_ || in_flight_.load() != 0 || mono_ms() - last_use_ms_.load() < int64_t(idle_s_) * 1000) return;
-    const size_t before = Gpu::get().allocated_bytes();
     logi("idle for %d s%s: releasing %s from the GPU; the next request loads it again", idle_s_,
          only_pressed_ ? " with memory pressure" : "", ref_.name.c_str());
-    stop_prefill();
-    engine_->save_kflash();
-    engine_->save_disk_cache();
-    engine_.reset();
-    unloaded_ = true;
-    const size_t after = Gpu::get().allocated_bytes();
-    logi("released %s: GPU memory %.1f -> %.1f GB", ref_.name.c_str(), before / 1e9, after / 1e9);
-    publish_state("released");
+    release_engine_locked();
     if (tui_) ui::note(ref_.name + " released while idle; the next request loads it again");
   }
   // The request that finds the engine released loads it again; requests arriving meanwhile wait on the lock.
