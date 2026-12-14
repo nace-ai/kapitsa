@@ -103,9 +103,13 @@ const DefaultRow kDefaults[] = {
     // The M5 Max was not measured. The shape check that keeps it to Drex Max v1 stays at the call site.
     {"gemm_slices", Knob::kGemmSlices, ModelClass::kOther, DefaultScope::kMatrix, nullptr, "on", 9, 0, false,
      "M5 Pro; widened by judgment, sweep 1", true},
-    // NI_HC_WIDE. Flash-Next, wide class. M5 Max, decode 105.9 -> 108.1 tok/s (+2.0%). Under 10%, so not a name gate.
-    {"hc_wide", Knob::kHcWide, ModelClass::kOther, DefaultScope::kWide, nullptr, "on", 2, 0, false,
-     "M5 Max; widened by judgment, sweep 1", true},
+    // NI_HC_WIDE. Flash-Next's layout, GPUs of 40 cores or more: wider grids for the gated residual's up projection
+    // (80 threadgroups at Flash-Next's shape against 40; 64 against 32 at the Qwen 4 35B-A3B's), a choice of grid
+    // width, so the GPU half of the wide class. M5 Max, decode 105.9 -> 108.1 tok/s (+2.0%). M2 Ultra (60 cores, no
+    // matrix units), the Qwen 4 35B-A3B oQ4e pack's MTP decode (ni_run, 3 interleaved pairs) 94.9-97.4 -> 99.6-101.6
+    // tok/s (+4%), the same ids. Under 10%, so not a name gate.
+    {"hc_wide", Knob::kHcWide, ModelClass::kOther, DefaultScope::kWideGpu, nullptr, "on", 2, 0, false,
+     "M5 Max, M2 Ultra; widened by judgment, sweep 1", true},
     // NI_MOE4_DX. Flash-Next, wide class. M5 Max, decode 108.2 -> 109.3 tok/s (+1.0%). Under 10%, so not a name gate.
     {"moe4_dx", Knob::kMoe4Dx, ModelClass::kOther, DefaultScope::kWide, nullptr, "on", 1, 0, false,
      "M5 Max; widened by judgment, sweep 1", true},
@@ -267,6 +271,7 @@ bool default_matches(const DefaultRow& row, const DeviceProfile& dev) {
     case DefaultScope::kSimd: return dev.chip == ChipClass::kSimd;
     case DefaultScope::kMatrix: return dev.chip == ChipClass::kMatrix || dev.chip == ChipClass::kWide;
     case DefaultScope::kWide: return dev.chip == ChipClass::kWide;
+    case DefaultScope::kWideGpu: return dev.cores >= 40;
     case DefaultScope::kName: return row.chip_name && dev.name == row.chip_name;
     case DefaultScope::kGuard: return guard_matches(row.id, dev);
   }
@@ -284,6 +289,7 @@ const char* scope_name(const DefaultRow& row) {
     case DefaultScope::kSimd: return "simd";
     case DefaultScope::kMatrix: return "matrix";
     case DefaultScope::kWide: return "wide";
+    case DefaultScope::kWideGpu: return "wide-gpu";
     case DefaultScope::kName: return "name";
     case DefaultScope::kGuard: return "guard";
   }
