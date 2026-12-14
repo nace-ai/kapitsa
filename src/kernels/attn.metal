@@ -1748,7 +1748,7 @@ struct AttnHyParams {
   uint out_half;
 };
 template <uint BK, bool XS, bool SPLIT = false, bool GQ = false, bool RSKIP = false, bool MASK = false,
-          bool BIDI = false, bool HY = false>
+          bool BIDI = false, bool HY = false, bool MaskGqa = false>
 NI_INLINE void attn_prefill11_impl(const device float* q, const device half* kc, const device half* vc,
                                    const device float* qg, device float* out, constant AttnPrefParams& p,
                                    uint2 tg, uint tid, uint sg, uint lane, threadgroup half* kv,
@@ -1756,7 +1756,9 @@ NI_INLINE void attn_prefill11_impl(const device float* q, const device half* kc,
                                    device float* part_o = nullptr, device float2* part_ml = nullptr,
                                    const device uint* mask = nullptr, uint mwords = 0,
                                    threadgroup uint* tflag = nullptr, uint seg = 0,
-                                   const device void* sinks = nullptr, constant AttnHyParams* hy = nullptr) {
+                                   const device void* sinks = nullptr, constant AttnHyParams* hy = nullptr,
+                                   const device uint* tiles = nullptr) {
+  constexpr uint BQ = MaskGqa ? 4 : kBQ11;
   constexpr uint NC = BK / 8;                     // key fragments per tile
   constexpr uint KLD = attn11_kld<BK>();
   const uint G = p.Hq / p.Hkv;
@@ -1775,14 +1777,14 @@ NI_INLINE void attn_prefill11_impl(const device float* q, const device half* kc,
     qpos_rg = p.pos0 + (r0 + rg * 8) / G;
     kend = p.pos0 + (BIDI ? p.T : min((r0 + kBQ11 - 1) / G + 1, p.T));
   } else {
-    h = tg.y;
+    h = MaskGqa ? tg.y * 8 + frow : tg.y;
     kvh = h / G;
-    const uint nqb = (p.T + kBQ11 - 1) / kBQ11;
-    const uint t0 = (nqb - 1 - tg.x) * kBQ11;     // heaviest (latest) blocks first: short last wave
+    const uint nqb = (p.T + BQ - 1) / BQ;
+    const uint t0 = (nqb - 1 - tg.x) * BQ;     // heaviest (latest) blocks first: short last wave
     tq0 = t0;
-    t = t0 + rg * 8 + frow;                       // this lane's query
-    qpos_rg = p.pos0 + t0 + rg * 8;               // first query position of the row group
-    kend = p.pos0 + (BIDI ? p.T : min(t0 + kBQ11, p.T));
+    t = t0 + (MaskGqa ? rg : rg * 8 + frow);                       // this lane's query
+    qpos_rg = p.pos0 + t0 + (MaskGqa ? rg : rg * 8);               // first query position of the row group
+    kend = p.pos0 + (BIDI ? p.T : min(t0 + BQ, p.T));
   }
   const uint qpos = p.pos0 + t;
   const uint ntiles = (kend + BK - 1) / BK;
@@ -1825,17 +1827,23 @@ NI_INLINE void attn_prefill11_impl(const device float* q, const device half* kc,
   const threadgroup half* kfr = kv + (dh * kDH + frow) * KLD + fcol;     // K^T fragment base
   const threadgroup half* vfr = kv + frow * kVLD11 + dh * kDH + fcol;   // V fragment base
 
+  uint tile_bits = 0;
   for (uint it = it_begin; it < it_end; ++it) {
     const uint k0 = it * BK;
     uint mword = 0;  // MASK: this lane's query's selection bits in the tile
     if (MASK) {
-      if (sg == 0) {  // the block's 32 queries: any selected key in the tile?
-        const uint tq = tq0 + lane;
-        const uint any = simd_or(tq < p.T ? mask[tq * mwords + k0 / 32] : 0u);
-        if (lane == 0) tflag[it & 1] = any;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (tflag[it & 1] == 0) continue;  // (uniform over the threadgroup)
+      if constexpr (MaskGqa) {
+        if ((it & 31u) == 0) tile_bits = tiles[(tq0 / BQ) * ((mwords + 31) / 32) + it / 32];
+        if ((tile_bits & (1u << (it & 31u))) == 0) continue;
+      } else {
+        if (sg == 0) {  // the block's 32 queries: any selected key in the tile?
+          const uint tq = tq0 + lane;
+          const uint any = simd_or(tq < p.T ? mask[tq * mwords + k0 / 32] : 0u);
+          if (lane == 0) tflag[it & 1] = any;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tflag[it & 1] == 0) continue;
+      }  // (uniform over the threadgroup)
       mword = mask[min(t, p.T - 1) * mwords + k0 / 32];
     }
     uint4 r[BK / 8];
@@ -1947,11 +1955,17 @@ NI_INLINE void attn_prefill11_impl(const device float* q, const device half* kc,
   if (t < p.T) {
     const float inv = 1.0f / l_row;   // l_row >= 1: the row's maximum contributed exp2(0)
     const device float* gate = qg + (t * p.Hq + h) * 2 * kHD + kHD + dh * kDH + fcol;
-    device float* dst = out + (t * p.Hq + h) * kHD + dh * kDH + fcol;
+    const size_t row = size_t(t) * p.Hq + h;
     NI_UNROLL for (uint j = 0; j < kDH / 8; ++j) {
       const float2 g = *(const device float2*)(gate + j * 8);
       const float2 r = float2(o[j].thread_elements()[0], o[j].thread_elements()[1]) * inv;
-      *(device float2*)(dst + j * 8) = float2(r.x * sigmoid(g.x), r.y * sigmoid(g.y));
+      const float2 y = float2(r.x * sigmoid(g.x), r.y * sigmoid(g.y));
+      const size_t off = row * kHD + dh * kDH + fcol + j * 8;
+      if constexpr (MaskGqa) {
+        *(device half2*)((device half*)out + off) = half2(y);
+      } else {
+        *(device float2*)(out + off) = y;
+      }
     }
   }
 }
@@ -2051,6 +2065,34 @@ NI_INLINE void attn_prefill11_impl(const device float* q, const device half* kc,
   attn_prefill11_impl<32, false, false, false, true, true>(q, kc, vc, qg, out, p, tg, tid, sg, lane,
                                                            (threadgroup half*)kvm, xs, 0, 1, nullptr, nullptr, mask,
                                                            mwords, tflag);
+}
+
+// One lane examines a key tile. The bitset is shared by every attention head in this query block.
+[[kernel, max_total_threads_per_threadgroup(32)]] void attn_mask_tiles(
+    const device uint* mask [[buffer(0)]], device uint* tiles [[buffer(1)]], constant uint& rows [[buffer(2)]],
+    constant uint& mwords [[buffer(3)]], constant uint& query_rows [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint key_tile = tg.x * 32 + lane;
+  const uint begin = tg.y * query_rows;
+  uint any = 0;
+  if (key_tile < mwords)
+    for (uint r = begin; r < min(begin + query_rows, rows); ++r) any |= mask[r * mwords + key_tile];
+  const uint bits = simd_or(any ? 1u << lane : 0u);
+  if (lane == 0) tiles[tg.y * ((mwords + 31) / 32) + tg.x] = bits;
+}
+
+// Four query positions share each loaded K/V tile across all eight heads of a KV group.
+[[kernel, max_total_threads_per_threadgroup(256)]] void attn_prefill11m_g8(
+    const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]], const device half* vc [[buffer(2)]],
+    const device float* qg [[buffer(3)]], device half* out [[buffer(4)]], constant AttnPrefParams& p [[buffer(5)]],
+    const device uint* mask [[buffer(6)]], constant uint& mwords [[buffer(7)]], const device uint* tiles [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint4 kvm[attn11_kv<32>() / 8];
+  threadgroup float2 xs[attn11_xs<32>()];
+  attn_prefill11_impl<32, true, false, false, true, true, false, false, true>(
+      q, kc, vc, qg, (device float*)out, p, tg, tid, sg, lane, (threadgroup half*)kvm, xs,
+      0, 1, nullptr, nullptr, mask, mwords, nullptr, 0, nullptr, nullptr, tiles);
 }
 
 // attn_prefill11r (NI_ATTN=attn_prefill11r): v11 with the O rescale skipped when corr == 1 for all rows
