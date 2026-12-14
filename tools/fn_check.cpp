@@ -606,6 +606,49 @@ void test_qsa_rows() {
   }
 }
 
+// qsa_score_tile (NI_QSA_TILE, a prefill chunk's scores eight rows per threadgroup) must agree with qsa_score bit
+// for bit, and leave the scores past each row's causal limit untouched (sentinel). R not a multiple of 8, a chunk at
+// the prompt's start (pos0 0: rows with no complete block) and one deep in it.
+void test_qsa_tile() {
+  const uint32_t NH = 4, HD = 128, RATIO = 4, TOPB = 512;
+  for (uint32_t pos0 : {0u, 4093u, 30000u})
+    for (uint32_t R : {16u, 21u, 64u, 2048u}) {
+      if (pos0 == 30000u && R == 2048u) continue;
+      const uint32_t nbmax = (pos0 + R) / RATIO, ILD = TOPB * RATIO + RATIO;
+      if (nbmax == 0) continue;
+      Buf iq(R * NH * HD), bk(nbmax * HD), s0(R * nbmax), s1(R * nbmax);
+      iq.fill(-1, 1), bk.fill(-1, 1);
+      for (uint32_t i = 0; i < R * nbmax; ++i) s0.f()[i] = s1.f()[i] = -7.0f;
+      struct { uint32_t R, NH, HD, pos0, ratio, topb, s_ld, i_ld; } p{R, NH, HD, pos0, RATIO, TOPB, nbmax, ILD};
+      run("qsa_score", [&](Encoder& e) { e.buf(0, iq.b); e.buf(1, bk.b); e.buf(2, s0.b); e.val(3, p); },
+          (nbmax + 255) / 256, R, 1, 256);
+      run("qsa_score_tile", [&](Encoder& e) { e.buf(0, iq.b); e.buf(1, bk.b); e.buf(2, s1.b); e.val(3, p); },
+          (nbmax + 255) / 256, (R + 7) / 8, 1, 256);
+      uint32_t bits = 0;
+      double e = 0;
+      for (uint32_t i = 0; i < R * nbmax; ++i)
+        if (memcmp(&s0.f()[i], &s1.f()[i], 4)) ++bits, e = std::max(e, double(std::fabs(s0.f()[i] - s1.f()[i])) + 1e-30);
+      printf("  qsa_score_tile: pos0=%u R=%u stray scores %u/%u\n", pos0, R, bits, R * nbmax);
+      report("qsa_score_tile: bitwise", e, 0);
+    }
+}
+
+void test_qsa_tile_timing() {
+  const uint32_t NH = 4, HD = 128, RATIO = 4, TOPB = 512, R = 2048, REPS = 10;
+  for (uint32_t pos0 : {2048u, 14336u, 28672u, 57344u}) {
+    const uint32_t nbmax = (pos0 + R) / RATIO;
+    Buf iq(R * NH * HD), bk(nbmax * HD), s(R * nbmax);
+    iq.fill(-1, 1), bk.fill(-1, 1);
+    struct { uint32_t R, NH, HD, pos0, ratio, topb, s_ld, i_ld; } p{R, NH, HD, pos0, RATIO, TOPB, nbmax, nbmax};
+    double m1 = 0, m2 = 0;
+    timeit("qsa_score", [&](Encoder& e) { e.buf(0, iq.b); e.buf(1, bk.b); e.buf(2, s.b); e.val(3, p); },
+           (nbmax + 255) / 256, R, 1, 256, REPS, &m1);
+    timeit("qsa_score_tile", [&](Encoder& e) { e.buf(0, iq.b); e.buf(1, bk.b); e.buf(2, s.b); e.val(3, p); },
+           (nbmax + 255) / 256, (R + 7) / 8, 1, 256, REPS, &m2);
+    printf("    pos0=%5u R=%u  qsa_score %8.3f ms  qsa_score_tile %8.3f ms (%4.2fx)\n", pos0, R, m1, m2, m1 / m2);
+  }
+}
+
 // block scores, the top-k selection (ties: lowest indices) with the tail, attention over the lists
 void test_qsa_sparse() {
   const uint32_t R = 3, NH = 4, HD = 128, RATIO = 4, TOPB = 8, pos0 = 97, Hq = 24, Hkv = 2, D = 256, CAP = 128;
@@ -1330,6 +1373,7 @@ int kernels() {
   test_ple();
   test_qsa();
   test_qsa_rows();
+  test_qsa_tile();
   test_qsa_sparse();
   test_qsa_all();
   printf("%s\n", g_fail ? "FAILED" : "all kernels match");
@@ -1356,6 +1400,8 @@ int main(int argc, char** argv) {
   if (cmd == "selftest") return selftest();
   if (cmd == "kernels") return kernels();
   if (cmd == "--qsa-time" || cmd == "qsa-time") { test_qsa_timing(); return g_fail ? 1 : 0; }
+  if (cmd == "qsa-tile") { test_qsa_tile(); return g_fail ? 1 : 0; }
+  if (cmd == "qsa-tile-time") { test_qsa_tile_timing(); return g_fail ? 1 : 0; }
   if (cmd == "hc-time") { test_hc_timing(); return g_fail ? 1 : 0; }
   if (cmd == "ngram" && argc >= 3) {
     const std::vector<int> tok = read_ids(argv[2]);
