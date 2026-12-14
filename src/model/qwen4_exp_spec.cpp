@@ -335,6 +335,9 @@ void Qwen4Exp::encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingP
   enc_gr_rows(e, mix_, R, x_, 0, true, injM_, injA_, xrn_, uint32_t(D));
   // the verify cycle's LM head runs the full 8-row block: the pair kernel takes it (pair8), the sole R=8 caller
   enc_rows(e, {{&lm_head_, logits_}}, xrn_, R, 0, true);
+  // structured output and token suppression on the verify rows, as Qwen35::encode_verify does: without it a
+  // speculative cycle samples tokens the grammar forbids ("a token outside the grammar was sampled")
+  enc_logit_mask(e, s, logits_, R, int(cfg_.vocab), int(cfg_.vocab));
   const uint32_t V = uint32_t(cfg_.vocab), K = topk_k(sp), chunk = topk_chunk(K), ntg = topk_lists(V, K);
   kp::TopkStage ts{V, K, chunk};
   e.use(pipe4("topk_stage1_rows"));
