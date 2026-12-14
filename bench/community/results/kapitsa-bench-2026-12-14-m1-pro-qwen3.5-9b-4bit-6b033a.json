@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "kind": "kapitsa-bench",
+  "mode": "full",
+  "time_utc": "2026-12-14T08:08:08Z",
+  "kapitsa": {
+    "version": "0.2.43",
+    "commit": "ba83336"
+  },
+  "mac": {
+    "identifier": "MacBookPro18,3",
+    "name": "MacBook Pro (14-inch, 2021)",
+    "year": 2021,
+    "chip": "Apple M1 Pro",
+    "cpu_cores": 8,
+    "gpu_cores": 14,
+    "memory_gb": 16,
+    "macos": "15.8.3",
+    "macos_build": "24H241"
+  },
+  "model": {
+    "name": "qwen3.5-9b",
+    "title": "Qwen3.5-9B",
+    "variant": "4bit",
+    "precision": "4-bit",
+    "catalog": true,
+    "revision": "867adaa",
+    "decoding": "KFlash",
+    "decoding_detail": "KFlash speculative decoding (DFlash2 lattice, tree verify), KFlash (DFlash2)",
+    "drafter": "z-lab/Qwen3.5-9B-DFlash@5fc3b3d",
+    "drafter_kind": "DFlash",
+    "drafter_source": "dflash2",
+    "drafter_reason": "found in the model's folder"
+  },
+  "protocol": {
+    "corpus_sha256": "58a7756fd94fc48a7b7306d330b2c44663bdf22faa943f82430966c2878081b2",
+    "decode_tokens": 512,
+    "decode_runs": 5,
+    "greedy_runs": 5,
+    "sizes": [
+      4000,
+      16000
+    ],
+    "temperature": 0.6
+  },
+  "results": {
+    "decode": {
+      "median_tps": 58.81,
+      "runs_tps": [
+        64.53,
+        58.81,
+        58.28,
+        52.29,
+        71.24
+      ],
+      "median_accepted_draft_tps": 42.96,
+      "median_accepted_draft_share": 0.7305
+    },
+    "decode_greedy": {
+      "median_tps": 67.08,
+      "runs_tps": [
+        67.08,
+        66.89,
+        67.34,
+        67.24,
+        66.63
+      ],
+      "median_accepted_draft_tps": 51.09,
+      "median_accepted_draft_share": 0.7598
+    },
+    "prefill": [
+      {
+        "size": 4000,
+        "prompt_tokens": 4135,
+        "ttft_s": 19.7425,
+        "tps": 209.4,
+        "followup_s": [
+          0.246,
+          0.2391,
+          0.3216
+        ],
+        "followup_median_s": 0.246,
+        "followup_suffix_tps": 89.4
+      },
+      {
+        "size": 16000,
+        "prompt_tokens": 16285,
+        "ttft_s": 81.6172,
+        "tps": 199.5,
+        "followup_s": [
+          0.2016,
+          0.2723,
+          0.2281
+        ],
+        "followup_median_s": 0.2281,
+        "followup_suffix_tps": 99.1
+      }
+    ],
+    "tool_calls": "pass",
+    "peak_memory_gb": 7.95
+  },
+  "conditions": {
+    "power_source": "ac",
+    "power_mode": "automatic",
+    "low_power_mode": false,
+    "thermal_state": "nominal",
+    "swapouts": 0,
+    "gpu_quiet_wait_s": 18.1,
+    "gpu_other_mean_pct": 13.7,
+    "gpu_other_max_pct": 43.04,
+    "gpu_ambient_mean_pct": 1.16,
+    "gpu_users": [
+      "ytm-rs"
+    ],
+    "contention": [
+      "prefill_4000",
+      "prefill_16000"
+    ]
+  },
+  "flags": [
+    "CONTENTION: sustained foreign GPU load > 5% in ['prefill_4000', 'prefill_16000'] (mean 13.7%, top ['ytm-rs', 'com.apple.WebKit.GPU'])"
+  ],
+  "invalid": []
+}
