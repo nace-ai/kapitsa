@@ -537,7 +537,7 @@ void Qwen35::prewarm_pipelines() {
     for (const char* n : {"qmr8_k32_w14_m32_n128", "qmr8_k32_w14_m16_n64", "qmr8_gu_k32_w14_m32_n64", "qmr8_gu_k32_w14_m16_n64"})
       names.insert(n);
   if (qmm8_on() && prefill_mfast()) names.insert("qmr8_k32_w14_m32_n128_mf");
-  if (qmm8_on() && qmtf_on(8, 64) && !cfg_.moe)
+  if (qmm8_on() && qmtf_on(8, 64))
     for (const char* n : {"qmtf_f8g64_m128_n64", "qmtfg_f8g64_m128_n64", "qmtf_f8g64_m128_n64_ld"}) names.insert(n);
   if (legacy_gpu())  // the M1's prefill attention and tiles (enc_attn_prefill, qmr_sel, enc_qmm_gu)
     for (const char* n : {"attn_prefill11_k16xr", "qmr_k64_w12_m32_n64", "qmr_gu_k64_w14_m32_n64"}) names.insert(n);
@@ -612,7 +612,7 @@ void Qwen35::prewarm_pipelines() {
       for (const char* t : {"_m32_n128", "_m16_n64", "_m8_n64"}) names.insert("qrf_" + f + t);
       for (const char* t : {"_m32_n64", "_m16_n64", "_m8_n32"}) names.insert("qrf_gu_" + f + t);
       if (f == "f6g64" && qmt6_on()) names.insert("qmt6_m64_n64");  // enc_qmm_large's 6-bit tensor tile
-      if (!cfg_.moe && ((f == "f3g64" && qmtf_on(3, 64)) || (f == "f5g64" && qmtf_on(5, 64)) || (f == "f4g32" && qmtf_on(4, 32)))) {  // enc_qmm_large, enc_qmm_gu, the split
+      if (((f == "f3g64" && qmtf_on(3, 64)) || (f == "f5g64" && qmtf_on(5, 64)) || (f == "f4g32" && qmtf_on(4, 32)))) {  // enc_qmm_large, enc_qmm_gu, the split
         for (const char* t : {"qmtf_", "qmtfg_"}) names.insert(t + f + "_m128_n64");
         names.insert("qmtf_" + f + "_m128_n64_ld");
       }
@@ -2746,7 +2746,8 @@ bool qmt6_on() {
 // tensor_ops/qmtf.metal's 128-row tile (qmt_m128_n64's tile with the format's weight decode) instead of the simdgroup
 // kernels (wfmt.metal's qrf_* / qrf_gu_*; 8-bit: qmm3.metal's qmr8 / qmr8_gu). The tile dequantizes to the bits those
 // kernels feed their MMAs (the same half-domain decode, one half fma each), so the change is the K reduction's
-// association order only.
+// association order only. MoE models take it too, for their dense projections (attention, DeltaNet, shared expert,
+// MTP head; never the routed experts, which have their own tiles): Qwen4-35B-A3B's pack stores them 8-bit group 64.
 static bool qmtf_on(int bits, int gs) {
   static const bool on = [] {
     if (env_int("NI_QMTF", 1) == 0) return false;
@@ -2861,7 +2862,7 @@ std::pair<Buffer, Buffer> Qwen35::qmt_i8_scratch(size_t m, size_t k) {
 
 void Qwen35::enc_qmm_large(Encoder& e, const QLinear& L, const Buffer& xh, const Buffer& y, int M, bool add) {
   const QmrSel& q = qmr_sel();
-  if (q.on && !cfg_.moe && qmtf_for(L, M)) {
+  if (q.on && qmtf_for(L, M)) {
     e.use(pipe("qmtf_" + L.fmt() + "_m128_n64"));
     kp::Qmm p{uint32_t(M), L.N, L.K, L.K, L.N, add ? 1u : 0u, uint32_t(L.gs), 0, 0};
     e.buf(0, xh); e.buf(1, L.w->buf); e.buf(2, L.s->buf); e.buf(3, L.b->buf); e.buf(4, y);
@@ -3303,7 +3304,7 @@ bool Qwen35::enc_qmm_gu(Encoder& e, const QLinear& G, const QLinear& U, const Bu
   auto ok8 = [](const QLinear& q) { return q.bits == 8 && q.gs == 64 && q.K % 64 == 0; };
   const bool b8 = on && qmm8_for(G) && qmm8_for(U) && ok8(G) && ok8(U) && G.N == U.N && G.K == U.K;
   auto ok = [](const QLinear& q) { return q.bits == 4 && q.gs == 64 && q.K % 64 == 0; };
-  if (on && !cfg_.moe && G.same_format(U) && G.N == U.N && G.K == U.K && qmtf_for(G, M) && qmtf_for(U, M)) {
+  if (on && G.same_format(U) && G.N == U.N && G.K == U.K && qmtf_for(G, M) && qmtf_for(U, M)) {
     e.use(pipe("qmtfg_" + G.fmt() + "_m128_n64"));  // qmtg_m128_n64's grid: 32 columns a tile
     kp::Qmm p{uint32_t(M), G.N, G.K, G.K, G.N, 0, uint32_t(G.gs), 0, 0};
     e.buf(0, xh); e.buf(1, G.w->buf); e.buf(2, G.s->buf); e.buf(3, G.b->buf); e.buf(4, h);
