@@ -3136,6 +3136,8 @@ void thinking_budget_mapping() {
   check(c.think_cap == 300 && c.think_end_on_tool_call == 1, "thinking budget: thinking_control on the OpenAI APIs");
   for (const char* bad : {R"({"thinking_control": {"hard_cap": -1}})", R"({"thinking_control": {"hard_cap": 1.5}})",
                           R"({"thinking_control": {"close_text": 5}})", R"({"thinking_control": {"end_on_tool_call": 1}})",
+                          R"({"thinking_control": {"budget_tokens": 512}})",
+                          R"({"thinking_control": {"hard_cap": 512, "unknown": true}})",
                           R"({"thinking_control": 7})"}) {
     ChatRequest x;
     std::string param;
@@ -3145,6 +3147,18 @@ void thinking_budget_mapping() {
       param = e.param;
     }
     check(param.rfind("thinking_control", 0) == 0, std::string("thinking budget: refused ") + bad, "param " + param);
+  }
+  {
+    ChatRequest x;
+    std::string param, msg;
+    try {
+      request_think_field(J(R"({"thinking_control": {"budget_tokens": 512}})"), x);
+    } catch (const ApiError& e) {
+      param = e.param;
+      msg = e.what();
+    }
+    check(param == "thinking_control.budget_tokens" && msg.find("hard_cap") != std::string::npos,
+          "thinking budget: unknown key names the bad field and hints hard_cap", param + " / " + msg);
   }
   ChatResult res;
   check(kapitsa_usage(res).is_null(), "thinking budget: no usage field without a cap or loops");
