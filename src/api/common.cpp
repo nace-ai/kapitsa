@@ -131,6 +131,10 @@ void request_think_field(const ojson& body, ChatRequest& r) {
     throw ApiError(400, "invalid_request_error", "thinking_control." + m, "", "thinking_control." + param);
   };
   if (!c.is_object()) throw ApiError(400, "invalid_request_error", "thinking_control: an object", "", "thinking_control");
+  for (const auto& [k, _] : c.items()) {
+    if (k != "hard_cap" && k != "close_text" && k != "end_on_tool_call")
+      bad(k + ": unknown key (expected hard_cap, close_text, or end_on_tool_call)", k);
+  }
   if (c.contains("hard_cap") && !c["hard_cap"].is_null()) {
     const ojson& h = c["hard_cap"];
     if (h.is_number_unsigned())
