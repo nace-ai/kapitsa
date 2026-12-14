@@ -1451,10 +1451,13 @@ void Qwen4Exp::enc_qsa_select(Encoder& e, const Buffer& bk, int R, int pos0, int
     e.val(3, p);
     e.dispatch((nb + 255) / 256, uint32_t(R), 1, 256);
   }
-  e.use(pipe("qsa_select"));
+  static const bool list_opt = env_int("NI_QSA_SELECT_LIST_OPT", 0) != 0;
+  const bool simd_list = list_opt && R >= 32;
+  const bool bits = simd_list && nb <= 8192;
+  e.use(pipe(bits ? "qsa_select_list_bits" : simd_list ? "qsa_select_list_simd" : "qsa_select"));
   e.buf(0, qscore_); e.buf(1, qidx_); e.buf(2, qcnt_);
   e.val(3, p);
-  e.dispatch(uint32_t(R), 1, 1, 1024);
+  e.dispatch(uint32_t(R), 1, 1, simd_list ? 256 : 1024);
 }
 
 // The shapes qsa_all's 1024-thread row threadgroups cover (see the kernel): eight head slices of HD = 128, and at
