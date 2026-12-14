@@ -1351,6 +1351,22 @@ void Qwen4Exp::enc_gr_prefill(Encoder& e, const GatedRes& g, int T, const Buffer
     e.dispatch(D / 64, (uint32_t(T) + 63) / 64, 1, 128);
     return;
   }
+  // The same fold for 8-bit group-64 hyper-connections (Qwen4-35B-A3B) on qmtf.metal's 128 x 64 tile:
+  // qmtf8_mix_m128_n64 runs qmtf_f8g64_m128_n64's k-loop once per stream, so it engages only where enc_qmm(up)
+  // would take exactly that tile (qmm_takes_qmtf), and is bitwise the two dispatches it replaces there
+  // (tools/hc_fold_check; 35B logit_dump on the Mac mini M6, step and verify: every row identical).
+  // Mac mini M6, 35B, interleaved A/B over 4 rounds: prefill +3.4% at 4K, +2.0% at 16K, +0.5% at 32K.
+  if (fuse && g.up.bits == 8 && g.up.gs == 64 && g.up.N == S * D && D % 64 == 0 && qmm_takes_qmtf(g.up, T)) {
+    const struct {
+      uint32_t M, N, K, x_ld, D, S, u_ld;
+    } mp{uint32_t(T), S * D, rank, rank, D, S, D};
+    e.use(pipe("qmtf8_mix_m128_n64"));
+    e.buf(0, hchh_); e.buf(1, g.up.w->buf); e.buf(2, g.up.s->buf); e.buf(3, g.up.b->buf);
+    e.buf(4, xn4h_); e.buf(5, xh_);
+    e.val(6, mp);
+    e.dispatch(D / 64, (uint32_t(T) + 127) / 128, 1, 128);
+    return;
+  }
   enc_qmm(e, g.up, hchh_, hcm_, T, false);
   const uint32_t ld = D;
   e.use(pipe("hc_mix_h"));
