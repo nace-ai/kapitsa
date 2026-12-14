@@ -110,6 +110,7 @@ std::string short_name(const CatalogModel& m, const Variant& v);
 std::string home_dir();     // $KAPITSA_HOME, else ~/.cache/kapitsa
 std::string models_dir();   // home_dir() + "/models"
 std::string tilde(const std::string& path);  // $HOME/x -> ~/x, for messages
+std::string hf_hub_dir();                   // $HF_HUB_CACHE, $HF_HOME/hub, else ~/.cache/huggingface/hub
 
 // What --model names.
 struct ModelRef {

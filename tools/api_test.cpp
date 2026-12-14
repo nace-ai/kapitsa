@@ -2787,6 +2787,9 @@ void drafter_report_unit() {
   check(line(f) == "drafter: DFlash2 dflash2 (found in the model's folder)", "a catalog drafter in the model's folder", line(f));
   f.loaded = "/Users/me/models/drafters/Qwen3.8-27B-DFlash2/";
   check(line(f) == "drafter: DFlash2 Qwen3.8-27B-DFlash2 (found beside the model)", "a drafter beside the model", line(f));
+  f.loaded = "/Users/me/.cache/huggingface/hub/models--someone--Qwen3.8-27B-DFlash2/snapshots/0123abcd";
+  check(line(f) == "drafter: DFlash2 someone/Qwen3.8-27B-DFlash2 (found in the Hugging Face cache)",
+        "a drafter in the Hugging Face cache: its repo, not its commit", line(f));
   f.loaded = "/Users/me/.cache/nace-infer-models/drafters/Qwen3.8-27B-DFlash", f.loaded_kind = "DFlash";
   check(line(f) == "drafter: DFlash Qwen3.8-27B-DFlash (found in the drafters cache)", "a drafter in the cache, no path",
         line(f));

@@ -25,6 +25,10 @@ struct DFlash2Config {
   // the target's layer outputs reach the draft as their hyper-connection streams' mean (target_hidden_reduction
   // stream_mean: Qwen3.8-Flash-Next), else as they are
   bool stream_mean = false;
+  // the target's next layer's attention-side mix of its streams instead (next_layer_mix: Qwen4-35B-A3B)
+  bool next_mix = false;
+  // block rows see only the block rows up to their own (is_causal true: RadixArk's Qwen4-35B-A3B draft)
+  bool causal = false;
   // DFlash (v1) drafter (DFlashDraftModel, e.g. z-lab/Qwen3.5-4B-DFlash): the same context path and block layout
   // without the block convolutions and the candidate selector; it runs with the 8-row block and the 2048-position
   // context ring here (trained with 16-row blocks and a 4096-position window: the block size is a runtime choice,
@@ -112,7 +116,8 @@ class DFlash2 {
 
   // A DFlash2 drafter directory for this target, or "" (no match): <model_dir>/dflash2 or /drafter,
   // then `*-DFlash2` directories next to the model, in <parent>/drafters and in
-  // ~/.cache/nace-infer-models/drafters whose name (minus -DFlash2, case-insensitive) is a prefix of
+  // ~/.cache/nace-infer-models/drafters, and the newest snapshot of a models--*-DFlash2 repo in the Hugging Face cache,
+  // whose name (minus -DFlash2, case-insensitive; with or without its <owner>-- prefix on both sides) is a prefix of
   // the model directory's name up to a '-', and whose config.json is a DFlash2DraftModel with the
   // target's hidden size, vocabulary and layer count that passes the load-time checks (SPEC §1).
   // The longest name match wins.
@@ -297,6 +302,25 @@ class DFlash2 {
       ++cycles;
     }
     void reset() { *this = DepthGate{}; }  // a request starts: warmup begins again (see gate_reset)
+    // The chain's best depth (NI_KFLASH_CHAIN): the K in 1..Kmax with the most expected tokens per ms of cycle,
+    // 1 + sum_{i < K} m_i over cost[K], m_i the marginal acceptance of position i in the window. A position with fewer
+    // than kMinN kept observations (never verified yet, or not lately: the window forgets) is taken at the last
+    // known position's rate, so a depth the window no longer covers is tried again. cost[k]: ms of a k-proposal cycle.
+    int kbest(int Kmax, int win, const double* cost) const {
+      if (Kmax < 2 || cycles < uint32_t(kMinN)) return Kmax;
+      const uint64_t m = win >= kWin ? ~uint64_t(0) : (uint64_t(1) << win) - 1;
+      double e = 1.0, best = 0.0, last = 1.0;
+      int kb = Kmax;
+      for (int k = 1; k <= Kmax && k <= kPos; ++k) {
+        const int n = __builtin_popcountll(keep[k - 1] & m);
+        const double mi = n >= kMinN ? double(__builtin_popcountll(acc[k - 1] & m)) / double(n) : last;
+        last = mi;
+        e += mi;
+        const double v = e / cost[k];
+        if (v > best) best = v, kb = k;
+      }
+      return kb;
+    }
     int kmax(int K, float p, int win) const {
       if (K < 2 || cycles < uint32_t(win)) return K;  // warmup: the first win cycles keep the static depth
       const uint64_t m = win >= kWin ? ~uint64_t(0) : (uint64_t(1) << win) - 1;
@@ -427,6 +451,9 @@ class DFlash2 {
   bool gate_prev_ = false;        // acc_/kdyn_ hold a completed chain cycle of this run (gpu_state_reset clears)
   bool gate_prev_masked_ = false; // that cycle ran under grammar masks: its acceptance is distorted, not observed
   int gate_prev_mode_ = 0;        // that cycle's mode (gate_ index)
+  bool chain_best_ = false;       // NI_KFLASH_CHAIN: the chain's depth by expected tokens per ms (DepthGate::kbest)
+  double chain_cost_[kB] = {};    // ms of a cycle verifying k proposals (EMA; 0 until measured)
+  int gate_prev_k_ = 0;           // that cycle's verified proposals when no dynamic depth runs (the host chose them)
   // KFlash (see tree()): the tree descriptor (int32 [kf::kWords]), the lattice's children tables (clq float
   // [7][16][16], ctok int, the constant successors), the builder's live-row word, the budget
   bool tree_ = false;

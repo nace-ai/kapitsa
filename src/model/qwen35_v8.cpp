@@ -306,6 +306,8 @@ bool Qwen35::v8_tw() const { return v8_knobs().tw && tw_supported() && v8tt_.siz
 // ---- KFlash tree verifies wider than 8 rows (16 / 32 rows) ----
 // verify_tree_ok / verify_wide_ok on a config alone (the memory plan has no model: it reads the same knobs)
 static bool v8_tree_ok_c(const Qwen35Config& c) {
+  // a hyper-connected target (Qwen4Exp) verifies chains only: its encode_verify reads no tree
+  if (c.hc > 1) return false;
   static const bool gdn8 = env_int("NI_V8_GDN", 1) != 0;
   static const int attn_mma = env_int("NI_V8_ATTN", 1);
   const int split_thr = v8_knobs().gdnsplit;
@@ -1503,6 +1505,7 @@ void Qwen35::encode_verify_multi(Encoder& e, const std::vector<VerifyGroup>& gro
     R += gr.R;
   }
   if (groups.empty() || R > 8) fatal("encode_verify_multi: %d rows", R);
+  if (!verify_multi_ok()) fatal("encode_verify_multi: not this model's layers");
   if (v8_rlim_) fatal("encode_verify_multi: a verify row limit is set");
   if (v8_tree_) fatal("encode_verify_multi: a verify tree is set");
   v8_alloc();

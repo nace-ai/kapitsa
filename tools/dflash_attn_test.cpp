@@ -6,6 +6,7 @@
 // GPU-planned. DAT_MMA_ONLY=1 skips the scalar kernel (its threadgroup memory exceeds what the two Metal validation
 // layers together allow), DAT_REPS=n times n back-to-back pairs per command buffer, DAT_PARTS=1/2 only the attention
 // / the reduce, DAT_SRC=<file> + DAT_KERNEL=<name> (+ DAT_THREADS) a variant appended to the library,
+// DAT_CAUSAL=1 runs every check with the causal block mask (block row r sees block keys 0..r; is_causal drafters).
 // DAT_PAIR_ONLY=1 only the last check (the pair GEMM, the one kernel here with no threadgroup-memory problem).
 // DAT_QK16_ONLY=1 only the 16-row attention check (dfl_attn_qk16 + dfl_attn_reduce with nr = 16): the earlier two
 // skip dfl_attn_mma, whose threadgroup memory does not fit under the validation layers. dfl_attn_qk16 compiles to
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
   if (getenv("DAT_PAIR_ONLY")) Ps.clear();  // only the pair-GEMM check, for a validation-layer run of that kernel
   const bool pair_only = getenv("DAT_PAIR_ONLY") != nullptr;
   const bool qk16_only = getenv("DAT_QK16_ONLY") != nullptr;
+  const uint32_t causal = getenv("DAT_CAUSAL") ? 1u : 0u;
   Gpu& g = Gpu::get();
   int fails = 0;  // every exactness check below: a script can tell a failing run from a passing one
   bool ran16 = false, ran_pair = false;  // whether each gated check actually ran on this GPU
@@ -93,7 +95,7 @@ int main(int argc, char** argv) {
           vrow.push_back(rv.as<uint16_t>() + (size_t(g8) * W + (j & 2047)) * D);
           isbf.push_back(true);
         }
-        for (int b = 0; b < R; ++b) {
+        for (int b = 0; b < (causal ? r + 1 : R); ++b) {
           const float* k = Kb.as<float>() + (size_t(g8) * R + b) * D;
           double s = 0;
           for (int x = 0; x < D; ++x) s += double(q[x]) * k[x];
@@ -117,7 +119,7 @@ int main(int argc, char** argv) {
     for (int variant = getenv("DAT_MMA_ONLY") ? 1 : 0; variant < 2; ++variant) {
       uint32_t lo, chunk, nsplit;
       dfl_attn_plan(P, S, mchunk, &lo, &chunk, &nsplit);
-      kp::DflAttn p{uint32_t(P), lo, chunk, nsplit, scale};
+      kp::DflAttn p{uint32_t(P), lo, chunk, nsplit, scale, causal};
       kp::DflAttnRed rp{nsplit, uint32_t(P), lo, chunk};
       auto enc = [&](Encoder& e) {
         e.use(variant ? pm : pa);
@@ -216,7 +218,7 @@ int main(int argc, char** argv) {
             e->buf(5, Q); e->buf(6, Kb); e->buf(7, Vb);
             e->val(8, qp);
             e->dispatch(40, 8, 1, 128);
-            kp::DflAttn ap{uint32_t(P), lo, chunk, nsplit, scale};
+            kp::DflAttn ap{uint32_t(P), lo, chunk, nsplit, scale, causal};
             e->use(pm);
             e->buf(0, Q); e->buf(1, rk); e->buf(2, rv); e->buf(3, Kb); e->buf(4, Vb); e->buf(5, po); e->buf(6, pml);
             e->val(7, ap);
@@ -233,7 +235,7 @@ int main(int argc, char** argv) {
           const uint32_t c2 = gpu ? 0u : chunk, n2 = gpu ? splits : nsplit;
           static const int parts = getenv("DAT_PARTS") ? atoi(getenv("DAT_PARTS")) : 3;  // 1 attention, 2 reduce
           auto enc = [&](Encoder& e) {
-            kp::DflAttnQk ap{Pk, gpu ? 0u : lo, c2, n2, scale, 1e-6f, 4096, 2048};
+            kp::DflAttnQk ap{Pk, gpu ? 0u : lo, c2, n2, scale, 1e-6f, 4096, 2048, causal};
             if (parts & 1) {
               e.use(g.pipeline(getenv("DAT_KERNEL") ? getenv("DAT_KERNEL") : "dfl_attn_qk"));
               e.buf(0, q); e.buf(1, kv); e.buf(2, qn); e.buf(3, kn); e.buf(4, cs); e.buf(5, rk); e.buf(6, rv);
@@ -331,7 +333,7 @@ int main(int argc, char** argv) {
               vrow.push_back(rv.as<uint16_t>() + (size_t(g8) * W + (j & 2047)) * D);
               isbf.push_back(true);
             }
-            for (int b = 0; b < R16; ++b) {  // all 16 block keys are visible to every row
+            for (int b = 0; b < (causal ? r + 1 : R16); ++b) {  // every block key, or keys 0..r when causal
               const float* k = K16.as<float>() + size_t(b) * 2048 + size_t(g8) * D;
               double v = 0;
               for (int x = 0; x < D; ++x) v += double(q[x]) * k[x];
@@ -355,7 +357,7 @@ int main(int argc, char** argv) {
           uint32_t lo, chunk, nsplit;
           dfl_attn_plan(P, splits, 0, &lo, &chunk, &nsplit);
           auto enc = [&](Encoder& e) {
-            kp::DflAttnQk ap{uint32_t(P), lo, chunk, nsplit, scale, 1e-6f, 4096, 2048};
+            kp::DflAttnQk ap{uint32_t(P), lo, chunk, nsplit, scale, 1e-6f, 4096, 2048, causal};
             e.use(g.pipeline("dfl_attn_qk16"));
             e.buf(0, q16); e.buf(1, kv16); e.buf(2, qn); e.buf(3, kn); e.buf(4, cs16);
             e.buf(5, rk); e.buf(6, rv); e.buf(7, po16); e.buf(8, pml16);
