@@ -278,7 +278,8 @@ snapshot holds) that the model's `disk_format()` does not show must bump `kState
 states wrongly.
 
 **Dependencies.** None without a strong reason: Kapitsa builds with Xcode CLT and CMake alone. `third_party/` is
-vendored; do not edit it.
+vendored; do not patch it. An update replaces a library's files with an unmodified upstream release and names the
+new version in `THIRD_PARTY_NOTICES` (#1552 moved cpp-httplib to 0.70.0 for its security fixes).
 
 **Python.** Tools, benchmarks and tests are stdlib-first scripts. `ruff` runs as a correctness gate only (`ruff.toml`);
 do not reformat files you are not changing.

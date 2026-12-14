@@ -67,7 +67,7 @@ int main() {
   const auto other = cli.Get("/v1/chat/completions", probe);
   check(other && other->status == 404, "the same probe on another endpoint is untouched", describe(other));
 
-  const auto mixed = cli.Get("/v1/responses", {{"Upgrade", "WebSocket"}});
+  const auto mixed = cli.Get("/v1/responses", httplib::Headers{{"Upgrade", "WebSocket"}});
   check(mixed && mixed->status == 426, "the Upgrade value is read case-insensitively", describe(mixed));
 
   srv.stop();
