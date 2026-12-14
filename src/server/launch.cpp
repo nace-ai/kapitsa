@@ -43,7 +43,7 @@ namespace {
 const char* kHelp =
     "kapitsa <agent> [--model M] [--port P] [--context N] [--loops N] [--api-key K] [agent arguments]\n"
     "                [-- agent arguments]\n\n"
-    "Agents: claude, codex, opencode, pi, hermes, aider, goose, copilot\n\n"
+    "Agents: claude, codex, opencode, pi, omp, hermes, aider, goose, copilot\n\n"
     "Starts a coding agent on Kapitsa. If Kapitsa is already serving on 127.0.0.1:P (default\n"
     "8000), the agent uses that server; otherwise one is started for it (downloading the model the first time) with\n"
     "the model's own context (less where this Mac's memory is tight), and stopped when the agent exits. Its log is in\n"
@@ -423,7 +423,7 @@ int launch_agent(const std::string& name, int argc, char** argv, int first) {
   Running run;
   std::string why;
   pid_t server = 0;
-  std::vector<std::pair<std::string, int>> switch_to;  // Pi's other models (api::AgentServer::switch_to)
+  std::vector<std::pair<std::string, int>> switch_to;  // Pi's and omp's other models (api::AgentServer::switch_to)
   const std::string log = hub::home_dir() + "/logs/serve-" + std::to_string(port) + ".log";
   const int found = probe(port, key, &run, &why);
   if (found < 0) return fail(why);
@@ -499,9 +499,9 @@ int launch_agent(const std::string& name, int argc, char** argv, int first) {
     }
     if (!elsewhere)
       if (const std::string why = unsupported_model(ref.dir); !why.empty()) return fail(why);
-    // Pi's server switches models (--allow-switch): Pi lists every downloaded model, and picking one there loads it in
-    // place of this one, with the context asked for (as each model's own: 0 its default, max its limit)
-    const bool switching = name == "pi" && !elsewhere;
+    // Pi's and omp's server switches models (--allow-switch): they list every downloaded model, and picking one there
+    // loads it in place of this one, with the context asked for (as each model's own: 0 its default, max its limit)
+    const bool switching = (name == "pi" || name == "omp") && !elsewhere;
     const int ctx_asked = ctx;
     // the context first (serve then picks the slots, and caps a context past the model's limit, saying so): as
     // asked, max the model's limit, else serve's default for this Mac (default_context)

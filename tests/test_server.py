@@ -324,6 +324,76 @@ def agent_checks(run, home):
     srv.shutdown()
     srv.server_close()
 
+def omp_checks(run, home):
+    """kapitsa omp with a provider of omp's own settings in the way (#1472): two local listeners, the Kapitsa the
+    command uses and a decoy that a provider in ~/.omp/agent/models.yml points at. Only the selected Kapitsa gets a
+    request to /v1/messages. A provider of another name leaves the extension's alone; a "kapitsa" one takes its place
+    (omp's discovered rows win), and omp stops before it sends anything. The decoy still answers omp's discovery of
+    that provider (GET /v1/models): the user's own settings at work, no prompt in it. Needs omp on the PATH
+    (bun install -g @oh-my-pi/pi-coding-agent): skipped without it."""
+    import http.server, shutil, threading
+    if not shutil.which("omp"):
+        print("SKIP cli: kapitsa omp sends its requests to the selected Kapitsa alone (no omp on the PATH)")
+        return
+    def listener():
+        posts = []
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # kapitsa omp's probe of the server, and omp's discovery for the decoy's provider
+                body = json.dumps({"object": "list", "data": [{"id": "flint:4bit", "object": "model", "owned_by": "nace",
+                                                                "context_length": 262144, "context_fit": 65536}]}).encode()
+                self.send_response(200 if self.path.startswith("/v1/models") else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                posts.append((self.path.split("?")[0], body.get("model")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for t, d in [("message_start", {"type": "message_start", "message": {
+                                 "id": "m", "type": "message", "role": "assistant", "model": body.get("model"),
+                                 "content": [], "stop_reason": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+                             ("content_block_start", {"type": "content_block_start", "index": 0,
+                                                      "content_block": {"type": "text", "text": ""}}),
+                             ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                                      "delta": {"type": "text_delta", "text": "hi"}}),
+                             ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                             ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                                                "usage": {"output_tokens": 1}}),
+                             ("message_stop", {"type": "message_stop"})]:
+                    self.wfile.write(f"event: {t}\ndata: {json.dumps(d)}\n\n".encode())
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, posts
+    (kap, kap_posts), (decoy, decoy_posts) = listener(), listener()
+    user = os.path.join(home, "omp-user")
+    def omp(provider):
+        agent = os.path.join(user, ".omp", "agent")
+        shutil.rmtree(user, ignore_errors=True)
+        os.makedirs(agent)
+        with open(os.path.join(agent, "models.yml"), "w") as f:
+            f.write(f"providers:\n  {provider}:\n    baseUrl: http://127.0.0.1:{decoy.server_address[1]}\n"
+                    "    api: anthropic-messages\n    auth: none\n    discovery:\n      type: openai-models-list\n")
+        del kap_posts[:], decoy_posts[:]
+        rc, out, err = run("omp", "--port", str(kap.server_address[1]), "--", "-p", "--no-session", "--no-title", "hi",
+                           env_add={"HOME": user, "KAPITSA_NO_AUTO_UPDATE": "1"})
+        return rc, out + err
+    rc, out = omp("elsewhere")
+    check("cli: omp with a provider of its own on another port: the prompt goes to the selected Kapitsa alone",
+          rc == 0 and kap_posts and all(p == ("/v1/messages", "flint:4bit") for p in kap_posts) and not decoy_posts,
+          f"rc={rc} kapitsa={kap_posts} decoy={decoy_posts} {out}")
+    rc, out = omp("kapitsa")
+    check("cli: omp with a kapitsa provider of its own on another port: it stops before it sends a request",
+          rc != 0 and "takes the place of Kapitsa's" in out and not kap_posts and not decoy_posts,
+          f"rc={rc} kapitsa={kap_posts} decoy={decoy_posts} {out}")
+    for srv in (kap, decoy):
+        srv.shutdown()
+        srv.server_close()
+
 def cli_checks(kapitsa):
     from test_hub_download import auth_checks, download_checks
     download_checks(kapitsa, check)
@@ -1129,6 +1199,7 @@ def cli_checks(kapitsa):
     rc, _, err = run("serve", "--port", str(busy))
     check("cli: serve with no model, offline and nothing downloaded: a clear error", rc == 1 and "Can't reach" in err, err)
     agent_checks(run, home)
+    omp_checks(run, home)
     rc, out, _ = run("--help")
     check("cli: --help names the commands and models", rc == 0 and all(w in out for w in ("serve", "pull", "list", "35b", "27b", "4b")), out)
 
