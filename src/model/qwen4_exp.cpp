@@ -1509,10 +1509,12 @@ void Qwen4Exp::enc_qsa_mask(Encoder& e, const Buffer& bk, int R, int pos0, int r
     e.val(3, p);
     e.dispatch((nb + 255) / 256, uint32_t(R), 1, 256);
   }
-  e.use(pipe("qsa_select_mask"));
+  static const bool word_mask = env_int("NI_QSA_SELECT_MASK_OPT", 0) != 0;
+  const bool words = word_mask && p.ratio == 4 && mwords <= 256;
+  e.use(pipe(words ? "qsa_select_mask_words" : "qsa_select_mask"));
   e.buf(0, qscore_); e.buf(1, qmask_, size_t(row0) * mwords * 4); e.buf(2, qcnt_);
   e.val(3, p);
-  e.dispatch(uint32_t(R), 1, 1, 1024);
+  e.dispatch(uint32_t(R), 1, 1, words ? 256 : 1024);
 }
 
 void Qwen4Exp::enc_attn_sparse(Encoder& e, const Buffer& kc, const Buffer& vc, int cap, int R, bool partials, int q_row0) {
