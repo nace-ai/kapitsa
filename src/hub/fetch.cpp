@@ -1329,6 +1329,8 @@ ojson catalog_gguf_metadata(const ojson& imported, const GgufFile& g) {
 }
 }  // namespace detail
 
+std::string hf_hub_dir() { return hf_cache_root(); }
+
 std::string sha256_file(const std::string& path) {
   std::string s;
   if (!hash_file(path, &s, nullptr)) throw Error("Can't read " + tilde(path) + ".");

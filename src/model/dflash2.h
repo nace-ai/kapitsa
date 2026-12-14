@@ -25,6 +25,10 @@ struct DFlash2Config {
   // the target's layer outputs reach the draft as their hyper-connection streams' mean (target_hidden_reduction
   // stream_mean: Qwen3.8-Flash-Next), else as they are
   bool stream_mean = false;
+  // the target's next layer's attention-side mix of its streams instead (next_layer_mix: Qwen4-35B-A3B)
+  bool next_mix = false;
+  // block rows see only the block rows up to their own (is_causal true: RadixArk's Qwen4-35B-A3B draft)
+  bool causal = false;
   // DFlash (v1) drafter (DFlashDraftModel, e.g. z-lab/Qwen3.5-4B-DFlash): the same context path and block layout
   // without the block convolutions and the candidate selector; it runs with the 8-row block and the 2048-position
   // context ring here (trained with 16-row blocks and a 4096-position window: the block size is a runtime choice,
@@ -112,7 +116,8 @@ class DFlash2 {
 
   // A DFlash2 drafter directory for this target, or "" (no match): <model_dir>/dflash2 or /drafter,
   // then `*-DFlash2` directories next to the model, in <parent>/drafters and in
-  // ~/.cache/nace-infer-models/drafters whose name (minus -DFlash2, case-insensitive) is a prefix of
+  // ~/.cache/nace-infer-models/drafters, and the newest snapshot of a models--*-DFlash2 repo in the Hugging Face cache,
+  // whose name (minus -DFlash2, case-insensitive; with or without its <owner>-- prefix on both sides) is a prefix of
   // the model directory's name up to a '-', and whose config.json is a DFlash2DraftModel with the
   // target's hidden size, vocabulary and layer count that passes the load-time checks (SPEC §1).
   // The longest name match wins.

@@ -846,6 +846,27 @@ struct HcCaptureParams {
   dst[size_t(p.dst_row0 + r) * p.ld + p.col0 + c] = bfloat(sum / float(p.S));
 }
 
+// ---- DFlash2 capture of the next layer's mix (dflash_config.target_hidden_reduction next_layer_mix) ----
+// Row r of the block input u (rows u_ld apart: fp32 in decode and verify passes, half in prefill) as bf16 in columns
+// [col0, col0 + D) of dst row dst_row0 + r (rows ld apart). Reads only. grid: (ceil(D / 256), R) x 256.
+struct HcCaptureRowsParams {
+  uint R, D, u_ld, ld, col0, dst_row0;
+};
+template <typename T>
+NI_INLINE void hc_capture_rows_impl(const device T* u, device bfloat* dst, constant HcCaptureRowsParams& p, uint2 gid) {
+  const uint c = gid.x, r = gid.y;
+  if (c >= p.D || r >= p.R) return;
+  dst[size_t(p.dst_row0 + r) * p.ld + p.col0 + c] = bfloat(float(u[size_t(r) * p.u_ld + c]));
+}
+[[kernel]] void hc_capture_rows_f(const device float* u [[buffer(0)]], device bfloat* dst [[buffer(1)]],
+                                  constant HcCaptureRowsParams& p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+  hc_capture_rows_impl(u, dst, p, gid);
+}
+[[kernel]] void hc_capture_rows_h(const device half* u [[buffer(0)]], device bfloat* dst [[buffer(1)]],
+                                  constant HcCaptureRowsParams& p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+  hc_capture_rows_impl(u, dst, p, gid);
+}
+
 // ---- MTP head input: en = RMSNorm(embedding row) * we, hn = RMSNorm(the 4-stream state, ONE RMS over S*D) * wh ----
 // (both weights fp32, 1 + w). grid: R x 1024; en rows D apart, hn rows S*D apart.
 template <typename O>
