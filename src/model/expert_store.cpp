@@ -106,8 +106,8 @@ static bool planes_overlap(const SlotPlanes& q, uint32_t& a, uint32_t& b) {
 
 ExpertCache::ExpertCache(const std::vector<std::string>& files, const std::vector<LayerSrc>& layers, uint32_t E,
                          const SlotPlanes& lay, uint32_t nslots, const Memory& mem, const Sync& sync, const Options& o)
-    : L_(uint32_t(layers.size())), E_(E), nslots_(nslots), lay_(lay), mem_(mem), sync_(sync), direct_(o.direct),
-      scan_victim_on_(o.scan_victim), src_(layers) {
+    : L_(uint32_t(layers.size())), E_(E), nslots_(nslots), lay_(lay), mem_(mem), sync_(sync), stacked_(o.stacked),
+      direct_(o.direct), scan_victim_on_(o.scan_victim), src_(layers) {
   try {
     if (!L_ || !E_) fatal("expert store: no layers");
     if (lay_.bytes % kPage) fatal("expert store: slots of %u bytes (not whole 16 KiB pages)", lay_.bytes);
@@ -136,6 +136,10 @@ ExpertCache::ExpertCache(const std::vector<std::string>& files, const std::vecto
       fatal("expert store: %u slots; at least %u (3 layers' experts) or all %zu are needed", nslots_, 3 * E_, keys);
     if (!mem_.per_chunk || nslots_ > 2 * size_t(mem_.per_chunk)) fatal("expert store: the arena has no room for its slots");
     complete_ = nslots_ == keys;
+    if (!stacked_.empty()) {
+      if (complete_) fatal("expert store: a complete store has no handshakes to fill stacked planes");
+      if (stacked_.size() < size_t(E_) * lay_.bytes) fatal("expert store: stacked buffer smaller than one layer");
+    }
     std::vector<uint64_t> sizes;
     for (const std::string& f : files) {
       Fd opened(open(f.c_str(), O_RDONLY | O_NONBLOCK));
@@ -347,6 +351,16 @@ void ExpertCache::serve(const Req& r) {
   for (int k : keys)
     while (pending_[size_t(k)].load(std::memory_order_acquire) > 0) relax();
   const double t_loaded = Encoder::host_ms();
+  // The previous consumer finished at ready. Copy hits too: the same view served another layer in between.
+  if (!stacked_.empty()) {
+    const SlotPlanes& q = lay_of(uint32_t(r.layer));
+    for (int k : keys) {
+      const uint8_t* src = slot_ptr(slot_of_[size_t(k)]);
+      const size_t e = size_t(k) % E_;
+      for (uint32_t j = 0; j < q.n; ++j)
+        std::memcpy(stacked_.data() + size_t(E_) * q.at[j] + e * q.len[j], src + q.at[j], q.len[j]);
+    }
+  }
   // the predictions are copied before the go (the GPU rewrites them in its next layer)
   std::vector<uint32_t> pred;
   if (r.pred_layer >= 0 && !r.pred_all && r.pred) pred.assign(r.pred, r.pred + r.npred);

@@ -34,6 +34,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -86,6 +87,9 @@ struct StoreStats {
   double stall_ms = 0;         // the turn thread's time from a ready signal to its go (the GPU waits that long)
   double read_wait_ms = 0;     // ... of which waiting for reads
 };
+
+// Leave this much of the engine's model budget unallocated when sizing an automatic store.
+inline constexpr size_t kStoreKeep = size_t(1) << 29;
 
 // The automatic store size (NI_EXPERT_STORE unset), a pure function of its inputs (bytes):
 //   all: every expert; least: three layers' experts; left: what the memory budget leaves the store;
@@ -379,6 +383,9 @@ class ExpertCache {
     bool direct = false;  // NI_EXPERT_IO=direct: unaligned pieces read straight into their slot too
     bool fill = true;     // fill the arena at start (NI_EXPERT_FILL=0: no)
     bool scan_victim = true;  // a sweep evicts the layers it has passed (NI_SCAN_VICTIM=0: ARC's rule, as before)
+    // Optional one-layer view for kernels that read stacked planes. Outlives the cache. Between go and
+    // the next ready, routed expert e's plane j is at E * at[j] + e * len[j] in this buffer.
+    std::span<uint8_t> stacked;
   };
   // One layer's handshake: the routing ids (n uint32 expert ids of `layer`, repeats allowed) are readable once the
   // event reaches `ready`; the turn sets it to `go` when every routed expert is in its slot. pred / npred: ids predicted
@@ -469,6 +476,7 @@ class ExpertCache {
   const SlotPlanes& lay_of(uint32_t l) const { return src_[l].planes.n ? src_[l].planes : lay_; }
   Memory mem_;
   Sync sync_;
+  std::span<uint8_t> stacked_;
   bool complete_ = false, direct_ = false, scan_victim_on_ = true;
   void stop_workers();
   std::vector<Fd> fds_;

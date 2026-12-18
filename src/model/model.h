@@ -106,10 +106,15 @@ struct SamplingParams {
 // doctor`. Bytes.
 struct MemPlan {
   size_t weights = 0;      // trunk (vision tower and MTP excluded), as loaded
-  // routed experts the model streams from its files instead (Qwen3.8-Flash-Next Q2_0 packs, src/model/expert_store.h):
-  // not in `weights`, which holds the smallest store of them instead; the store takes what the budget leaves
+  // Qwen4Exp routed experts streamed from files. `weights` includes the minimum or pinned store in their place.
   size_t streamed = 0;
-  size_t store_all = 0, store_least = 0;  // the store's bytes for every streamed expert / its smallest size (3 layers')
+  size_t store_all = 0, store_least = 0;  // the store's bytes for every expert / its startup reservation
+  size_t store_keep = 0;  // budget held aside beside an automatic affine store, outside its arena
+  // An unsplit affine pack can keep its original stacked weights or stream. Cache the header facts,
+  // never the budget-dependent choice (Qwen4Exp::expert_plan).
+  struct {
+    size_t weights = 0, slot = 0, experts = 0, min_activations = 0, checkpoint = 0;
+  } affine;
   size_t mtp = 0;          // MTP head as loaded (bf16 linears become 4-bit), 0 without one (sidecar or shards)
   size_t activations = 0;  // prefill-chunk buffers (scale with the chunk)
   // the NI_PREFILL_GROUP per-chunk slot term (q20::group_slot_bytes; a streamed Qwen4Exp pack only), kept OUT of
@@ -118,7 +123,7 @@ struct MemPlan {
   // and never pays. A pre-load fit number that must carry the reservation adds the predicted charge
   // (ni::planned_group_world); Qwen4Exp::init_store decides live.
   size_t group_slots = 0;
-  size_t slot_state = 0;   // per slot: recurrent state, its two checkpoints and the verify tape
+  size_t slot_state = 0;   // per slot: recurrent state, checkpoints and the verify tape
   size_t kv_per_pos = 0;   // per slot and position
   size_t decode_bytes = 0; // weights one plain decode step reads (MoE: the routed share of the experts)
   size_t head_row_bytes = 0;  // one vocabulary row of the draft head (the output layer's, or its 8-bit copy)
@@ -130,7 +135,7 @@ struct MemPlan {
                               // 4-bit g64, a model with an M5 share)
   std::string formats;        // "bf16", "4-bit group 64 + 80 modules 8-bit group 64", ...
   size_t ane = 0;             // a GPU + Neural Engine prefill split the model runs by default (Nemotron-H)
-  size_t fixed(int slots) const { return weights + mtp + activations + size_t(slots) * slot_state; }
+  size_t fixed(int slots) const { return weights + mtp + activations + size_t(slots) * slot_state + store_keep; }
 };
 
 // Neural Engine split statistics (dense Qwen3.5 prefill)

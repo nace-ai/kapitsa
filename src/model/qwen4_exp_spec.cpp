@@ -151,6 +151,7 @@ void Qwen4Exp::enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer) 
                     yb_, ue_, uw_.view(0, 512), uw_.view(1024, 1024), un_);
     return;
   }
+  if (!mtp_layer) fetch_stacked(e, L, ridx_, R, /*prefill=*/false);
   kp::Moe mp{uint32_t(D), uint32_t(cfg_.moe_I), uint32_t(cfg_.shared_I), uint32_t(k), cfg_.eps};
   const uint32_t Imax = uint32_t(std::max(cfg_.moe_I, cfg_.shared_I));
   const bool all4 = L.eg.q4() && L.eu.q4() && L.ed.q4() && L.sg.q4() && L.su.q4() && L.sd.q4();

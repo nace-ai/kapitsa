@@ -928,6 +928,7 @@ void Qwen35::enc_moe_rows(Encoder& e, const Layer& L, int R, const Buffer& x, bo
   e.buf(0, rlog_); e.buf(1, slog_); e.buf(2, ridx_); e.buf(3, rwts_);
   e.val(4, tp);
   e.dispatch(R, 1, 1, 32);
+  if (!mtp_layer) fetch_stacked(e, L, ridx_, R, /*prefill=*/false);
   if (L.eg.iq) {  // llama.cpp's IQ blocks (qwen35_iq.cpp)
     enc_moe_iq_rows(e, L, R, x);
     return;

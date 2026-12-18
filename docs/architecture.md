@@ -151,7 +151,15 @@ gathered on the CPU from a mapped table) and the sparse-attention indexer. A pac
 ([`moe_q20.h`](../src/model/moe_q20.h)) can keep only part of them in memory: an expert store
 ([`expert_store.h`](../src/model/expert_store.h)) holds them in slots the expert kernels read through a slot table,
 and a handshake between each layer's routing and its expert kernels lets a CPU thread read the missing ones from the
-SSD before the GPU goes on. A pack with EXL3 routed experts (the `64gb` community pack; [`moe_exl3.h`](../src/model/moe_exl3.h)) keeps
+SSD before the GPU goes on.
+
+Qwen 4 and Flash-Next can use that store for [4-bit affine experts](usage.md#streaming-4-bit-qwen-experts).
+The loader checks all nine planes per layer before deferring their reads. After routing, the reader copies each
+selected expert's codes, scales and biases from its pinned slot into a shared layer buffer at its original expert
+index. The GPU then runs the ordinary affine kernels on those views. The next routing signal releases the buffer
+for reuse. The memory plan counts the cache, the slot table and that one layer in place of the full routed weights.
+
+A pack with EXL3 routed experts (the `64gb` community pack; [`moe_exl3.h`](../src/model/moe_exl3.h)) keeps
 them resident and runs them through their own decode, verify and prefill kernels: trellis-coded 16 x 16 tiles decoded as
 they are read, between the two Hadamard transforms of each projection.
 

@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
     e->commit_and_wait();
   }
   double t_prompt = now_ms() - t0;
-  // streamed experts (Qwen3.8-Flash-Next Q2_0 packs, src/model/expert_store.h): the store's turns of the prompt, then
+  // Streamed Qwen4Exp experts (src/model/expert_store.h): the store's turns of the prompt, then
   // (store_stats at the end) of the decode
   q20::ExpertStore* store = nullptr;
   if (auto* q4 = dynamic_cast<Qwen4Exp*>(&m)) store = q4->expert_store();
