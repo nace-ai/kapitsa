@@ -818,6 +818,40 @@ def cli_checks(kapitsa):
           "undefined double->size_t conversion - and a 0 pin still reserves, disclosing the charge at both levels",
           pst["-1"].get("reason") == "NI_EXPERT_STORE" and pst["-1"].get("bytes") == 0 and
           pst["-1"].get("group_slot_bytes", 0) > 0 and pin["-1"].get("group_slot_bytes", 0) > 0, seen_pin)
+    # The same trunk in MLX 4-bit. Each slot takes 169 pages, including padding after the last bias.
+    affine = os.path.join(home, "fake-affine")
+    os.makedirs(affine)
+    with open(os.path.join(affine, "config.json"), "w") as f:
+        json.dump({"model_type": "qwen4_exp", "text_config": fn_text,
+                   "quantization": {"bits": 4, "group_size": 64, "mode": "affine"}}, f)
+    tensors, off = {}, 0
+    for layer in range(48):
+        for proj, rows, width in [("gate", 640, 2560), ("up", 640, 2560), ("down", 2560, 640)]:
+            for part, cols, dtype in [("weight", width // 8, "U32"), ("scales", width // 64, "BF16"),
+                                      ("biases", width // 64, "BF16")]:
+                size = 512 * rows * cols * (4 if dtype == "U32" else 2)
+                key = f"model.layers.{layer}.mlp.switch_mlp.{proj}_proj.{part}"
+                tensors[key] = {"dtype": dtype, "shape": [512, rows, cols], "data_offsets": [off, off + size]}
+                off += size
+    hdr = json.dumps(tensors).encode()
+    with open(os.path.join(affine, "model.safetensors"), "wb") as f:
+        f.write(len(hdr).to_bytes(8, "little") + hdr)
+    cases = [("12", "auto"), ("12", "off"), ("96", "auto"), ("96", "8")]
+    command = [kapitsa, "doctor", "--json", "--model", affine, "--ctx", "8192", "--slots", "1", "--prefill-chunk", "1024"]
+    runs = {(b, v): subprocess.Popen(command, env=dict(env, NI_MEM_BUDGET=b, NI_EXPERT_STORE=v),
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for b, v in cases}
+    tight, disabled, roomy, pinned = (model(runs[c]) for c in cases)
+    slot = 169 * 16384
+    store = tight.get("expert_store", {})
+    check("cli: doctor streams affine experts only where needed, with one shared layer and no group slots",
+          tight.get("starts") and disabled.get("starts") is False and "expert_store" not in disabled and
+          roomy.get("starts") and "expert_store" not in roomy and store.get("all_bytes") == 48 * 512 * slot and
+          tight.get("expert_store_reserve_bytes") == 512 * 1024**2 and "expert_store_reserve_bytes" not in pinned and
+          3 * 512 * slot <= store.get("bytes", 0) < 12 * 10**9 and store.get("group_slot_bytes") == 0 and
+          tight.get("activation_bytes") == disabled.get("activation_bytes", 0) + 512 * slot + 48 * 512 * 4, str(store))
+    check("cli: doctor rounds an affine cache pin down to complete experts even on a roomy Mac",
+          pinned.get("expert_store", {}).get("bytes") == 8 * 10**9 // slot * slot and
+          pinned.get("weights_bytes") == pinned.get("expert_store", {}).get("bytes"), str(pinned))
     for a in ["flint:16gb", "flint:4bit"]:
         rc, out, err = run("rm", a)
         check(f"cli: rm {a} deletes it", rc == 0 and "Deleted flint:" + a.split(":")[1] in out, out + err)

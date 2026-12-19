@@ -42,8 +42,9 @@ bool runs_whole_here(const hub::ModelRef& ref, const EngineOptions& opt, size_t 
     const LoadPlan lp = plan_load(dir, po.dflash, po.spec_depth == 0, po.context, slots, budget, po.prefill_chunk);
     const StartNeed need = start_need(dir, lp, lp.prefill_chunk, po.context, slots, budget);
     if (need.bytes > budget) return false;
-    // streamed experts (a Qwen3.8-Flash-Next Q2_0 pack): whole when the budget holds every one of them besides
-    const MemPlan mp = model_plan(dir, lp.prefill_chunk);
+    // An affine store is chosen only for a requested pin or a model that cannot start resident.
+    const MemPlan mp = model_plan(dir, lp.prefill_chunk, budget, po.context, slots);
+    if (mp.affine.slot) return !mp.streamed;
     return mp.streamed == 0 || need.bytes + mp.streamed <= budget;
   } catch (const std::exception&) {
     return ref.kind == hub::ModelRef::kLocal;  // a folder that cannot be planned: the engine says why

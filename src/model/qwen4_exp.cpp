@@ -5,7 +5,9 @@
 #include "engine/profile.h"
 #include "loader/safetensors.h"
 #include "model/kparams.h"
+#include "model/moe_a4.h"
 #include "model/qwen4_config.h"
+#include "model/qwen_quant.h"
 #include "util/bf16.h"
 #include "util/json_file.h"
 #include "util/log.h"
@@ -121,6 +123,68 @@ bool q20_experts_in(const json& root) {
   return false;
 }
 
+constexpr const char* kMat[] = {"gate", "up", "down"};
+constexpr const char* kPart[] = {".weight", ".scales", ".biases"};
+
+std::string expert_module(int layer, int mat) {
+  return "model.layers." + std::to_string(layer) + ".mlp.switch_mlp." + kMat[mat] + "_proj";
+}
+
+q20::SlotPlanes affine_planes(const Qwen35Config& c) {
+  const auto a = a4::slot_layout({uint32_t(c.hidden), uint32_t(c.moe_I)});
+  q20::SlotPlanes p;
+  p.n = 9;
+  p.bytes = a.bytes;
+  for (uint32_t j = 0; j < p.n; ++j) p.at[j] = a.off[j], p.len[j] = a.len[j];
+  return p;
+}
+
+std::vector<int64_t> expert_shape(const Qwen35Config& c, int mat, int part) {
+  const int K = mat == 2 ? c.moe_I : c.hidden, N = mat == 2 ? c.hidden : c.moe_I;
+  return {c.experts, N, K / (part ? 64 : 8)};
+}
+
+bool affine_g64(const json& root, const std::string& full, const std::string& name) {
+  const auto q = root.find("quantization");
+  if (q == root.end()) return true;  // qlin defaults to 4-bit affine, group 64
+  int bits, gs;
+  std::string mode;
+  qwen_quant_of(*q, full, name, bits, gs, mode);
+  return bits == 4 && gs == 64 && mode == "affine";
+}
+
+// Only defer a complete trunk whose planes are directly usable. In particular, qlin would need to
+// read f16 and f32 scales at load to convert them to bf16. Inspect the per-module overrides too.
+bool affine_headers(const Qwen35Config& c, const json& root, const std::map<std::string, json>& headers) {
+  if (c.layers <= 3 || c.experts <= 0 || c.hidden <= 0 || c.hidden % 64 || c.moe_I <= 0 || c.moe_I % 64 ||
+      int64_t(c.hidden) * c.moe_I > INT32_MAX || headers.size() != size_t(c.layers) * 9)
+    return false;
+  const std::string prefix = headers.begin()->first.starts_with("language_model.") ? "language_model." : "";
+  const auto planes = affine_planes(c);
+  for (int i = 0; i < c.layers; ++i)
+    for (int m = 0; m < 3; ++m) {
+      const std::string name = expert_module(i, m), full = prefix + name;
+      if (!affine_g64(root, full, name)) return false;
+      for (int j = 0; j < 3; ++j) {
+        const auto it = headers.find(full + kPart[j]);
+        if (it == headers.end()) return false;
+        const json& h = it->second;
+        if (h.value("dtype", "") != (j ? "BF16" : "U32") || !h.contains("shape") || h["shape"] != expert_shape(c, m, j))
+          return false;
+        const auto& off = h["data_offsets"];
+        if (off[1].get<size_t>() - off[0].get<size_t>() != size_t(c.experts) * planes.len[3 * m + j]) return false;
+      }
+    }
+  return true;
+}
+
+// A standalone tool has no engine to reserve conversation state or supply the default budget.
+size_t tool_budget() {
+  if (const char* v = getenv("NI_MEM_BUDGET"); v && *v) return size_t(atof(v) * 1e9);
+  const size_t rws = Gpu::get().recommended_working_set();
+  return rws - std::max<size_t>(size_t(512) << 20, rws / 25);
+}
+
 }  // namespace
 
 bool Qwen4Exp::is_model(const std::string& dir) {
@@ -212,7 +276,7 @@ static bool hc_precomb(bool q20_pack) {
 static int prefill_group_env();
 
 Qwen4Exp::Qwen4Exp(const std::string& dir, int prefill_chunk, size_t mem_budget, const Split* split, int planned_ctx,
-                   int planned_slots)
+                   int planned_slots, std::optional<bool> stream_affine)
     : Qwen35(dir, prefill_chunk, NoLoad{}), mem_budget_arg_(mem_budget), planned_ctx_(planned_ctx),
       planned_slots_(planned_slots) {
   const Split& sp = split ? *split : process_split();
@@ -224,7 +288,7 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, int prefill_chunk, size_t mem_budget,
   // (prefill_group(), q20::group_chunks); the slot allocation waits for the same answer (alloc4_group).
   prefill_group_ = remote_ || lo_ != 0 ? 1 : prefill_group_env();
   if (remote_ && !remote_->model_files_match(dir)) fatal("Split model files changed before load: %s", dir.c_str());
-  load(dir);
+  load(dir, stream_affine);
   if (remote_ && !remote_->model_files_match(dir)) fatal("Split model files changed during load: %s", dir.c_str());
 }
 
@@ -279,7 +343,7 @@ int Qwen4Exp::attn_layers() const {
   return a;
 }
 
-void Qwen4Exp::load(const std::string& dir) {
+void Qwen4Exp::load(const std::string& dir, std::optional<bool> stream_affine) {
   const double t0 = now_ms();
   load_config(dir);
   const json root = read_json(dir + "/config.json");
@@ -310,12 +374,23 @@ void Qwen4Exp::load(const std::string& dir) {
   const std::string mtp_unreadable = no_mtp_asked ? std::string() : unreadable_mtp_format(dir);
   if (!mtp_unreadable.empty()) logi("%s", mtp_off_warning(mtp_unreadable).c_str());
   const bool no_mtp = no_mtp_asked || !mtp_unreadable.empty();
-  // Q2_0 routed experts go to the expert store (init_store): left unread here (deferred: listed, their bytes in the
-  // files), unless NI_EXPERT_STORE=off keeps them as stacked planes
+  // Decide before open_dir allocates anything. The engine has already resolved the start plan. Direct
+  // callers (ni_run, logit_dump) plan here against their own chunk and the tool's KV window.
   q20_pack_ = q20_experts_in(root);
-  {
+  if (q20_pack_) {
     const char* es = getenv("NI_EXPERT_STORE");
-    stream_ = q20_pack_ && !(es && (!strcmp(es, "off") || !strcmp(es, "0")));
+    stream_ = !(es && (!strcmp(es, "off") || !strcmp(es, "0")));
+  } else if (!lo_ && hi_ == L && !remote_) {
+    if (!stream_affine.has_value()) {
+      const Split whole;
+      const size_t budget = mem_budget_arg_ ? mem_budget_arg_ : tool_budget();
+      const auto m = expert_plan(plan(dir, tmax_, &whole), budget, 16384, 1);
+      if (m.streamed && m.fixed(1) > budget)
+        fatal("affine expert store: weights and buffers need %.2f GB, budget %.2f GB", m.fixed(1) / 1e9, budget / 1e9);
+      stream_affine = m.streamed != 0;
+    }
+    stream_ = *stream_affine;
+    if (stream_) prefill_group_ = 1;  // one shared layer, no layer-major group slots
   }
   WeightStore::Filter defer = transform_defer();
   if (stream_)
@@ -398,6 +473,18 @@ void Qwen4Exp::load(const std::string& dir) {
     L.router = qlin(m + "gate");
     L.shared_gate = qlin(m + "shared_expert_gate");
     L.router.gate = L.shared_gate.gate = true;
+    if (stream_ && !q20_pack_) {
+      for (int mat = 0; mat < 3; ++mat) {
+        const std::string name = expert_module(i, mat), full = tname(name);
+        if (!affine_g64(root, full, name)) fatal("expert store: %s is no longer 4-bit affine group 64", full.c_str());
+        for (int part = 0; part < 3; ++part) {
+          const std::string n = full + kPart[part];
+          const Tensor& t = ws_.get(n);
+          if (t.dtype != (part ? DType::BF16 : DType::U32) || t.shape != expert_shape(cfg_, mat, part))
+            fatal("expert store: %s differs from the planned affine layout", n.c_str());
+        }
+      }
+    }
     L.eg = qlin(m + "switch_mlp.gate_proj", true, true);
     L.eu = qlin(m + "switch_mlp.up_proj", true, true);
     L.ed = qlin(m + "switch_mlp.down_proj", true, true);
@@ -919,7 +1006,7 @@ int env_ms(const char* name, int def) {
 }
 }  // namespace
 
-// The store over the deferred Q2_0 planes. Its size: NI_EXPERT_STORE=<GB> or all; by default what the budget leaves
+// The store over the deferred expert planes. Its size: NI_EXPERT_STORE=<GB> or all; by default what the budget leaves
 // after the weights and buffers allocated so far (and the room set apart below).
 void Qwen4Exp::init_store(const std::string& dir) {
   (void)dir;
@@ -928,12 +1015,22 @@ void Qwen4Exp::init_store(const std::string& dir) {
   std::map<std::string, int> fidx;
   // the layers held here (a split's share): the store's layer j is trunk layer lo_ + j
   std::vector<q20::LayerSrc> src(size_t(hi_ - lo_));
-  static const char* const kMat[3] = {"gate", "up", "down"};
+  const q20::SlotLayout q2 = q20_pack_ ? q20::slot_layout(uint32_t(cfg_.hidden), uint32_t(cfg_.moe_I)) : q20::SlotLayout{};
+  const q20::SlotPlanes lay = q20_pack_ ? q20::SlotPlanes(q2) : affine_planes(cfg_);
+  const int parts = q20_pack_ ? 2 : 3;
+  q20::ExpertStore::Options o;
+  Buffer stacked;
+  if (!q20_pack_) {
+    stacked = Gpu::get().alloc(size_t(E) * lay.bytes, "affine_experts", /*tracked=*/false);
+    owned_bufs_.push_back(stacked);
+    Gpu::get().make_resident({stacked});
+    o.cache.stacked = {stacked.as<uint8_t>(), stacked.size};
+  }
   for (int i = lo_; i < hi_; ++i)
     for (int m = 0; m < 3; ++m)
-      for (int part = 0; part < 2; ++part) {
-        const std::string n = tname("model.layers." + std::to_string(i) + ".mlp.switch_mlp." + kMat[m] + "_proj") +
-                              (part ? ".scales" : ".weight");
+      for (int part = 0; part < parts; ++part) {
+        const int j = m * parts + part;
+        const std::string n = tname(expert_module(i, m)) + kPart[part];
         std::string path;
         size_t off = 0, len = 0;
         if (!ws_.deferred_place(n, &path, &off, &len) || len % E) fatal("expert store: %s is not a stacked plane", n.c_str());
@@ -943,15 +1040,22 @@ void Qwen4Exp::init_store(const std::string& dir) {
           fidx[path] = f;
           files.push_back(path);
         }
-        q20::PlaneSrc& p = src[size_t(i - lo_)].p[m * 2 + part];
+        q20::PlaneSrc& p = src[size_t(i - lo_)].p[j];
         p.file = f;
         p.off = off;
         p.stride = len / E;
         p.len = uint32_t(len / E);
+        if (stacked) {
+          Layer& l = layers_[size_t(i)];
+          QLinear& q = m == 0 ? l.eg : m == 1 ? l.eu : l.ed;
+          if (!q.q4() || len != size_t(E) * lay.len[j]) fatal("expert store: incompatible affine plane %s", n.c_str());
+          const Tensor*& t = part == 0 ? q.w : part == 1 ? q.s : q.b;
+          owned_.push_back(*t);
+          owned_.back().buf = stacked.view(size_t(E) * lay.at[j], len);
+          t = &owned_.back();
+        }
       }
-  const q20::SlotLayout lay = q20::slot_layout(uint32_t(cfg_.hidden), uint32_t(cfg_.moe_I));
   const size_t all = size_t(hi_ - lo_) * E * lay.bytes;
-  q20::ExpertStore::Options o;
   // The store-world decision is one function (q20::group_world) the live load and every pre-load prediction
   // (ni::planned_group_world) share, and the NI_EXPERT_STORE pin is one parse (q20::store_pin_bytes) both
   // sides share, so the load and the fit numbers never diverge on what the pin means or what the store costs.
@@ -970,15 +1074,18 @@ void Qwen4Exp::init_store(const std::string& dir) {
   } else {
     // what the budget leaves: the engine's (mem_budget, its conversations' KV caches and slots' state already set
     // apart) less 0.5 GB, or the default budget less a 16K-token KV cache and 1.5 GB (tools)
-    size_t budget = mem_budget_arg_, keep = size_t(1) << 29;
+    size_t budget = mem_budget_arg_, keep = q20::kStoreKeep;
     if (!budget) {
-      const char* v = getenv("NI_MEM_BUDGET");
-      const size_t rws = Gpu::get().recommended_working_set();
-      budget = v && *v ? size_t(atof(v) * 1e9) : rws - std::max<size_t>(size_t(512) << 20, rws / 25);
+      budget = tool_budget();
       keep = kv_bytes_per_pos() * 16384 + (size_t(3) << 29);
     }
     const size_t used = Gpu::get().allocated_bytes();
-    const size_t left = budget > used + keep ? budget - used - keep : 0;
+    size_t left = budget > used + keep ? budget - used - keep : 0;
+    if (stacked) {
+      const size_t least = size_t(3) * E * lay.bytes;
+      const size_t table = size_t(hi_ - lo_) * E * sizeof(uint32_t);
+      left = std::clamp(left > table ? left - table : 0, least, all - lay.bytes);
+    }
     uint64_t ram = 0;
     size_t len = sizeof ram;
     sysctlbyname("hw.memsize", &ram, &len, nullptr, 0);
@@ -1036,9 +1143,15 @@ void Qwen4Exp::init_store(const std::string& dir) {
   if (const char* io = getenv("NI_EXPERT_IO"); io && !strcmp(io, "direct")) o.cache.direct = true;
   if (const char* fl = getenv("NI_EXPERT_FILL"); fl && !strcmp(fl, "0")) o.cache.fill = false;
   if (const char* sv = getenv("NI_SCAN_VICTIM"); sv && !strcmp(sv, "0")) o.cache.scan_victim = false;
-  store_ = std::make_unique<q20::ExpertStore>(files, src, E, lay, o);
+  if (stacked) {
+    o.bytes = o.bytes / lay.bytes * lay.bytes;
+    logi("expert store: affine 4-bit group 64, %.2f GB of reusable stacked planes", stacked.size / 1e9);
+    store_ = std::make_unique<q20::ExpertStore>(files, src, E, lay, o);
+  } else {
+    store_ = std::make_unique<q20::ExpertStore>(files, src, E, q2, o);
+  }
   Gpu::get().make_resident(store_->buffers());
-  if (!store_->complete()) {
+  if (q20_pack_ && !store_->complete()) {
     Gpu& g = Gpu::get();
     plog_ = g.alloc(size_t(kMaxVerify) * E * 4, "pred_logits");
     pidx_ = g.alloc(size_t(kMaxVerify) * cfg_.top_k * 4, "pred_idx");
@@ -1078,6 +1191,22 @@ q20::Experts Qwen4Exp::q20_fetch(Encoder& e, const Layer& L, const Buffer& ids, 
                                  const std::function<void()>& between) {
   const int li = layer_index(L);
   if (!store_ || li < 0) return Qwen35::q20_fetch(e, L, ids, n, T, between);
+  fetch_prefill(e, li, ids, n, T, between);
+  return store_->experts(li - lo_);
+}
+
+void Qwen4Exp::fetch_stacked(Encoder& e, const Layer& L, const Buffer& ids, int rows, bool prefill) {
+  if (!store_ || q20_pack_) return;
+  const int li = layer_index(L);
+  if (li < 0) return;  // the MTP head has its own resident experts
+  const uint32_t n = uint32_t(rows * cfg_.top_k);
+  if (prefill) return fetch_prefill(e, li, ids, n, rows, {});
+  store_->begin(e, li, ids, n, nullptr, 0, -1, false, false, /*warm=*/true);
+  store_->end(e);
+}
+
+void Qwen4Exp::fetch_prefill(Encoder& e, int li, const Buffer& ids, uint32_t n, int T,
+                             const std::function<void()>& between) {
   // (the store's layers are this Mac's: trunk layer li is its li - lo_)
   // Seam wrap: a chunk's last layer has the store's layer 0 - the next chunk's first - read ahead instead of
   // nothing. The prediction never crosses a chunk boundary, and layer 0 is also the first victim of every sweep (a
@@ -1110,7 +1239,6 @@ q20::Experts Qwen4Exp::q20_fetch(Encoder& e, const Layer& L, const Buffer& ids, 
                 group_floor_);
   if (between) between();
   store_->end(e);
-  return store_->experts(li - lo_);
 }
 
 q20::Experts Qwen4Exp::q20_rows_fetch(Encoder& e, const Layer& L, int R, const Buffer& idx, bool pred) {
@@ -1657,6 +1785,7 @@ void Qwen4Exp::enc_moe4(Encoder& e, const Layer& L, const Buffer& u) {
     q20::enc_decode(e, q20_rows_fetch(e, L, 1, eidx_, pred), q20_shared(L), q20_shape(), u, eidx_, ewts_, eh_, yb_);
     return;
   }
+  fetch_stacked(e, L, eidx_, 1, /*prefill=*/false);
   e.use(pipe("moe_gate_up3_r2"));
   e.buf(0, L.eg.w->buf); e.buf(1, L.eg.s->buf); e.buf(2, L.eg.b->buf);
   e.buf(3, L.eu.w->buf); e.buf(4, L.eu.s->buf); e.buf(5, L.eu.b->buf);
@@ -2113,7 +2242,11 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
   // Q2_0 routed experts are streamed (Qwen4Exp::init_store; NI_EXPERT_STORE=off keeps them resident): counted apart,
   // the weights holding the smallest store (3 layers' experts) in their place
   const char* es = getenv("NI_EXPERT_STORE");
-  const bool stream = q20_experts_in(root) && !(es && (!strcmp(es, "off") || !strcmp(es, "0")));
+  const bool q20 = q20_experts_in(root);
+  const bool stream = q20 && !(es && (!strcmp(es, "off") || !strcmp(es, "0")));
+  bool affine = !q20 && !sp.remote && !lo && hi == c.layers;
+  std::map<std::string, json> headers;
+  size_t routed = 0;
   size_t lm_head = 0, table = 0;
   for (const std::string& f : files) {
     std::ifstream in(dir + "/" + f, std::ios::binary);
@@ -2143,6 +2276,10 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
       }
       if (stream && is_trunk_expert(name)) m.streamed += b;
       else m.weights += al;
+      if (affine && is_trunk_expert(name)) {
+        routed += al;
+        if (!headers.emplace(name, std::move(v)).second) affine = false;
+      }
       if (name.find("lm_head.") != std::string::npos) lm_head += b;
       if (name.find("embed_tokens") == std::string::npos)
         m.decode_bytes += name.find("switch_mlp") != std::string::npos ? size_t(double(b) * share) : b;
@@ -2187,8 +2324,12 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
     m.decode_params = size_t(p + (lo == 0 ? double(c.vocab) * H : 0.0));
   }
   // buffers: Qwen35's for this config (x_ widened, the MTP rows) plus the hyper-connection / indexer / n-gram ones
-  for (const ActBuf& a : act_layout(c, chunk, kMaxVerify, m.mtp > 0, size_t(kMaxVerify))) m.activations += a.bytes;
-  m.activations += qwen4_act_bytes(c, c4, chunk, kMaxVerify, m.mtp > 0, 1);
+  auto activations = [&](int rows) {
+    size_t bytes = qwen4_act_bytes(c, c4, rows, kMaxVerify, m.mtp > 0, 1);
+    for (const ActBuf& a : act_layout(c, rows, kMaxVerify, m.mtp > 0, size_t(kMaxVerify))) bytes += a.bytes;
+    return bytes;
+  };
+  m.activations = activations(chunk);
   // the layer-major groups' slot term (q20::group_slot_bytes, the allocation's one formula): the plan sizes it
   // while a group can form at all - the experts stream (there is a store to pay for) and this process holds the
   // trunk from its first layer - but keeps it OUT of `activations`. Whether anything ever pays it is the
@@ -2206,10 +2347,44 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
   const size_t state = size_t(lin) * (3 * C * 4 + size_t(c.lin_hv) * c.lin_dv * c.lin_dk * 4) + pconv;
   const size_t tape = size_t(lin) * kMaxVerify * (C + size_t(c.lin_hv) * c.lin_dk + c.lin_hv + size_t(c.lin_hv) * c.lin_dv) * 4;
   m.slot_state = 3 * state + tape;
+  if (affine && affine_headers(c, root, headers))
+    m.affine = {routed, affine_planes(c).bytes, size_t(c.experts), activations(256), state};
   // attention rows are int8-packed (kernels/kv_int8.h), the index cache as before; +16 is the row's scale
   const size_t arow = kv_row_bytes(c.head_dim);
   m.kv_per_pos = size_t(att + (m.mtp ? 1 : 0)) *
                  (size_t(2) * c.hkv * arow + size_t(c4.ix_dim) * 2 + size_t(c4.ix_dim) * 4 / c4.ix_ratio);
+  return m;
+}
+
+MemPlan Qwen4Exp::expert_plan(MemPlan m, size_t budget, int context, int slots) {
+  const auto& a = m.affine;
+  if (!a.slot || m.streamed) return m;
+  for (const char* var : {"NI_DEQUANT", "NI_REQUANT"})
+    if (const char* v = getenv(var); v && *v) return m;  // test_transforms reads the original planes
+  const char* es = getenv("NI_EXPERT_STORE");
+  if (es && (!strcmp(es, "off") || !strcmp(es, "0"))) return m;
+  const size_t layer = a.experts * a.slot, all = size_t(m.layers) * layer;
+  size_t reserve = 3 * layer, pin = 0;
+  if (q20::store_pin_bytes(es, all, pin)) {
+    if (pin >= all) return m;
+    if (pin < reserve)
+      fatal("NI_EXPERT_STORE=%s: affine experts need at least %zu bytes (three layers)", es, reserve);
+    reserve = pin / a.slot * a.slot;
+  } else {
+    // Do not trade resident experts for more automatic slots or a wider prefill chunk. The final
+    // startup check also covers explicit requests too large to start with all weights resident.
+    const size_t start = slots > 0 ? m.fixed(slots) + m.kv_per_pos * size_t(std::clamp(context, 0, 8192))
+                                   : m.weights + m.mtp + a.min_activations + m.slot_state + m.kv_per_pos * 4096;
+    if (!budget || start <= budget) return m;
+    // Preserve the live store's margin even at its three-layer floor. Otherwise the context
+    // picker spends the same space on KV and can promise more positions than fit after load.
+    m.store_keep = q20::kStoreKeep;
+  }
+  m.streamed = a.weights;
+  m.store_all = all;
+  m.store_least = reserve;
+  m.weights = m.weights - a.weights + reserve;
+  m.activations += layer + size_t(m.layers) * a.experts * sizeof(uint32_t);
   return m;
 }
 

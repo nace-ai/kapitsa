@@ -117,7 +117,7 @@ static void ngram_drafts(const int* tok, int P, int k, std::vector<int>& out, in
 
 // Dory's speculative drafts (per-loop KV): NI_DORY_SPEC = both (the default: prompt lookup, else self-speculation),
 // ngram (prompt lookup only) or self
-// Streamed experts (a Qwen3.8-Flash-Next Q2_0 pack, src/model/expert_store.h): the store's work since the last call,
+// Streamed Qwen4Exp experts (src/model/expert_store.h): the store's work since the last call,
 // for a request's log line ("" when the model streams nothing); `tokens` > 0 adds the bytes read per token
 static std::string store_note(Model* m, const char* what, int tokens) {
   auto* q4 = dynamic_cast<Qwen4Exp*>(m);
@@ -328,6 +328,11 @@ std::string validate_token_suppression(const std::string& model_dir, const std::
   }
 }
 
+static bool prefix_checkpoint_enabled() {
+  const char* v = getenv("NI_PREFIX_CKPT");
+  return !v || strcmp(v, "0");
+}
+
 Engine::Engine(const EngineOptions& o) : opts_(o) {
   std::string suppression_path = opts_.suppress_tokens;
   if (suppression_path.empty()) {
@@ -422,13 +427,12 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     hy4_ = m.get();
     model_ = std::move(m);
   } else if (Qwen4Exp::is_model(opts_.model_dir)) {
-    // Qwen3.8-Flash-Next; a Q2_0 pack's expert store takes what the budget leaves after the slots' state and one
-    // conversation's KV cache (up to 32K tokens); the plan's context and slots also go to the model, whose store's
-    // avail guard reserves every slot's KV (up to the same 32K window) against the available memory it sizes on
-    const MemPlan mp = model_plan(opts_.model_dir, opts_.prefill_chunk);
+    // The store gets the model budget after conversation state and KV. Pass the chosen placement
+    // through to the loader before it allocates any weights.
+    const MemPlan mp = model_plan(opts_.model_dir, opts_.prefill_chunk, budget_, opts_.context, opts_.slots);
     auto m = std::make_unique<Qwen4Exp>(opts_.model_dir, opts_.prefill_chunk,
                                         flash_next_model_budget(mp, opts_.slots, opts_.context, budget_), nullptr,
-                                        opts_.context, opts_.slots);
+                                        opts_.context, opts_.slots, mp.affine.slot && mp.streamed);
     q35_ = m.get();
     model_ = std::move(m);
   } else if (Dory::is_model(opts_.model_dir)) {
@@ -661,8 +665,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
 
   // NI_PREFIX_CKPT=0: no prefix checkpoint.
   {
-    const char* v = getenv("NI_PREFIX_CKPT");
-    prefix_ckpt_ = !(v && v[0] == '0' && v[1] == 0);
+    prefix_ckpt_ = prefix_checkpoint_enabled();
     { const char* c = getenv("NI_PREFIX_COPY"); prefix_copy_ = !(c && c[0] == '0' && c[1] == 0); }
   }
   std::shared_ptr<const TokenSuppression> suppression;
@@ -858,6 +861,14 @@ size_t default_mem_budget() {
 }
 
 size_t flash_next_model_budget(const MemPlan& mp, int slots, int context, size_t budget) {
+  if (mp.affine.slot && mp.streamed) {
+    // Leave room for the conversation the planner chose. An explicit long context grows lazily,
+    // so its reserve stops at the point where the minimum store would no longer fit.
+    const size_t fixed = mp.fixed(std::max(1, slots));
+    const size_t kv = std::min(mp.kv_per_pos * size_t(std::max(context, 0)), budget > fixed ? budget - fixed : 0);
+    const size_t keep = size_t(std::max(1, slots)) * mp.slot_state + kv;
+    return budget > keep ? budget - keep : 1;
+  }
   const size_t keep =
       size_t(std::max(1, slots)) * mp.slot_state + mp.kv_per_pos * size_t(std::min(context, q20::kAutoKvCtxCap));
   return budget > keep ? budget - keep : 1;
@@ -871,7 +882,7 @@ static size_t engine_ram_bytes() {
 }
 
 q20::GroupWorld planned_group_world(const MemPlan& m, int slots, int ctx, size_t budget) {
-  // The automatic expert store `kapitsa serve` will pick for a Q2_0 Flash-Next pack (Qwen4Exp::init_store with
+  // The automatic expert store `kapitsa serve` will pick for a streaming pack (Qwen4Exp::init_store with
   // NI_EXPERT_STORE unset), before any load - the model's budget (flash_next_model_budget) less its GPU memory
   // before the store (the plan's weights without the smallest store, MTP head and prefill buffers) and
   // init_store's 0.5 GB, through the store-world choice (q20::group_world): the store sized WITHOUT the
@@ -887,7 +898,7 @@ q20::GroupWorld planned_group_world(const MemPlan& m, int slots, int ctx, size_t
   const size_t mb = flash_next_model_budget(m, slots, ctx, budget);
   in.all = m.store_all, in.least = m.store_least;
   in.used = m.weights - std::min(m.weights, m.store_least) + m.mtp + m.activations;
-  in.keep = size_t(1) << 29;
+  in.keep = q20::kStoreKeep;
   in.left = mb > in.used + in.keep ? mb - in.used - in.keep : 0;
   in.ram = engine_ram_bytes(), in.avail = q20::available_memory();
   // The guard also reserves the KV caches this process's conversations allocate out of the same available
@@ -896,8 +907,16 @@ q20::GroupWorld planned_group_world(const MemPlan& m, int slots, int ctx, size_t
   in.kv = q20::auto_store_kv(m.kv_per_pos, ctx, slots);
   in.cap = q20::auto_store_cap(matrix_units());
   size_t pin = 0;
-  if (q20::store_pin_bytes(getenv("NI_EXPERT_STORE"), m.store_all, pin))
+  if (q20::store_pin_bytes(getenv("NI_EXPERT_STORE"), m.store_all, pin)) {
+    if (m.affine.slot) pin = m.store_least;  // the pin rounded down to whole slots
     return q20::group_world(m.group_slots, in, &pin);
+  }
+  if (m.affine.slot && m.streamed) {
+    in.left = std::clamp(in.left, in.least, in.all - m.affine.slot);
+    auto gw = q20::group_world(0, in);
+    gw.st.bytes -= gw.st.bytes % m.affine.slot;
+    return gw;
+  }
   return q20::group_world(m.group_slots, in);
 }
 
@@ -972,7 +991,7 @@ bool prompt_opens_thinking(const std::string& text) {
   return ends_with("<think>\n") || ends_with("<think:opensource>") || ends_with("<think>");
 }
 
-MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
+static MemPlan header_plan(const std::string& model_dir, int prefill_chunk) {
   // kept per process: a model's headers do not change while it is planned, and the largest take most of a second to
   // read (Super-VL's), which the picker, `kapitsa doctor` and default_context would otherwise pay on every plan.
   // The plan is the 8-row one: the key has no slot count, so a 16-row block's rows (a drafter's verify buffers, ~30 MB
@@ -980,8 +999,10 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
   // block it will really use (DFlash2::plan_block_rows) and logs that against what loading takes.
   static std::mutex mu;
   static std::map<std::string, MemPlan> plans;
-  const std::string key = model_dir + "\n" + std::to_string(prefill_chunk) + "\n" + std::to_string(Dory::serving_loops()) +
-                          loop_kv_name(Dory::serving_kv());  // Dory's plan counts the loops and KV it serves with
+  const auto& split = Qwen4Exp::split();
+  const std::string key = model_dir + "\n" + std::to_string(split.lo) + ":" + std::to_string(split.hi) +
+                          (split.remote ? "r" : "") + "\n" + std::to_string(prefill_chunk) + "\n" +
+                          std::to_string(Dory::serving_loops()) + loop_kv_name(Dory::serving_kv());
   {
     std::lock_guard<std::mutex> lk(mu);
     if (const auto it = plans.find(key); it != plans.end()) return it->second;
@@ -998,6 +1019,18 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
   plans.emplace(key, p);
   return p;
 }
+
+MemPlan model_plan(const std::string& model_dir, int prefill_chunk, size_t budget, int context, int slots) {
+  auto m = Qwen4Exp::expert_plan(header_plan(model_dir, prefill_chunk), budget, context, slots);
+  // Size the store beside everything add_slot allocates before the first request. The header
+  // plan already counted the live state, the two ordinary checkpoints and the verify tape.
+  if (m.streamed && m.affine.slot) {
+    if (prefix_checkpoint_enabled()) m.slot_state += m.affine.checkpoint;
+    if (context > 0) m.slot_state += Qwen35::token_bytes(context);
+  }
+  return m;
+}
+
 static size_t model_ane_bytes(const std::string& model_dir, const MemPlan& p) {
   if (Dory::is_model(model_dir) || Flint::is_model(model_dir) || Hy4Flash::is_model(model_dir) ||
       Inkling2::is_model(model_dir))
@@ -1011,7 +1044,7 @@ static size_t model_ane_bytes(const std::string& model_dir, const MemPlan& p) {
 // conversation room (auto_prefill_chunk: 448 rows there) and the largest default context that fits, in 1K steps below
 // 8K (default_context: 8K there). Prefill on the M1 Pro, 4,352 tokens: 11.7 s at 256 rows, 9.5 at 512, 8.0 at 2048.
 static bool fits_small(const std::string& model_dir, int context, int slots, size_t budget) {
-  const MemPlan p = model_plan(model_dir, 256);
+  const MemPlan p = model_plan(model_dir, 256, budget, context);
   // + the group-slot reservation the load's store world pays (#628; 0 off a streamed Q2_0 pack, and 0 for one
   // whose predicted store is complete)
   return p.fixed(slots) + model_ane_bytes(model_dir, p) + p.kv_per_pos * size_t(context) +
@@ -1052,7 +1085,7 @@ static int auto_chunk(const std::string& model_dir, int context, int slots, size
       const MemPlan pw = model_plan(model_dir, w);
       if (pw.fixed(std::max(1, slots)) + model_ane_bytes(model_dir, pw) + pw.kv_per_pos * size_t(context) <= budget) return w;
     }
-  const MemPlan p = model_plan(model_dir, 2048);
+  const MemPlan p = model_plan(model_dir, 2048, budget, context);
   const size_t ane = model_ane_bytes(model_dir, p);
   // Tail room is for MoE prefill, which streams the expert weights once per chunk: a dense model's prefill is compute
   // bound, so a sliver of rows costs little, and a model whose prefill splits on the Neural Engine keeps the plain
@@ -1067,14 +1100,14 @@ static int auto_chunk(const std::string& model_dir, int context, int slots, size
   // a 4096-row chunk had: ni_run, 16,288 ids, M5 Max 2,777 -> 2,620 ms, M5 Pro 5,874 -> 5,618 (Clover 5,699 -> 5,526).
   if (slots == 1 && !p.dense && p.hidden == 2048 && p.layers == 40 && p.formats.rfind("4-bit group 64", 0) == 0 &&
       Qwen35::gpu_wave_default(p.hidden, p.layers, true)) {
-    const MemPlan wide = model_plan(model_dir, room ? prefill_chunk_room(8192) : 8192);
+    const MemPlan wide = model_plan(model_dir, room ? prefill_chunk_room(8192) : 8192, budget, context);
     if (wide.fixed(1) + model_ane_bytes(model_dir, wide) + wide.kv_per_pos * size_t(context) <= budget)
       return room ? prefill_chunk_room(8192) : 8192;
   }
   if (slots == 1 && !p.dense && p.hidden == 2048 && p.layers == 40 &&
       p.formats.rfind("4-bit group 64", 0) == 0 &&
       (m1_max_32() || matrix_units())) {  // guard: measured on M1 Max 32
-    const MemPlan wide = model_plan(model_dir, room ? prefill_chunk_room(4096) : 4096);
+    const MemPlan wide = model_plan(model_dir, room ? prefill_chunk_room(4096) : 4096, budget, context);
     if (wide.fixed(1) + model_ane_bytes(model_dir, wide) + wide.kv_per_pos * size_t(context) <= budget)
       return room ? prefill_chunk_room(4096) : 4096;
   }
@@ -1105,7 +1138,7 @@ static int auto_chunk(const std::string& model_dir, int context, int slots, size
     // 1024-row buffers, or the largest multiple of 64 rows down to 256 that leaves the tokens the engine starts with
     // (the context, up to 8K; fits_small)
     for (int c = 1024; c > 256; c -= 64) {
-      const MemPlan pc = model_plan(model_dir, c);
+      const MemPlan pc = model_plan(model_dir, c, budget, context);
       if (pc.fixed(std::max(1, slots)) + model_ane_bytes(model_dir, pc) +
               pc.kv_per_pos * size_t(std::min(context, 8192)) +
               group_world_charge(pc, std::max(1, slots), context, budget) <= budget)
@@ -1114,7 +1147,7 @@ static int auto_chunk(const std::string& model_dir, int context, int slots, size
     return 256;
   }
   if (room) {
-    const MemPlan r = model_plan(model_dir, prefill_chunk_room(2048));
+    const MemPlan r = model_plan(model_dir, prefill_chunk_room(2048), budget, context);
     if (r.fixed(std::max(1, slots)) + model_ane_bytes(model_dir, r) + r.kv_per_pos * size_t(context) +
             group_world_charge(r, std::max(1, slots), context, budget) <= budget)
       return prefill_chunk_room(2048);
@@ -1288,7 +1321,7 @@ StartNeed start_need(const std::string& model_dir, const LoadPlan& lp, int prefi
                      size_t budget) {
   slots = std::max(1, slots);
   const int min_ctx = std::min(context, 8192);
-  const MemPlan mp = model_plan(model_dir, prefill_chunk);
+  const MemPlan mp = model_plan(model_dir, prefill_chunk, budget, context, slots);
   // the group-slot reservation the store world pays (#628): a streamed Q2_0 pack whose predicted store stays
   // incomplete allocates it (init_store), so the start gate carries it; a complete store never groups and
   // never pays - 0 here, and the default-context ladder keeps its full rungs. 0 for every other model.
@@ -1304,6 +1337,7 @@ StartNeed start_need(const std::string& model_dir, const LoadPlan& lp, int prefi
            slots, slots > 1 ? "s" : "", mp.weights / 1e9, mp.mtp / 1e9, lp.dflash_bytes / 1e9, prefill_chunk,
            (mp.activations + gcharge) / 1e9, slots * mp.slot_state / 1e9, min_ctx, mp.kv_per_pos * min_ctx / 1e9);
   n.parts = b;
+  if (mp.store_keep) n.parts += ", plus " + std::to_string(mp.store_keep >> 20) + " MiB reserved by the expert store";
   return n;
 }
 
@@ -1342,7 +1376,7 @@ int auto_slots(const std::string& model_dir, const EngineOptions& opt, size_t bu
 }
 
 bool conversation_fits(const std::string& model_dir, int context, int slots, size_t budget) {
-  const MemPlan p = model_plan(model_dir, 1024);
+  const MemPlan p = model_plan(model_dir, 1024, budget, context);
   // + the group-slot reservation the load's store world pays (#628) - at this probe's 1024-row plan; the
   // engine's real gate (start_need) carries the started chunk's. 0 off a streamed Q2_0 pack, and 0 for one
   // whose predicted store is complete: an unpaid reservation must not shrink the default-context ladder.
@@ -1368,7 +1402,7 @@ bool conversation_fits(const std::string& model_dir, int context, int slots, siz
 
 bool small_start_fits(const std::string& model_dir, int context, int slots, size_t budget) {
   if (slots > 1) return false;
-  const MemPlan p = model_plan(model_dir, auto_prefill_chunk(model_dir, context, 1, budget));
+  const MemPlan p = model_plan(model_dir, auto_prefill_chunk(model_dir, context, 1, budget), budget, context);
   return p.fixed(1) + model_ane_bytes(model_dir, p) + p.kv_per_pos * size_t(context) +
              group_world_charge(p, 1, context, budget) <=
          budget;
@@ -1492,10 +1526,17 @@ int default_context(const std::string& model_dir, const EngineOptions& opt, size
 
 int variant_fits(const hub::ModelRef& ref, const EngineOptions& opt, size_t budget) {
   try {
+    FatalRecovery recover;  // a pin too small for this variant must not end a scan of the catalog
     const std::string dir = hub::plan_dir(ref);
     if (dir.empty()) return -1;
     // a context past the model's own limit is planned at the limit, as the server would run it
     const int ctx = context_within_limit(dir, opt.context);
+    // An implicit catalog choice should still prefer its resident fallback to downloading a larger
+    // affine pack to stream. A named variant, repo or directory uses the full placement policy.
+    if (!ref.variant_given && ref.model && !ref.model->fallbacks.empty() && Qwen4Exp::is_model(dir)) {
+      const auto m = header_plan(dir, opt.slots > 1 ? 1024 : 256);
+      if (m.affine.slot && m.fixed(std::max(1, opt.slots)) + m.kv_per_pos * size_t(ctx) > budget) return 0;
+    }
     // as the engine starts it: with one slot and smaller prefill chunks where nothing else holds the conversation
     const bool small = !conversation_fits(dir, ctx, fit_slots(opt.slots), budget);
     if (small && !small_start_fits(dir, ctx, opt.slots, budget)) return 0;

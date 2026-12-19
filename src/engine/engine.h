@@ -96,9 +96,9 @@ struct EngineOptions {
   bool splash_persistent_cache = false;  // --persistent-cache on for the child (Splash's SSD cache across restarts)
 };
 
-// The model's memory plan from its headers (config.json and the safetensors headers): Qwen3.5 family, Qwen3.8-Flash-Next,
-// Nemotron-H or Dory.
-MemPlan model_plan(const std::string& model_dir, int prefill_chunk);
+// Header plan, with Qwen4Exp's affine placement resolved against this budget. For automatic chunk
+// and slot probes, leave slots at zero. The token buffer always spans the requested context.
+MemPlan model_plan(const std::string& model_dir, int prefill_chunk, size_t budget = 0, int context = 0, int slots = 0);
 
 // Why a model folder is not one Kapitsa runs, from its config.json's model_type ("" when it is, or has no config.json):
 // another architecture is refused with this message before any plan or load reads the Qwen3.5 family's fields from it.
@@ -122,12 +122,11 @@ inline int fit_slots(int slots) { return slots > 0 ? slots : 2; }
 // (recommendedMaxWorkingSetSize, which macOS sizes from the RAM) minus a margin (4%, at least 512 MB) for
 // the Neural Engine service's buffers and other GPU users. NI_MEM_BUDGET=<GB> overrides it.
 size_t default_mem_budget();
-// Qwen3.8-Flash-Next: the memory budget the engine gives the model (Qwen4Exp's mem_budget), the slots' state and one
-// conversation's KV cache (up to 32K tokens) set apart; a Q2_0 pack's expert store takes what that leaves after the
-// weights (the engine and `kapitsa doctor` share it). At least 1 byte.
+// Qwen4Exp's model budget after reserving slot state and one conversation's KV. Q2_0 reserves up to 32K
+// positions. Streaming affine packs reserve as much of the conversation as fits beside the smallest store.
 size_t flash_next_model_budget(const MemPlan& mp, int slots, int context, size_t budget);
 // The group-slot store-world a pre-load fit check sees (PR #628): the automatic expert store the load will pick
-// for a Q2_0 Flash-Next pack, planned as `kapitsa doctor` displays it, run through q20::group_world - the
+// for streamed Qwen4Exp experts, planned as `kapitsa doctor` displays it, run through q20::group_world - the
 // store-world choice, one decision in one place. A store complete without the charge never groups and never
 // pays (.charge 0; every fit number stays the bare one, which is what keeps a full default-context ladder); an
 // incomplete one allocates MemPlan::group_slots (Qwen4Exp::init_store decides live - the authority), and every

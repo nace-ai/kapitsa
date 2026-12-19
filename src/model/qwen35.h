@@ -237,6 +237,7 @@ class Qwen35 : public Model {
   // ---- memory ----
   // A sequence of up to `limit` positions. Its attention caches hold `initial` positions (default: all)
   // and grow with reserve(); 0 allocates them on first use.
+  static size_t token_bytes(int limit) { return (size_t(limit) + 8) * sizeof(int32_t); }
   std::unique_ptr<Seq> new_seq(int limit, int initial = -1) override;
   // Makes s's attention caches hold `need` positions (<= s.limit): new buffers, a GPU copy of the old
   // positions, the old buffers released, in batches so the overlap stays small. Grows by at least a
@@ -579,6 +580,9 @@ class Qwen35 : public Model {
                                  const std::function<void()>& between);
   // the Q2_0 kernels' slot-table twins run (prewarm list)
   virtual bool q20_arena() const { return false; }
+  // After top-k and before the first routed weight read. Qwen4Exp can back the stacked planes with
+  // one reusable layer. Resident models already have every plane in place.
+  virtual void fetch_stacked(Encoder&, const Layer&, const Buffer&, int, bool) {}
   std::string tname(const std::string& canonical) const;
   // config.json's quantization blocks for qlin (load_config's; models with their own config parsing call it)
   static void load_quant_config(const std::string& dir);

@@ -499,7 +499,7 @@ int run_doctor(int argc, char** argv) {
         slots = auto_slots(dir, so, budget);
       }
       lp = plan_load(dir, dflash, false, ctx, slots, budget, chunk);
-      m = model_plan(dir, lp.prefill_chunk);
+      m = model_plan(dir, lp.prefill_chunk, budget, ctx, slots);
     } catch (const std::exception& e) {
       if (tty) tty_rows.push_back(Row{.name = dir.substr(dir.find_last_of('/') + 1), .error = e.what()});
       else if (!as_json) printf("  %s: cannot read (%s)\n", dir.c_str(), e.what());
@@ -571,21 +571,21 @@ int run_doctor(int argc, char** argv) {
         room = budget > fixed ? budget - fixed : 0;
       }
     }
-    // a Q2_0 pack's routed experts: the store kapitsa serve picks and why (NI_EXPERT_STORE=<GB> or all sets it instead)
+    // The routed experts' store kapitsa serve picks and why.
     std::string store_line, store_short;  // the whole reason (plain text, --json); a short one (the styled view)
     nlohmann::ordered_json store_j;
-    if (m.streamed) {
-      // The pin and the automatic size now share ONE path: planned_group_world honors the NI_EXPERT_STORE pin
-      // itself (q20::store_pin_bytes, the one parse the live load shares), so doctor no longer carries a
-      // bespoke pin branch that could drift from the engine's fit numbers.
-      // planned as `kapitsa serve` starts this model (start_plan, as Engine's constructor): without --context at
-      // serve's default context here (default_context) and the slots and prefill chunk that go with it, not at
-      // doctor's 64K; with --context at it, within the model's limit as serve takes it
+    StartPlan sp;
+    MemPlan sm;
+    if (m.streamed || m.affine.slot) {
+      // The serve plan and doctor's 64K probe can choose different contexts, chunks and even
+      // different placements for an affine pack. Report the store only when serve would use it.
       EngineOptions so;
-      so.context = ctx_given ? context_within_limit(dir, ctx) : 0;
+      so.context = ctx_given ? context_within_limit(dir, ctx) : default_ctx;
       so.slots = slots_opt, so.prefill_chunk = chunk, so.dflash = dflash;
-      const StartPlan sp = start_plan(dir, so, budget);
-      MemPlan sm = sp.prefill_chunk == lp.prefill_chunk ? m : model_plan(dir, sp.prefill_chunk);
+      sp = start_plan(dir, so, budget);
+      sm = model_plan(dir, sp.prefill_chunk, budget, sp.context, sp.slots);
+    }
+    if (sm.streamed) {
       // the layer-major groups' store-world choice - the one function every side asks (q20::group_world),
       // predicted as Qwen4Exp::init_store runs it live, here at the SERVE plan (sm): the store sized WITHOUT
       // the slot charge first (the plan's activations carry none of it; nothing has allocated slots yet).
@@ -605,7 +605,7 @@ int run_doctor(int argc, char** argv) {
       // two chunks differ, the two plans carry different group-slot charges: serve's is disclosed here,
       // doctor's above in group_slot_bytes. Two plans, both shown; no single number, no parity claimed.
       store_j = {{"bytes", st.bytes},
-                 {"all_bytes", m.store_all},
+                 {"all_bytes", sm.store_all},
                  {"reason", q20::auto_store_why_name(st.why)},
                  {"context", sp.context},
                  {"slots", sp.slots},
@@ -631,6 +631,7 @@ int run_doctor(int argc, char** argv) {
     o["prefill_chunk"] = ch;
     o["slots"] = slots;
     o["activation_bytes"] = m.activations;
+    if (m.store_keep) o["expert_store_reserve_bytes"] = m.store_keep;
     // the store-world charge the fit numbers carry (#628): 0 when the predicted store is complete, the pin
     // holds every expert, or the model is not a streamed pack; activation_bytes stays the bare plan's
     o["group_slot_bytes"] = group_charge;
@@ -654,7 +655,7 @@ int run_doctor(int argc, char** argv) {
     const auto enc = vision::open_encoder(dir);  // images: the encoder's weights load with the first image
     o["image_encoder_bytes"] = enc ? enc->weight_bytes() : 0;
     if (dory) o["dory"] = dory_j;
-    if (m.streamed) o["expert_store"] = store_j;
+    if (sm.streamed) o["expert_store"] = store_j;
     o["decode_tps_estimate"] = std::round(dec);
     o["prefill_tps_estimate_gpu"] = std::round(pf);
     arr.push_back(o);
@@ -672,7 +673,7 @@ int run_doctor(int argc, char** argv) {
                    : m.mtp ? "MTP head" : lookup > 0 ? "prompt lookup" : "plain";
       r.image_bytes = enc ? enc->weight_bytes() : 0;
       r.dec = dec, r.pf = pf;
-      r.note = m.streamed ? "expert store: " + store_short : dory_note;
+      r.note = sm.streamed ? "expert store: " + store_short : dory_note;
       r.default_ctx = default_ctx, r.ctx_limit = model_context_limit(dir);
       tty_rows.push_back(r);
       continue;
@@ -689,9 +690,9 @@ int run_doctor(int argc, char** argv) {
            slots * m.slot_state / 1e9, m.kv_per_pos / 1024.0,
            ane_bytes ? (", Neural Engine split " + std::to_string(int(ane_bytes / 1e6)) + " MB").c_str() : "",
            lp.dflash_bytes ? (std::string(", ") + drafter + " " + std::to_string(int(lp.dflash_bytes / 1e6)) + " MB").c_str() : "");
-    if (m.streamed)
-      printf("    routed experts: %.1f GB streamed from the SSD (the weights count the smallest store); expert store: %s\n",
-             m.streamed / 1e9, store_line.c_str());
+    if (sm.streamed)
+      printf("    routed experts: %.1f GB streamed from the SSD by serve; expert store: %s\n",
+             sm.streamed / 1e9, store_line.c_str());
     if (start_need > budget)
       printf("    fits: NO: needs %.1f GB with an 8k-token conversation, the budget is %.1f GB\n", start_need / 1e9,
              budget / 1e9);

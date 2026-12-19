@@ -69,9 +69,11 @@ class Qwen4Exp : public Qwen35 {
   // of the process's (tools that hold a whole model beside a split one). planned_ctx / planned_slots: the engine's
   // start plan (its context and conversations); the store's avail guard reserves every slot's KV, up to the budget's
   // 32K keep window, against the available memory it sizes the store on (q20::auto_store_kv) — 0 (a tool without a
-  // plan): the default budget's keep window
+  // plan): the default budget's keep window. stream_affine is the engine's resolved placement for a
+  // 4-bit affine trunk. Direct callers leave it unset to use their own budget and the same pin parser.
   explicit Qwen4Exp(const std::string& model_dir, int prefill_chunk = 2048, size_t mem_budget = 0,
-                    const Split* split = nullptr, int planned_ctx = 0, int planned_slots = 0);
+                    const Split* split = nullptr, int planned_ctx = 0, int planned_slots = 0,
+                    std::optional<bool> stream_affine = std::nullopt);
   ~Qwen4Exp() override;
   // config.json's (text_config's) model_type is qwen4_exp_text / qwen4_exp
   static bool is_model(const std::string& model_dir);
@@ -93,6 +95,9 @@ class Qwen4Exp : public Qwen35 {
   static bool tattn_chunks(const std::string& model_dir);
   // the process's split's share of the model (split()), or `split`'s
   static MemPlan plan(const std::string& model_dir, int prefill_chunk = 2048, const Split* split = nullptr);
+  // Resolve an eligible affine pack against the pin and budget. During chunk/slot probes (slots=0)
+  // prefer the smallest resident start. At startup, check the actual chunk, slots and initial KV.
+  static MemPlan expert_plan(MemPlan m, size_t budget, int context, int slots);
   // For placing a split (src/cluster/place.h), from the headers: each trunk layer's weight bytes as stored (its routed
   // experts included, and apart: what a Q2_0 pack's store may stream) and as a decode step reads them (the routed share
   // of its experts), whether it is a linear-attention layer, and the same for the head's own tensors (the embedding's
@@ -179,7 +184,7 @@ class Qwen4Exp : public Qwen35 {
   // the n-gram table, for tools
   const NgramTable& ngram_table() const { return table_; }
   const NgramHash& ngram_hash() const { return hash_; }
-  // Q2_0 routed experts through the expert store (src/model/expert_store.h), nullptr when they are stacked planes
+  // Routed expert store (src/model/expert_store.h), nullptr with the original resident weights.
   q20::ExpertStore* expert_store() { return store_.get(); }
 
  protected:
@@ -187,7 +192,7 @@ class Qwen4Exp : public Qwen35 {
   size_t kv_unit_bytes_per_pos() const override;
 
  private:
-  void load(const std::string& dir);
+  void load(const std::string& dir, std::optional<bool> stream_affine);
   void load_mtp4(const std::string& dir);
   void alloc4();
   void alloc4_group();  // the group slot buffers; init_store calls it only while the store is incomplete
@@ -219,10 +224,12 @@ class Qwen4Exp : public Qwen35 {
   // the same with EXL3 routed experts (src/model/moe_exl3.h): the shared expert on the row kernels, then the routed
   // ones
   void enc_moe_exl3_rows(Encoder& e, const Layer& L, int R);
-  // streamed Q2_0 experts (src/model/expert_store.h)
+  // Streamed experts (src/model/expert_store.h)
   q20::Experts q20_fetch(Encoder& e, const Layer& L, const Buffer& ids, uint32_t n, int T,
                          const std::function<void()>& between) override;
-  bool q20_arena() const override { return store_ != nullptr; }
+  bool q20_arena() const override { return q20_pack_ && store_; }
+  void fetch_stacked(Encoder& e, const Layer& L, const Buffer& ids, int rows, bool prefill) override;
+  void fetch_prefill(Encoder& e, int li, const Buffer& ids, uint32_t n, int T, const std::function<void()>& between);
   int layer_index(const Layer& L) const;  // its index in layers_, -1 for the MTP head's
   // the Q2_0 experts of decode / verify rows (routing in idx: R * k ids), through the store when there is one; with a
   // next layer to predict, its router ran on the same rows into pidx_

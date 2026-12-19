@@ -51,6 +51,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -2865,6 +2866,118 @@ void prompt_opens_thinking_unit() {
   check(!prompt_opens_thinking(""), "thinking: an empty prompt does not");
 }
 
+// Header-only Qwen4 expert packs. The base model is the same 35B config as the MTP checks below.
+void affine_store_plan(const std::string& root, const std::string& cfg) {
+  using json = nlohmann::json;
+  const std::string base = root + "/expert-plans";
+  std::filesystem::create_directory(base);
+  std::map<std::string, std::optional<std::string>> saved;
+  for (const char* key : {"NI_EXPERT_STORE", "NI_DEQUANT", "NI_REQUANT", "NI_NO_MTP", "NI_PREFIX_CKPT"}) {
+    if (const char* v = getenv(key)) saved[key] = v;
+    else saved[key] = std::nullopt;
+    unsetenv(key);
+  }
+  auto pack = [&](const std::string& name, const std::string& prefix) {
+    json config = json::parse(cfg), h;
+    auto& q = config["quantization"];
+    q = {{"bits", 8}, {"group_size", 64}};
+    size_t off = 0;
+    for (int i = 0; i < 40; ++i)
+      for (std::string mat : {"gate", "up", "down"}) {
+        const int n = mat == "down" ? 2048 : 512, k = mat == "down" ? 512 : 2048;
+        const std::string key = prefix + "model.layers." + std::to_string(i) + ".mlp.switch_mlp." + mat + "_proj";
+        q[key] = {{"bits", 4}};
+        for (std::string part : {".weight", ".scales", ".biases"}) {
+          const bool code = part == ".weight";
+          const int cols = k / (code ? 8 : 64);
+          const size_t end = off + size_t(256) * n * cols * (code ? 4 : 2);
+          h[key + part] = {{"dtype", code ? "U32" : "BF16"}, {"shape", {256, n, cols}}, {"data_offsets", {off, end}}};
+          off = end;
+        }
+      }
+    const std::string last = "model.layers.39.mlp.switch_mlp.down_proj";
+    if (name == "missing") h.erase(prefix + last + ".biases");
+    if (name == "cast") h[prefix + last + ".scales"]["dtype"] = "F16";
+    if (name == "shape") h[prefix + last + ".weight"]["shape"] = {256, 512, 256};
+    if (name == "bytes") h[prefix + last + ".biases"]["data_offsets"][1] = off - 2;
+    if (name == "override") q[last] = {{"bits", 8}};
+    if (name == "group") q[last] = {{"group_size", 32}};
+    if (name == "mode") q[last] = {{"mode", "mxfp4"}};
+    // A shared expert and the head's switch_mlp must stay out of the arena.
+    h[prefix + "model.layers.0.mlp.shared_expert.gate_proj.weight"] = {{"data_offsets", {off, off + 256}}};
+    h["mtp.layers.0.mlp.switch_mlp.gate_proj.weight"] = {{"data_offsets", {off + 256, off + 768}}};
+    const std::string dir = base + "/" + name, text = h.dump();
+    std::filesystem::create_directory(dir);
+    std::ofstream(dir + "/config.json") << config;
+    std::ofstream file(dir + "/model.safetensors", std::ios::binary);
+    const uint64_t len = text.size();
+    file.write(reinterpret_cast<const char*>(&len), 8) << text;
+    return dir;
+  };
+  constexpr size_t slot = 1769472, layer = 256 * slot, all = 40 * layer, table = 40 * 256 * 4;
+  const std::string dir = pack("affine", "language_model.");
+  const MemPlan m = Qwen4Exp::plan(dir);
+  check(m.affine.slot == slot && m.weights == all + 256 && m.mtp == 512, "affine plan: trunk and MTP accounting");
+  const size_t start = m.fixed(2) + 8192 * m.kv_per_pos;
+  auto plan = [&](size_t budget) { return model_plan(dir, 2048, budget, 32768, 2); };
+  check(!plan(start).streamed, "affine plan: exact resident start fits");
+  const MemPlan a = plan(start - 1);
+  check(a.streamed == all && a.store_all == all && a.store_least == 3 * layer && a.weights == 256 + 3 * layer &&
+            a.activations == m.activations + layer + table && !a.group_slots,
+        "affine plan: reuse one layer and one slot table when the resident start misses by one byte");
+  const size_t need = a.weights + a.mtp + a.activations + 2 * a.slot_state + 8192 * a.kv_per_pos + (size_t(512) << 20);
+  check(start_need(dir, {}, 2048, 32768, 2, need - 1).bytes == need &&
+            start_need(dir, {}, 2048, 32768, 2, start).bytes == start,
+        "affine plan: the startup gate includes the cache floor and the first 8K of KV");
+  check(flash_next_model_budget(a, 2, 32768, need) == a.fixed(0) &&
+            flash_next_model_budget(a, 2, 65536, start) == start - 2 * a.slot_state - 65536 * a.kv_per_pos,
+        "affine plan: reserve the chosen conversation and both slot states without spending the store floor");
+  check(!plan(start).streamed, "affine plan: the header cache does not retain a low budget");
+  setenv("NI_PREFIX_CKPT", "0", 1);
+  const size_t with_tokens = m.slot_state + (32768 + 8) * 4;
+  check(a.slot_state == with_tokens + 66912256 && plan(need).slot_state == with_tokens,
+        "affine plan: reserve the full token buffer and the third checkpoint only when enabled");
+  check(model_plan(dir, 2048, need, 65536).slot_state == with_tokens + 32768 * 4,
+        "affine plan: sizing probes update token storage when context grows before slots are chosen");
+  unsetenv("NI_PREFIX_CKPT");
+  check(Qwen4Exp::plan(pack("canonical", "")).affine.slot == slot, "affine plan: canonical module names");
+  for (const char* bad : {"missing", "cast", "shape", "bytes", "override", "group", "mode"})
+    check(!Qwen4Exp::plan(pack(bad, "language_model.")).affine.slot, std::string("affine plan: exclude ") + bad);
+  const auto whole = Qwen4Exp::split();
+  Qwen4Exp::set_split({0, 39, {}});
+  check(!plan(need).affine.slot, "affine plan: a split does not reuse the cached whole-model plan");
+  Qwen4Exp::set_split(whole);
+  for (const char* pin : {"off", "0", "all", "19"}) {
+    setenv("NI_EXPERT_STORE", pin, 1);
+    check(!plan(start - 1).streamed, std::string("affine plan: resident with ") + pin);
+  }
+  setenv("NI_EXPERT_STORE", "8", 1);
+  const MemPlan p = plan(start);
+  check(p.streamed == all && p.store_least == 8000000000 / slot * slot && p.weights == 256 + p.store_least,
+        "affine plan: a short pin charges every whole slot even on a roomy Mac");
+  check(!p.store_keep && start_need(dir, {}, 2048, 32768, 2, need).bytes == need - a.store_keep + p.store_least - 3 * layer,
+        "affine plan: a pin replaces automatic sizing and cannot silently shrink to the floor");
+  for (const char* key : {"NI_DEQUANT", "NI_REQUANT"}) {
+    setenv(key, "1", 1);
+    check(!plan(start - 1).streamed, std::string("affine plan: exclude ") + key);
+    unsetenv(key);
+  }
+  setenv("NI_EXPERT_STORE", "1", 1);
+  FatalRecovery recover;
+  std::string why;
+  try {
+    plan(start);
+  } catch (const FatalError& e) {
+    why = e.what();
+  }
+  check(why.find("1358954496") != std::string::npos, "affine plan: refuse a pin below the three-layer floor", why);
+  for (const auto& [k, v] : saved) {
+    if (v) setenv(k.c_str(), v->c_str(), 1);
+    else unsetenv(k.c_str());
+  }
+  std::filesystem::remove_all(base);
+}
+
 void unsupported_model_unit() {
   char tmpl[] = "/tmp/kap-api-unsupported-XXXXXX";
   const char* root = mkdtemp(tmpl);
@@ -3006,6 +3119,7 @@ void unsupported_model_unit() {
     setenv("NI_NO_MTP", "1", 1);
     check(plan_mtp("planmtpoff", g64) == 0, "mtp plan: NI_NO_MTP leaves the head out of the plan");
     unsetenv("NI_NO_MTP");
+    affine_store_plan(root, cfg);
   }
   // A Qwen 4 pack (qwen4_moe / qwen4_exp, read with Qwen35's qlin) is refused for its quantization before its weights are
   // read, as the Qwen3.5 family is: one 4-bit group-128 expert module is enough (the staged Qwen4-35B-A3B g128 pack, whose
