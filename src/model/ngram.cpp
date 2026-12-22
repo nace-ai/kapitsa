@@ -183,7 +183,7 @@ void NgramTable::open(const std::vector<Part>& parts, Fmt fmt, int dim, int bits
     size_t off = 0;
     std::vector<int64_t> ws, ss;
     entry(parts[0].file, parts[0].w, "U32", off, ws);
-    entry(parts[0].file, parts[0].s, "BF16", off, ss);
+    entry(parts[0].s_file.empty() ? parts[0].file : parts[0].s_file, parts[0].s, "BF16", off, ss);
     if (ws[1] > INT64_MAX / 32 || ss[1] <= 0 || (ws[1] * 32) % dim || dim % ss[1]) fatal("n-gram table: unexpected shapes");
     if (ws[1] * 32 / dim > 8) fatal("n-gram table: unsupported bit width");
     bits_ = int(ws[1] * 32 / dim);
@@ -204,12 +204,14 @@ void NgramTable::open(const std::vector<Part>& parts, Fmt fmt, int dim, int bits
     const size_t want = fmt == Fmt::Affine ? row_bytes_ / 4 : size_t(dim);
     if (size_t(shape[1]) != want) fatal("n-gram table: %s has %lld columns, expected %zu", p.w.c_str(), (long long)shape[1], want);
     if (fmt == Fmt::Affine) {
-      entry(p.file, p.s, "BF16", off, shape);
+      const std::string& sf = p.s_file.empty() ? p.file : p.s_file;
+      const std::string& bf = p.b_file.empty() ? p.file : p.b_file;
+      entry(sf, p.s, "BF16", off, shape);
       if (shape[0] != m.rows || shape[1] != dim / gs_) fatal("n-gram table: %s has wrong coefficient shape", p.s.c_str());
-      m.s = mapped(p.file) + off;
-      entry(p.file, p.b, "BF16", off, shape);
+      m.s = mapped(sf) + off;
+      entry(bf, p.b, "BF16", off, shape);
       if (shape[0] != m.rows || shape[1] != dim / gs_) fatal("n-gram table: %s has wrong coefficient shape", p.b.c_str());
-      m.b = mapped(p.file) + off;
+      m.b = mapped(bf) + off;
     }
     m.first = rows_;
     if (m.rows > INT64_MAX - rows_) fatal("n-gram table: row count overflows");

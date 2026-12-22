@@ -4,8 +4,10 @@
 #include "engine/device_profile.h"
 #include "engine/profile.h"
 #include "loader/safetensors.h"
+#include "model/affine_pack.h"
 #include "model/kparams.h"
 #include "model/qwen4_config.h"
+#include "model/qwen4_layout.h"
 #include "util/bf16.h"
 #include "util/json_file.h"
 #include "util/log.h"
@@ -268,6 +270,20 @@ GatedRes Qwen4Exp::load_gr(const std::string& p, bool inject, const WeightStore*
   const uint32_t SD = uint32_t(c4_.hc * cfg_.hidden), r = uint32_t(c4_.hc_rank);
   if (g.down.N != r || g.down.K != SD || g.up.N != SD || g.up.K != r)
     fatal("%s: unexpected hyper-connection shapes", p.c_str());
+  if (inject && !g.inj.dense() && !g.inj.iq && !g.inj.q20 && !g.inj.exl3 && g.inj.N == uint32_t(c4_.hc) && g.inj.K == SD) {
+    // an affine injection (community mixed-precision packs: 8-bit group 64) as the bf16 [hc, S*D] the kernels read,
+    // each weight s * q + b rounded once to bf16; 64 KB a block at Qwen4-35B-A3B's size (plan() counts it)
+    const size_t n = size_t(g.inj.N) * g.inj.K;
+    Buffer b = Gpu::get().alloc(n * 2 + 16, "hc_inject_bf16", /*tracked=*/false);
+    if (!affine_to_bf16(g.inj.w->buf.as<uint32_t>(), g.inj.s->buf.as<uint16_t>(), g.inj.b->buf.as<uint16_t>(),
+                        g.inj.bits, g.inj.gs, g.inj.N, g.inj.K, b.as<uint16_t>()))
+      fatal("%s.block_inject_weight: %s is not read as bf16", p.c_str(), g.inj.name().c_str());
+    owned_bufs_.push_back(b);
+    owned_.push_back(Tensor{b.view(0, n * 2), DType::BF16, {int64_t(g.inj.N), int64_t(g.inj.K)}});
+    g.inj.w = g.inj.s = g.inj.b = &owned_.back();
+    g.inj.bits = 16;
+    g.inj.gs = 64;
+  }
   if (inject && (!g.inj.dense() || g.inj.N != uint32_t(c4_.hc) || g.inj.K != SD))
     fatal("%s.block_inject_weight: expected bf16 [%d, %u]", p.c_str(), c4_.hc, SD);
   return g;
@@ -301,9 +317,9 @@ void Qwen4Exp::load(const std::string& dir) {
   if (c4_.ple_layer >= 0 && (head ? c4_.ple_layer >= hi_ : c4_.ple_layer >= lo_))
     fatal("qwen4_exp: the n-gram block is in layer %d, which the first Mac of a split must hold (here it holds 1-%d): a "
           "stage starts at layer %d or later", c4_.ple_layer + 1, head ? hi_ : lo_, c4_.ple_layer + 2);
-  // the trunk and the MTP head (mtp.safetensors, read by load_mtp4): every tensor but the vision tower and the n-gram
-  // table (mapped below); with NI_NO_MTP the head is left out too, as plan() leaves it out. A split's share: its own
-  // layers (split_holds), the head's tensors on the head only.
+  // the trunk and the MTP head (mtp.safetensors or the model's own shards, read by load_mtp4): every tensor but the
+  // vision tower and the n-gram table (mapped below; qwen4_reads_tensor); with NI_NO_MTP the head is left out too, as
+  // plan() leaves it out. A split's share: its own layers (split_holds), the head's tensors on the head only.
   // a head in a format qlin refuses is left out, said once here: its weights are not read, planned or budgeted (model_plan
   // asks the same question); NI_NO_MTP and a split's other Macs leave it out silently
   const bool no_mtp_asked = getenv("NI_NO_MTP") != nullptr || stage;
@@ -322,12 +338,8 @@ void Qwen4Exp::load(const std::string& dir) {
     defer = [td = defer](const std::string& n) { return is_trunk_expert(n) || (td && td(n)); };
   ws_.open_dir(
       dir,
-      [no_mtp, lo = lo_, hi = hi_](const std::string& n) {
-        return n.find("vision_tower") == std::string::npos && n.find("visual.") == std::string::npos &&
-               n.find(".ngram_embedding.") == std::string::npos && !(no_mtp && is_mtp(n)) && split_holds(n, lo, hi);
-      },
-      [no_mtp](const std::string& f) { return is_qwen4_trunk_shard(f) || (!no_mtp && f == "mtp.safetensors"); },
-      defer, qwen4_shard_accepts);
+      [no_mtp, lo = lo_, hi = hi_](const std::string& n) { return qwen4_reads_tensor(n, no_mtp) && split_holds(n, lo, hi); },
+      [no_mtp](const std::string& f) { return qwen4_reads_file(f, no_mtp); }, defer, qwen4_shard_accepts);
   {
     // the naming from a tensor every share holds: its first layer's input mix
     const std::string probe = "model.layers." + std::to_string(lo_) + ".attn_hyper_connection.hc_norm.weight";
@@ -428,7 +440,8 @@ void Qwen4Exp::load(const std::string& dir) {
   check_formats();
 
   // the n-gram table: ple.safetensors' row shards, a GGUF's own table (ple.gguf: tools/qwen4_exp_q20.py --table
-  // gguf) or an EXL3 pack's ngram_table.bin, mapped (never in GPU memory); the head's
+  // gguf), an EXL3 pack's ngram_table.bin, or the row shards in the model's own shards (community packs), mapped
+  // (never in GPU memory); the head's
   if (head && c4_.ple_layer >= 0) {
     hash_ = NgramHash::make(cfg_.vocab, c4_.seed, 0, c4_.ngram_base, c4_.per_ngram, c4_.ngram, c4_.eos);
     const std::string tp = prefix_ + "model.layers." + std::to_string(c4_.ple_layer) + ".ple.ple_embedding.";
@@ -439,26 +452,20 @@ void Qwen4Exp::load(const std::string& dir) {
     if (const Tensor* hs = ws_.find(tp + "ngram_heads_vocab_sizes"); hs && hs->dtype == DType::I64)
       for (int i = 0; i < std::min<int>(hash_.heads, int(hs->numel())); ++i)
         if (hs->buf.as<int64_t>()[i] != hash_.mod[size_t(i)]) fatal("qwen4_exp: the n-gram head sizes differ from the config's");
-    std::vector<NgramTable::Part> parts;
     const std::string file = dir + "/" + kPleShards, gfile = dir + "/" + kPleGguf, merged = dir + "/" + kPleMerged;
     if (std::ifstream(gfile)) {
       table_.open_gguf(gfile, "per_layer_token_embd.weight", cfg_.hidden / hash_.heads);
     } else if (!std::ifstream(file) && std::ifstream(merged)) {
       // the EXL3 packs: the table as one [rows, dim] tensor in a safetensors file of its own: affine (weight / scales /
       // biases; mlx-serve's quantization of the released table) or bf16 (weight alone)
-      parts.push_back({merged, "weight", "scales", "biases"});
-      table_.open(parts, NgramTable::has_tensor(merged, "scales") ? NgramTable::Fmt::Affine : NgramTable::Fmt::BF16,
+      table_.open({{merged, "weight", "scales", "biases"}},
+                  NgramTable::has_tensor(merged, "scales") ? NgramTable::Fmt::Affine : NgramTable::Fmt::BF16,
                   cfg_.hidden / hash_.heads);
     } else {
-      if (!std::ifstream(file)) fatal("%s: missing (the n-gram table)", file.c_str());
-      for (int k = 0;; ++k) {
-        const std::string n = tp + "ngram_embedding.shards." + std::to_string(k);
-        // the shard count from the header: the parts are listed until one is missing
-        NgramTable::Part pt{file, n + ".weight", n + ".scales", n + ".biases"};
-        if (!NgramTable::has_tensor(file, pt.w)) break;
-        parts.push_back(pt);
-      }
-      if (parts.empty()) fatal("%s: no n-gram table shards", file.c_str());
+      const std::vector<NgramTable::Part> parts = qwen4_table_parts(dir, tp);
+      if (parts.empty())
+        fatal("%s: no n-gram table (%s, %s, %s, or %sngram_embedding.shards.* in the model's shards)", dir.c_str(),
+              kPleShards, kPleGguf, kPleMerged, tp.c_str());
       table_.open(parts, NgramTable::Fmt::Affine, cfg_.hidden / hash_.heads);
     }
     if (table_.rows() < hash_.rows) fatal("qwen4_exp: the n-gram table has %lld rows, the hash needs %lld",
@@ -466,7 +473,7 @@ void Qwen4Exp::load(const std::string& dir) {
     if (table_.dim() * hash_.heads != cfg_.hidden) fatal("qwen4_exp: n-gram rows of %d values", table_.dim());
   }
   test_transforms();  // NI_REQUANT / NI_DEQUANT (e.g. NI_REQUANT=6:gdn,shared,head: the all-dense-6-bit recipe's speed)
-  if (!no_mtp) load_mtp4(dir);
+  if (!no_mtp) load_mtp4();
   Gpu::get().make_resident(ws_.buffers());
   Gpu::get().make_resident(owned_bufs_);
   alloc_state();
@@ -492,15 +499,13 @@ void Qwen4Exp::load(const std::string& dir) {
        store_ ? store_->describe().c_str() : "");
 }
 
-void Qwen4Exp::load_mtp4(const std::string& dir) {
-  // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs), or language_model.mtp.* (the EXL3 packs)
-  const std::string mp = ws_.has("language_model.mtp.fc_embedding.weight") ? "language_model.mtp." : "mtp.";
-  if (mp == "mtp." && !std::ifstream(dir + "/mtp.safetensors")) {
-    logi("%s", mtp_off_warning("no mtp.safetensors in " + dir).c_str());
-    return;
-  }
-  if (!ws_.has(mp + "fc_embedding.weight")) {
-    logi("%s", mtp_off_warning("mtp.safetensors has no mtp.fc_embedding").c_str());
+void Qwen4Exp::load_mtp4() {
+  // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs) or in the model's own shards (community packs),
+  // or language_model.mtp.* (the EXL3 packs)
+  std::string absent;
+  const std::string mp = qwen4_mtp_prefix([&](const std::string& n) { return ws_.has(n); }, absent);
+  if (mp.empty()) {
+    logi("%s", mtp_off_warning(absent).c_str());
     return;
   }
   const double t0 = now_ms();
@@ -2136,7 +2141,10 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
         continue;
       }
       if (!split_holds(name, lo, hi)) continue;
-      const size_t al = (b + 255) / 256 * 256;
+      size_t al = (b + 255) / 256 * 256;
+      // a quantized injection is also held as bf16 [hc, S*D] (load_gr)
+      if (name.ends_with(".block_inject_weight.weight") && v.value("dtype", std::string()) == "U32")
+        al += (size_t(c4.hc) * c4.hc * c.hidden * 2 + 255) / 256 * 256;
       if (is_mtp(name)) {
         if (!getenv("NI_NO_MTP") && mtp_readable) m.mtp += al;
         continue;

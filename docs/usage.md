@@ -189,7 +189,10 @@ A folder needs `config.json`, the `*.safetensors` weights and `tokenizer.json`, 
 keep Qwen's head (community oQ `-mtp` packs; quantized as their `config.json` says, the experts of a MoE head stacked as
 the trunk's). The official Hugging Face checkpoints of the dense models run as well. A Qwen3.8-Flash-Next
 (`qwen4_exp`) folder also needs its n-gram table: `ple.safetensors`, a GGUF's in `ple.gguf` (read when present; see
-the Q2_0 folders below), or an EXL3 pack's `ngram_table.bin` (read when there is no `ple.safetensors`). Qwen4-35B-A3B
+the Q2_0 folders below), an EXL3 pack's `ngram_table.bin` (read when there is no `ple.safetensors`), or, with none of
+those, its row shards in the folder's own safetensors shards, where community mixed-precision packs keep the table
+along with the MTP head (their quantized `block_inject_weight` is read as bf16). `kapitsa pull` still asks a Qwen 4 repo
+for `ple.safetensors` or `ngram_table.bin`. Qwen4-35B-A3B
 (`qwen4_moe`) runs on the same path, with the same n-gram table. A Qwen 4 model
 (any other `qwen4*` model_type, or a `qwen4_exp` or `qwen4_moe` config with settings that path does not run: more than
 4,096 hidden, more than 512 experts or 16 per token, several n-gram layers or n-grams past 8, no sparse-attention
