@@ -335,6 +335,9 @@ void Qwen4Exp::encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingP
   enc_gr_rows(e, mix_, R, x_, 0, true, injM_, injA_, xrn_, uint32_t(D));
   // the verify cycle's LM head runs the full 8-row block: the pair kernel takes it (pair8), the sole R=8 caller
   enc_rows(e, {{&lm_head_, logits_}}, xrn_, R, 0, true);
+  // structured output and token suppression on the verify rows, as Qwen35::encode_verify does: without it a
+  // speculative cycle samples tokens the grammar or --suppress-tokens forbids (from kapitsa#1549)
+  enc_logit_mask(e, s, logits_, R, int(cfg_.vocab), int(cfg_.vocab));
   const uint32_t V = uint32_t(cfg_.vocab), K = topk_k(sp), chunk = topk_chunk(K), ntg = topk_lists(V, K);
   kp::TopkStage ts{V, K, chunk};
   e.use(pipe4("topk_stage1_rows"));
@@ -415,8 +418,10 @@ void Qwen4Exp::encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const 
   enc_copy(e, mtpX_, mtp_post_);  // the rows' states, for the next chained draft
   // the draft: the last row through the head's own mix and the (reduced) LM head
   enc_gr_rows(e, mtp_mix_, 1, mtpX_, size_t(R - 1), false, injM_, injA_, xrn_, D);
+  // with --suppress-tokens the draft reads the full vocabulary under the same mask, as Qwen35::encode_mtp does
+  const bool full_vocab = full_draft_ || bool(s.suppression);
   uint32_t n0 = draft_head_[0].N, n1 = draft_head_[1].N;
-  if (full_draft_) {
+  if (full_vocab) {
     enc_qmv(e, lm_head_, xrn_, dlog_, nullptr, nullptr);
     n0 = lm_head_.N;
     n1 = 0;
@@ -425,12 +430,13 @@ void Qwen4Exp::encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const 
     enc_qmv(e, draft_head_[1], xrn_, dlog_.view(size_t(n0) * 4, size_t(n1) * 4), nullptr, nullptr);
   }
   const uint32_t V = n0 + n1, chunk = 2048, ntg = (V + chunk - 1) / chunk;
+  enc_token_suppression(e, s, dlog_, 1, int(V), int(V));
   kp::TopkStage ts{V, 1, chunk};
   e.use(pipe4("topk_stage1_rows"));
   e.buf(0, dlog_); e.buf(1, cand_v_); e.buf(2, cand_i_);
   e.val(3, ts);
   e.dispatch(ntg, 1, 1, 256);
-  kp::SampleRows sr{ntg, 1, 0.0f, 1.0f, 0, 0, uint32_t(draft_out), full_draft_ ? 0u : n0, draft_special0_};
+  kp::SampleRows sr{ntg, 1, 0.0f, 1.0f, 0, 0, uint32_t(draft_out), full_vocab ? 0u : n0, draft_special0_};
   e.use(pipe4("sample_stage2_rows"));
   e.buf(0, cand_v_); e.buf(1, cand_i_); e.buf(2, s.tok);
   e.val(3, sr);
