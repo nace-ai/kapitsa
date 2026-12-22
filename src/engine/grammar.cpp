@@ -213,6 +213,7 @@ class Grammar {
   std::vector<Tool> tools;
   int names = -1;  // trie of the tools' names + '>'
   bool parallel = true;
+  bool recover_lead = false;
   std::vector<GNode> nodes;
   std::vector<LitTrie> tries;
 
@@ -845,7 +846,10 @@ std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojso
   } else {
     bool any_strict = false;
     for (const Offered& x : offered) any_strict = any_strict || x.strict;
-    if (!fmt && !any_strict && spec.allowed.empty()) return nullptr;
+    if (!fmt && !any_strict && spec.allowed.empty()) {
+      if (spec.parallel) return nullptr;
+      g->recover_lead = spec.strict_tools.empty();
+    }
     for (const Offered& x : offered)
       if (callable(x.name)) calls.push_back({&x, x.strict});
     if (calls.empty() && !fmt) return nullptr;  // (text, and no tool to call)
@@ -920,6 +924,7 @@ using Thread = std::vector<Frame>;
 
 enum FK : uint8_t { F_PROG, F_OBJ, F_KEY, F_ARR, F_STR, F_NUM, F_LIT, F_CALL, F_PARAMS, F_RAW };
 enum : uint8_t { P_START, P_DONE };
+enum : uint16_t { R_LEADING, R_MARKER, R_NAME, R_BODY, R_END, R_OFF, R_CLOSED };
 enum : uint8_t { O_OPEN, O_FIRST, O_COLON, O_VALUE, O_AFTER, O_NEXT };
 enum : uint8_t { A_OPEN, A_FIRST, A_AFTER, A_ITEM };
 enum : uint8_t { N_START, N_MINUS, N_ZERO, N_INT, N_DOT, N_FRAC, N_E, N_ESIGN, N_EXP };
@@ -1084,7 +1089,32 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
               w.push_back(c);
               return;
             }
-            if (sym > 255) dead();
+            if (sym == kSymClose && g.recover_lead && f.n == R_END) {
+              f.st = P_DONE;
+              f.n = R_CLOSED;
+              return;
+            }
+            if (sym > 255) { dead(); return; }
+            // Track a possible missing opener without restricting ordinary text. n is the phase,
+            // a is the literal offset or name trie node. The first terminator must be last.
+            if (g.recover_lead) {
+              constexpr char lead[] = "<function=";
+              if (f.n == R_LEADING && !is_ws(sym)) f.n = R_MARKER;
+              if (f.n == R_MARKER) {
+                if (sym != lead[f.a]) f.n = R_OFF;
+                else if (++f.a == sizeof lead - 1) f.n = R_NAME, f.a = 0;
+              } else if (f.n == R_NAME) {
+                const LitTrie& t = g.tries[size_t(g.names)];
+                int c = t.child(int(f.a), sym);
+                if (c < 0) f.n = R_OFF;
+                else if (t.n[size_t(c)].val >= 0) f.n = R_BODY, f.a = 0;
+                else f.a = uint32_t(c);
+              } else if (f.n == R_BODY) {
+                if (sym == kFnClose[f.a]) {
+                  if (++f.a == sizeof kFnClose - 1) f.n = R_END, f.a = 0;
+                } else f.a = sym == '<' ? 1 : 0;
+              } else if (f.n == R_END && !is_ws(sym)) f.n = R_OFF;
+            }
             return;
           }
           if (gap()) return;
@@ -1106,6 +1136,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
           dead();
           return;
         }
+        if (g.recover_lead && f.n == R_CLOSED && is_ws(sym)) return;
         // after the value, or a call
         if (f.x == 1 || !g.parallel) {
           dead();
