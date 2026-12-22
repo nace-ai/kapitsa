@@ -1,6 +1,7 @@
 #include "util/load_threads.h"
 #include "model/sampler.h"
 #include "model/nemotron_h.h"
+#include "model/nh_mlx_affine.h"
 #include "engine/device_profile.h"
 #include "model/kflash_budget.h"
 #include "ane/ffn_split.h"
@@ -40,9 +41,10 @@ struct MvP {
 };
 struct MoeP {
   uint32_t I, D, k, up_q_stride, up_s_stride, dn_q_stride, dn_s_stride, h_stride;
+  uint32_t up_bits, dn_bits;  // MLX affine experts; unused by other formats
 };
 struct EmbedP {
-  uint32_t D, tok_off;
+  uint32_t D, tok_off, bits;
 };
 struct NormP {
   uint32_t D;
@@ -323,7 +325,7 @@ bool head_q8(const NhConfig& c, const SafetensorsIndex& idx, const std::string& 
 // even element; F8_E4M3 scales [N][K / 16]; F32 weight_scale_2, per expert in an expert stack); FP8 as ModelOpt
 // writes it (F8_E4M3 [N][K], one F32 weight_scale per tensor; the static input_scale is not used: W8A16); BF16 for
 // embeddings, router, norms, Mamba vectors and latent projections.
-void nh_row_bytes(NhFmt f, int64_t K, size_t& qb, size_t& sb) {
+void nh_row_bytes(NhFmt f, int64_t K, size_t& qb, size_t& sb, uint8_t bits) {
   switch (f) {
     case NhFmt::Q8: qb = size_t(K); sb = size_t(K / 32) * 2; break;
     case NhFmt::FP4: qb = size_t(K / 2); sb = size_t(K / 16); break;
@@ -331,10 +333,11 @@ void nh_row_bytes(NhFmt f, int64_t K, size_t& qb, size_t& sb) {
     case NhFmt::BF16: qb = size_t(K) * 2; sb = 0; break;
     case NhFmt::F32: qb = size_t(K) * 4; sb = 0; break;
     case NhFmt::FP8: qb = size_t(K); sb = 0; break;
+    case NhFmt::MlxAffine: qb = size_t(K) * bits / 8; sb = size_t(K / 64) * 4; break;
   }
 }
 
-size_t nh_src_row_bytes(NhFmt f, int64_t K) {
+size_t nh_src_row_bytes(NhFmt f, int64_t K, uint8_t bits) {
   switch (f) {
     case NhFmt::Q8: return size_t(K / 32) * 34;
     case NhFmt::IQ2: return size_t(K / 256) * 66;
@@ -342,6 +345,7 @@ size_t nh_src_row_bytes(NhFmt f, int64_t K) {
     case NhFmt::BF16: return size_t(K) * 2;
     case NhFmt::F32: return size_t(K) * 4;
     case NhFmt::FP8: return size_t(K);
+    case NhFmt::MlxAffine: return size_t(K) * bits / 8;
   }
   return 0;
 }
@@ -406,6 +410,7 @@ void nh_repack_rows(NhFmt f, int64_t K, const uint8_t* src, int64_t rows, uint8_
         break;
       case NhFmt::BF16:
       case NhFmt::F32: memcpy(qr, b, qb); break;
+      case NhFmt::MlxAffine: memcpy(qr, b, qb); break;
     }
   }
 }
@@ -470,8 +475,23 @@ void nh_quant_q8(const float* x, int64_t K, uint8_t* q, uint8_t* s) {
 
 // The format and shape of a weight matrix from its safetensors entries (scale: NVFP4's weight_scale, else null).
 bool nh_describe(const SafetensorsIndex::Entry& w, const SafetensorsIndex::Entry* scale, NhFmt& f, uint32_t& N,
-                 uint32_t& K) {
+                 uint32_t& K, uint8_t* bits, const SafetensorsIndex::Entry* bias) {
   const auto& sh = w.shape;
+  if (w.dtype == DType::U32 && scale && bias && scale->dtype == DType::BF16 && bias->dtype == DType::BF16) {
+    NhMlxAffineShape affine;
+    if (!nh_mlx_affine_shape(sh, scale->shape, bias->shape, affine) ||
+        scale->numel() != int64_t(affine.experts) * affine.rows * (affine.columns / 64))
+      return false;
+    const size_t per_row = nh_mlx_affine_row_bytes(affine.columns, affine.bits);
+    const size_t nrows = size_t(affine.experts) * affine.rows;
+    if (w.len != nrows * per_row || scale->len != nrows * (affine.columns / 64) * 2 || bias->len != scale->len)
+      return false;
+    f = NhFmt::MlxAffine;
+    N = affine.rows;
+    K = affine.columns;
+    if (bits) *bits = affine.bits;
+    return true;
+  }
   if (w.dtype == DType::U8 && sh.size() == 3 && (sh[2] == 34 || sh[2] == 66)) {
     f = sh[2] == 34 ? NhFmt::Q8 : NhFmt::IQ2;
     N = uint32_t(sh[0]);
@@ -776,9 +796,13 @@ namespace {
 // One conversion job: a byte range of a source tensor into its place in a weight buffer.
 struct Job {
   const SafetensorsIndex::Entry* t = nullptr;
-  enum Kind { Rows, Copy, Bf16ToF32, NegExpBf16, Bf16ToQ8 } kind = Copy;
+  const SafetensorsIndex::Entry* affine_scales = nullptr;
+  const SafetensorsIndex::Entry* affine_biases = nullptr;
+  enum Kind { Rows, Copy, Bf16ToF32, NegExpBf16, NegExpF32, Bf16ToQ8, MlxAffine } kind = Copy;
   size_t src = 0, len = 0;  // bytes of the source tensor
+  size_t scale_src = 0, bias_src = 0;
   NhFmt fmt = NhFmt::F32;   // Rows: the matrix format
+  uint8_t bits = 0;         // MlxAffine
   int64_t K = 0, rows = 0;  // Rows
   uint8_t* q = nullptr;     // destination (codes)
   uint8_t* s = nullptr;     // destination (scales; Rows of Q8 / IQ2, Bf16ToQ8)
@@ -790,6 +814,22 @@ void run_job(const SafetensorsIndex& idx, const Job& j, std::vector<uint8_t>& ra
   idx.read(*j.t, j.src, raw.data(), j.len);
   switch (j.kind) {
     case Job::Rows: nh_repack_rows(j.fmt, j.K, raw.data(), j.rows, j.q, j.s, j.l2); break;
+    case Job::MlxAffine: {
+      const size_t param_bytes = size_t(j.K / 64) * 2 * size_t(j.rows);
+      std::vector<uint8_t> scales(param_bytes), biases(param_bytes);
+      idx.read(*j.affine_scales, j.scale_src, scales.data(), param_bytes);
+      idx.read(*j.affine_biases, j.bias_src, biases.data(), param_bytes);
+      const size_t q_row = size_t(j.K) * j.bits / 8;
+      const size_t s_row = size_t(j.K / 64) * 4;
+      for (int64_t r = 0; r < j.rows; ++r) {
+        const size_t row = size_t(r);
+        memcpy(j.q + row * q_row, raw.data() + row * q_row, q_row);
+        nh_mlx_affine_pack_params(scales.data() + row * size_t(j.K / 64) * 2,
+                                  biases.data() + row * size_t(j.K / 64) * 2, uint32_t(j.K / 64),
+                                  j.s + row * s_row);
+      }
+      break;
+    }
     case Job::Bf16ToQ8: {
       std::vector<float> row(size_t(j.K));
       size_t qb, sb;
@@ -812,6 +852,14 @@ void run_job(const SafetensorsIndex& idx, const Job& j, std::vector<uint8_t>& ra
         uint16_t h;
         memcpy(&h, raw.data() + 2 * i, 2);
         const float v = j.kind == Job::Bf16ToF32 ? bf16_to_f32(h) : -std::exp(bf16_to_f32(h));
+        memcpy(j.q + 4 * i, &v, 4);
+      }
+      break;
+    case Job::NegExpF32:
+      for (size_t i = 0; i < j.len / 4; ++i) {
+        float v;
+        memcpy(&v, raw.data() + 4 * i, 4);
+        v = -std::exp(v);
         memcpy(j.q + 4 * i, &v, 4);
       }
       break;
@@ -859,31 +907,65 @@ void NemotronH::load(int prefill_chunk) {
     Job::Kind vk = Job::Copy;
     std::vector<float> gse;                              // NVFP4 expert stacks: the experts' weight_scale_2
     bool q8 = false;                                     // a BF16 matrix quantized to Q8 rows at load
+    std::vector<const SafetensorsIndex::Entry*> affine_scales, affine_biases;
+    bool stacked = false;
   };
   std::vector<Want> wants;
   // names: the parts' tensor names ("x.weight"); q8: a BF16 matrix becomes Q8 rows (NI_NH_BF16=1 keeps it BF16)
   static const bool keep_bf16 = getenv("NI_NH_BF16") && atoi(getenv("NI_NH_BF16"));
   static const bool attn_q8 = getenv("NI_NH_ATTN_Q8") && atoi(getenv("NI_NH_ATTN_Q8"));
-  auto mat_from = [&](NhMat& m, std::vector<const SafetensorsIndex::Entry*> parts, const std::vector<std::string>& names,
-                      bool q8 = false) {
+  auto mat_from = [&](NhMat& m, std::vector<const SafetensorsIndex::Entry*> parts, std::vector<std::string> names,
+                      bool q8 = false, int stacked_experts = 0) {
     auto base = [](const std::string& n) { return n.substr(0, n.size() - 7); };  // "x.weight" -> "x"
     const SafetensorsIndex::Entry* sc = idx.find(base(names[0]) + ".weight_scale");
+    const SafetensorsIndex::Entry* affine_scales = idx.find(base(names[0]) + ".scales");
+    const SafetensorsIndex::Entry* affine_biases = idx.find(base(names[0]) + ".biases");
     uint32_t N = 0, K = 0;
-    if (!nh_describe(*parts[0], sc, m.fmt, N, K))
+    if (affine_scales) sc = affine_scales;
+    if (!nh_describe(*parts[0], sc, m.fmt, N, K, &m.bits, affine_biases))
       fatal("%s: tensor %s has a format Kapitsa does not run", path_.c_str(), names[0].c_str());
+    const bool stacked = m.fmt == NhFmt::MlxAffine && parts[0]->shape.size() == 3;
+    if (stacked) {
+      if (stacked_experts != int(parts[0]->shape[0]))
+        fatal("%s: tensor %s has %lld experts, config.json expects %d", path_.c_str(), names[0].c_str(),
+              (long long)parts[0]->shape[0], stacked_experts);
+      parts.resize(size_t(stacked_experts), parts[0]);
+      names.resize(size_t(stacked_experts), names[0]);
+    }
     for (auto* p : parts)
       if (p->shape != parts[0]->shape || p->dtype != parts[0]->dtype)
         fatal("%s: the experts of %s differ in shape", path_.c_str(), names[0].c_str());
     m.N = N;
     m.K = K;
-    m.E = uint32_t(parts.size());
-    Want w{&m, parts, {}, nullptr, Job::Copy, {}, false};
+    m.E = uint32_t(stacked ? stacked_experts : parts.size());
+    Want w;
+    w.m = &m;
+    w.parts = std::move(parts);
+    w.stacked = stacked;
+    if (m.fmt == NhFmt::MlxAffine) {
+      if (!affine_scales || !affine_biases) fatal("%s: tensor %s has no MLX affine scales or biases", path_.c_str(), names[0].c_str());
+      w.affine_scales.assign(size_t(m.E), affine_scales);
+      w.affine_biases.assign(size_t(m.E), affine_biases);
+      if (stacked) {
+        const int64_t each = int64_t(m.N) * (m.K / 64);
+        if (affine_scales->numel() != int64_t(m.E) * each || affine_biases->numel() != int64_t(m.E) * each)
+          fatal("%s: tensor %s has MLX affine sidecars with the wrong shape", path_.c_str(), names[0].c_str());
+      } else {
+        for (size_t e = 0; e < w.parts.size(); ++e) {
+          const std::string b = base(names[e]);
+          w.affine_scales[e] = idx.find(b + ".scales");
+          w.affine_biases[e] = idx.find(b + ".biases");
+          if (!w.affine_scales[e] || !w.affine_biases[e])
+            fatal("%s: tensor %s has no MLX affine scales or biases", path_.c_str(), names[e].c_str());
+        }
+      }
+    }
     if (q8 && m.fmt == NhFmt::BF16 && !keep_bf16 && K % 32 == 0 && m.E == 1) {
       m.fmt = NhFmt::Q8;
       w.q8 = true;
     }
     m.l2 = fp4_l2_ && m.fmt == NhFmt::FP4;
-    nh_row_bytes(m.fmt, K, m.q_row, m.s_row);
+    nh_row_bytes(m.fmt, K, m.q_row, m.s_row, m.bits);
     auto scalar = [&](const std::string& n, const char* what) {
       float v = 1.0f;
       if (const SafetensorsIndex::Entry* t = idx.find(n)) {
@@ -896,7 +978,7 @@ void NemotronH::load(int prefill_chunk) {
     };
     if (m.fmt == NhFmt::FP4) {
       // block scales and the tensor scale of every part (an expert stack: each expert's own)
-      for (size_t e = 0; e < parts.size(); ++e) {
+      for (size_t e = 0; e < w.parts.size(); ++e) {
         const SafetensorsIndex::Entry* se = e == 0 ? sc : idx.find(base(names[e]) + ".weight_scale");
         if (!se || se->len != m.s_row * m.N) fatal("%s: %s has no NVFP4 scales of its size", path_.c_str(), names[e].c_str());
         w.scales.push_back(se);
@@ -916,6 +998,12 @@ void NemotronH::load(int prefill_chunk) {
   auto experts = [&](NhMat& m, const std::string& prefix, int E, const char* which) {
     std::vector<const SafetensorsIndex::Entry*> parts;
     std::vector<std::string> names;
+    const std::string layer_prefix = prefix.substr(0, prefix.find("experts."));
+    const std::string stacked_name = layer_prefix + "switch_mlp." + (strcmp(which, "up_proj") == 0 ? "fc1" : "fc2") + ".weight";
+    if (const SafetensorsIndex::Entry* t = idx.find(stacked_name)) {
+      mat_from(m, {t}, {stacked_name}, false, E);
+      return;
+    }
     for (int e = 0; e < E; ++e) {
       names.push_back(prefix + std::to_string(e) + "." + which + ".weight");
       parts.push_back(&idx.get(names.back()));
@@ -926,9 +1014,14 @@ void NemotronH::load(int prefill_chunk) {
     const SafetensorsIndex::Entry& t = idx.get(name);
     if (t.dtype != DType::BF16 && t.dtype != DType::F32)
       fatal("%s: tensor %s is neither BF16 nor F32", path_.c_str(), name.c_str());
-    if (neg_exp && t.dtype != DType::BF16) fatal("%s: tensor %s is not BF16", path_.c_str(), name.c_str());
-    wants.push_back({nullptr, {&t}, {}, &b, neg_exp ? Job::NegExpBf16 : t.dtype == DType::BF16 ? Job::Bf16ToF32 : Job::Copy,
-                     {}, false});
+    if (neg_exp && t.dtype != DType::BF16 && t.dtype != DType::F32)
+      fatal("%s: tensor %s is neither BF16 nor F32", path_.c_str(), name.c_str());
+    Want w;
+    w.parts = {&t};
+    w.vec = &b;
+    w.vk = neg_exp ? t.dtype == DType::F32 ? Job::NegExpF32 : Job::NegExpBf16
+                   : t.dtype == DType::BF16 ? Job::Bf16ToF32 : Job::Copy;
+    wants.push_back(std::move(w));
   };
   const std::string bb = pre + "backbone.";
   layers_.resize(size_t(cfg_.layers));
@@ -991,13 +1084,15 @@ void NemotronH::load(int prefill_chunk) {
       // (NVFP4 experts run on K % 32 designs: per-pair matvecs and the prefill GEMMs; Lightning's down K is 1856)
       if (!((L.up_e.fmt == NhFmt::IQ2 && L.down_e.fmt == NhFmt::IQ2) ||
             (L.up_e.fmt == NhFmt::FP4 && L.down_e.fmt == NhFmt::FP4 && L.up_e.K % 32 == 0 && L.down_e.K % 32 == 0)))
-        fatal("%s: layer %d's experts are neither IQ2_XXS nor NVFP4 (K %% 32)", path_.c_str(), i);
+        if (!(L.up_e.fmt == NhFmt::MlxAffine && L.down_e.fmt == NhFmt::MlxAffine &&
+              L.up_e.K % 64 == 0 && L.down_e.K % 64 == 0))
+          fatal("%s: layer %d's experts are neither IQ2_XXS, NVFP4 nor MLX affine (group size 64)", path_.c_str(), i);
       if (int(L.router.N) != L.E || int(L.up_e.N) != L.I || int(L.up_e.K) != cfg_.latent || int(L.down_e.K) != L.I)
         fatal("%s: layer %d's expert shapes disagree with config.json", path_.c_str(), i);
     }
   }
-  if (embed_.fmt != NhFmt::BF16 && embed_.fmt != NhFmt::Q8)
-    fatal("%s: the embedding is neither BF16 nor Q8_0", path_.c_str());
+  if (embed_.fmt != NhFmt::BF16 && embed_.fmt != NhFmt::Q8 && embed_.fmt != NhFmt::MlxAffine)
+    fatal("%s: the embedding is neither BF16, Q8_0 nor MLX affine", path_.c_str());
   // 2. place, and cut the reads into jobs of ~16 MB. Placement: every tensor's codes / scales / vector packed into
   // buffers of at most 1 GiB, biggest first, each into the first buffer with room, and each buffer allocated at the
   // size it holds (filling 1 GiB buffers in load order left ~3.4 GB of their tails unused but resident).
@@ -1077,10 +1172,42 @@ void NemotronH::load(int prefill_chunk) {
     if (!m.s_row) m.s = m.q;
     weight_bytes_ += m.q.size + (m.s_row ? m.s.size : 0);
     if (!w.gse.empty()) memcpy(m.gse.ptr(), w.gse.data(), w.gse.size() * 4);
-    const size_t rb = nh_src_row_bytes(w.q8 ? NhFmt::BF16 : m.fmt, m.K);
+    const size_t rb = nh_src_row_bytes(w.q8 ? NhFmt::BF16 : m.fmt, m.K, m.bits);
     const int64_t per = std::max<int64_t>(1, int64_t(kJob / std::max<size_t>(rb, 1)));
     for (size_t e = 0; e < w.parts.size(); ++e) {
       const SafetensorsIndex::Entry& t = *w.parts[e];
+      const size_t expert_bytes = rb * m.N;
+      if (m.fmt == NhFmt::MlxAffine) {
+        if ((!w.stacked && t.len != expert_bytes) || (w.stacked && t.len != expert_bytes * m.E))
+          fatal("%s: an MLX affine tensor's size disagrees with its shape", path_.c_str());
+        const auto* scales = w.affine_scales[e];
+        const auto* biases = w.affine_biases[e];
+        const size_t sidecar_row = size_t(m.K / 64) * 2;
+        const size_t sidecar_expert = sidecar_row * m.N;
+        if ((!w.stacked && (scales->len != sidecar_expert || biases->len != sidecar_expert)) ||
+            (w.stacked && (scales->len != sidecar_expert * m.E || biases->len != sidecar_expert * m.E)))
+          fatal("%s: MLX affine scales or biases have the wrong size", path_.c_str());
+        for (int64_t r0 = 0; r0 < int64_t(m.N); r0 += per) {
+          Job j;
+          j.t = &t;
+          j.affine_scales = scales;
+          j.affine_biases = biases;
+          j.kind = Job::MlxAffine;
+          j.bits = m.bits;
+          j.K = m.K;
+          j.rows = std::min<int64_t>(per, int64_t(m.N) - r0);
+          j.src = (w.stacked ? e * expert_bytes : 0) + rb * size_t(r0);
+          j.len = rb * size_t(j.rows);
+          j.scale_src = (w.stacked ? e * sidecar_expert : 0) + sidecar_row * size_t(r0);
+          j.bias_src = j.scale_src;
+          const size_t row = e * m.N + size_t(r0);
+          j.q = m.q.as<uint8_t>() + m.q_row * row;
+          j.s = m.s.as<uint8_t>() + m.s_row * row;
+          jobs.push_back(j);
+        }
+        if (!w.stacked) src_bytes += t.len + scales->len + biases->len;
+        continue;
+      }
       if (t.len != rb * m.N) fatal("%s: a tensor's size disagrees with its shape", path_.c_str());
       for (int64_t r0 = 0; r0 < int64_t(m.N); r0 += per) {
         Job j;
@@ -1097,8 +1224,9 @@ void NemotronH::load(int prefill_chunk) {
         j.l2 = m.l2;
         jobs.push_back(j);
       }
-      src_bytes += t.len;
+      if (!w.stacked) src_bytes += t.len;
     }
+    if (w.stacked) src_bytes += w.parts[0]->len + w.affine_scales[0]->len + w.affine_biases[0]->len;
     for (size_t e = 0; e < w.scales.size(); ++e) {  // NVFP4 scales: the E4M3 bytes as they are, per part
       const SafetensorsIndex::Entry& t = *w.scales[e];
       if (t.len != m.s_row * m.N) fatal("%s: NVFP4 scales of the wrong size", path_.c_str());
@@ -1151,6 +1279,7 @@ const char* fmt_name(NhFmt f) {
     case NhFmt::BF16: return "BF16";
     case NhFmt::F32: return "F32";
     case NhFmt::FP8: return "FP8";
+    case NhFmt::MlxAffine: return "MLX affine";
   }
   return "?";
 }
@@ -1384,9 +1513,14 @@ MemPlan NemotronH::plan(const std::string& path, int prefill_chunk) {
     NhFmt f;
     uint32_t N = 0, K = 0;
     const size_t dot = name.rfind(".weight");
-    const SafetensorsIndex::Entry* sc =
-        dot != std::string::npos && dot + 7 == name.size() ? idx.find(name.substr(0, dot) + ".weight_scale") : nullptr;
-    const bool matrix = nh_describe(t, sc, f, N, K) && name.find("weight_scale") == std::string::npos;
+    const std::string base = dot != std::string::npos && dot + 7 == name.size() ? name.substr(0, dot) : "";
+    const SafetensorsIndex::Entry* sc = base.empty() ? nullptr : idx.find(base + ".weight_scale");
+    const SafetensorsIndex::Entry* affine_scales = base.empty() ? nullptr : idx.find(base + ".scales");
+    const SafetensorsIndex::Entry* affine_biases = base.empty() ? nullptr : idx.find(base + ".biases");
+    if (affine_scales) sc = affine_scales;
+    uint8_t bits = 0;
+    const bool matrix = nh_describe(t, sc, f, N, K, &bits, affine_biases) && name.find("weight_scale") == std::string::npos &&
+                        name.find(".scales") == std::string::npos && name.find(".biases") == std::string::npos;
     if (matrix && t.shape.size() >= 2 && !vector) {
       const NhFmt lf = to_q8 ? NhFmt::Q8 : f;
       if (fmts.find(fmt_name(lf)) == std::string::npos) fmts += std::string(fmts.empty() ? "" : " / ") + fmt_name(lf);
@@ -1405,7 +1539,7 @@ MemPlan NemotronH::plan(const std::string& path, int prefill_chunk) {
     }
     if (name.find("lm_head.") != std::string::npos && matrix) {
       size_t qb = 0, sb = 0;
-      nh_row_bytes(to_q8 ? NhFmt::Q8 : f, K, qb, sb);
+      nh_row_bytes(to_q8 ? NhFmt::Q8 : f, K, qb, sb, bits);
       m.head_row_bytes = qb + sb;
     }
   }
@@ -1681,7 +1815,8 @@ void NemotronH::enc_mv(Encoder& e, const NhMat& W, const Buffer& x, const Buffer
   }
   // F32 (Lightning's router) for 2-8 rows: one threadgroup per output row over K (verify: 0.38 ms less per cycle)
   if (R >= 2 && W.fmt == NhFmt::F32 && epi == 0 && W.K % 4 == 0 && (xs ? xs : W.K) % 4 == 0) {
-    const MvP p{W.N, W.K, xs ? xs : W.K, ys ? ys : W.N, W.gs, uint32_t(R)};
+    const MvP p{W.N, W.K, xs ? xs : W.K, ys ? ys : W.N,
+                W.fmt == NhFmt::MlxAffine ? float(W.bits) : W.gs, uint32_t(R)};
     e.use(pipe("nh_mv_f32_sk"));
     e.buf(0, W.q);
     e.buf(2, x);
@@ -1698,13 +1833,15 @@ void NemotronH::enc_mv(Encoder& e, const NhMat& W, const Buffer& x, const Buffer
   const char* fm = W.fmt == NhFmt::Q8    ? "q8"
                    : W.fmt == NhFmt::FP4 ? "fp4"
                    : W.fmt == NhFmt::IQ2 ? "iq2"
+                   : W.fmt == NhFmt::MlxAffine ? "mlx"
                    : W.fmt == NhFmt::BF16 ? "bf16"
                    : W.fmt == NhFmt::FP8 ? "fp8"
                                           : "f32";
   // BF16 for 2-8 rows on the M5 (the router in verify): nh_mv_bf16_rt, the same outputs to the bit, 2 weight rows x 2
   // activation rows per simdgroup (Bolt's router 12.2 against 46 us per layer)
   if (W.fmt == NhFmt::BF16 && R >= 2 && epi == 0 && W.K % 256 == 0 && matrix_units()) {
-    const MvP p{W.N, W.K, xs ? xs : W.K, ys ? ys : W.N, W.gs, uint32_t(R)};
+    const MvP p{W.N, W.K, xs ? xs : W.K, ys ? ys : W.N,
+                W.fmt == NhFmt::MlxAffine ? float(W.bits) : W.gs, uint32_t(R)};
     e.use(pipe("nh_mv_bf16_rt"));
     e.buf(0, W.q);
     e.buf(2, x);
@@ -1718,7 +1855,8 @@ void NemotronH::enc_mv(Encoder& e, const NhMat& W, const Buffer& x, const Buffer
   const std::string name = std::string("nh_mv_") + fm + "_r" + std::to_string(rk) +
                            (epi == 1 ? "_add" : epi == 2 ? "_relu2" : "") + (n2 ? "_n2" : "");
   const uint32_t nr = n2 ? 2 : rk <= 2 ? 4 : rk == 4 ? 2 : 1, nsg = 4;
-  const MvP p{W.N, W.K, xs ? xs : W.K, ys ? ys : W.N, W.gs, uint32_t(R)};
+  const MvP p{W.N, W.K, xs ? xs : W.K, ys ? ys : W.N,
+              W.fmt == NhFmt::MlxAffine ? float(W.bits) : W.gs, uint32_t(R)};
   e.use(pipe(name));
   e.buf(0, W.q);
   e.buf(1, W.s);
@@ -1770,8 +1908,8 @@ void NemotronH::enc_norm2(Encoder& e, const Buffer& x, const Buffer& w, const Bu
 
 void NemotronH::enc_embed(Encoder& e, const Buffer& tokens, int tok_off, int R, const Buffer& out, const Buffer* params,
                           size_t params_off) {
-  const EmbedP ep{uint32_t(cfg_.hidden), uint32_t(tok_off)};
-  e.use(pipe(embed_.fmt == NhFmt::BF16 ? "nh_embed_bf16" : "nh_embed_q8"));
+  const EmbedP ep{uint32_t(cfg_.hidden), uint32_t(tok_off), embed_.bits};
+  e.use(pipe(embed_.fmt == NhFmt::BF16 ? "nh_embed_bf16" : embed_.fmt == NhFmt::Q8 ? "nh_embed_q8" : "nh_embed_mlx"));
   e.buf(0, embed_.q);
   e.buf(1, embed_.s);
   e.buf(2, tokens);
@@ -2045,7 +2183,7 @@ void NemotronH::enc_moe(Encoder& e, const NhLayer& L, int R) {
     e.val(9, dp);
     e.dispatch(tg_u + (H + 15) / 16, 1, 1, 128);
     const MoeP mp{I, Lt, k, uint32_t(L.up_e.q_exp()), uint32_t(L.up_e.s_exp()), uint32_t(L.down_e.q_exp()),
-                  uint32_t(L.down_e.s_exp()), I};
+                  uint32_t(L.down_e.s_exp()), I, L.up_e.bits, L.down_e.bits};
     e.use(pipe(x2_ ? "nh_x2_moe_dn3" : "nh_moe2_dn_iq2"));
     e.buf(0, L.down_e.q);
     e.buf(1, L.down_e.s);
@@ -2108,7 +2246,7 @@ void NemotronH::enc_moe(Encoder& e, const NhLayer& L, int R) {
     e.val(11, L.down_s.gs);
     e.dispatch(tg_u + (H + 31) / 32, 1, 1, 256);
     const MoeP mp{I, Lt, k, uint32_t(L.up_e.q_exp()), uint32_t(L.up_e.s_exp()), uint32_t(L.down_e.q_exp()),
-                  uint32_t(L.down_e.s_exp()), I};
+                  uint32_t(L.down_e.s_exp()), I, L.up_e.bits, L.down_e.bits};
     e.use(pipe("nh_x4_moe_dn_sum"));
     e.buf(0, L.down_e.q);
     e.buf(1, L.down_e.s);
@@ -2169,7 +2307,7 @@ void NemotronH::enc_moe(Encoder& e, const NhLayer& L, int R) {
     e.val(11, L.down_s.gs);
     e.dispatch(tg_u + (H + 15) / 16, 1, 1, 128);
     const MoeP mp{I, H, k, uint32_t(L.up_e.q_exp()), uint32_t(L.up_e.s_exp()), uint32_t(L.down_e.q_exp()),
-                  uint32_t(L.down_e.s_exp()), I};
+                  uint32_t(L.down_e.s_exp()), I, L.up_e.bits, L.down_e.bits};
     e.use(pipe(L.down_e.l2 ? "nh_x4_moe_dn_l2" : "nh_x4_moe_dn"));
     e.buf(0, L.down_e.q);
     e.buf(1, L.down_e.s);
@@ -2290,14 +2428,23 @@ void NemotronH::enc_moe(Encoder& e, const NhLayer& L, int R) {
     if (gm) enc_gemm(e, L.lat_down, xnh_, lat_, R, 0);
     else enc_mv(e, L.lat_down, xn_, lat_, R, 0);
   }
-  const MoeP mp{uint32_t(L.I), uint32_t(cfg_.latent), k, uint32_t(L.up_e.q_exp()), uint32_t(L.up_e.s_exp()),
-                uint32_t(L.down_e.q_exp()), uint32_t(L.down_e.s_exp()), uint32_t(cfg_.max_I)};
+    const MoeP mp{uint32_t(L.I), uint32_t(cfg_.latent), k, uint32_t(L.up_e.q_exp()), uint32_t(L.up_e.s_exp()),
+                  uint32_t(L.down_e.q_exp()), uint32_t(L.down_e.s_exp()), uint32_t(cfg_.max_I), L.up_e.bits, L.down_e.bits};
   // the down projection per (pair, 16 rows) into weighted partials, summed per row (nh_moe2_*)
   const uint32_t npairs = uint32_t(R) * k, nrows = uint32_t(R);
   {
     const bool fp4 = L.up_e.fmt == NhFmt::FP4;
+    const bool mlx = L.up_e.fmt == NhFmt::MlxAffine;
     const bool x2 = x2e;
-    if (fp4) {
+    if (mlx) {
+      e.use(pipe("nh_moe2_up_mlx"));
+      e.buf(0, L.up_e.q); e.buf(1, L.up_e.s); e.buf(2, lin); e.buf(3, h_); e.buf(4, eid_); e.val(5, mp); e.buf(7, live());
+      e.dispatch((uint32_t(L.I) + 15) / 16, npairs, 1, 128);
+      if (grouped) e.group_begin();
+      e.use(pipe("nh_moe2_dn_mlx"));
+      e.buf(0, L.down_e.q); e.buf(1, L.down_e.s); e.buf(2, h_); e.buf(3, part_); e.buf(4, eid_); e.buf(5, ew_); e.val(6, mp); e.buf(8, live());
+      e.dispatch((uint32_t(cfg_.latent) + 15) / 16, npairs, 1, 128);
+    } else if (fp4) {
       // NVFP4 experts: per (row, expert) pair, each expert's tensor scale applied before relu^2 (nh_x4_moe_*)
       // (nh_x4_moe_dn_sum's counters assume 8 simdgroups: the latent path keeps them)
       const uint32_t thr = lat ? 256u : moe_thr_, rows_tg = thr / 8;
@@ -3093,11 +3240,11 @@ void NemotronH::enc_gemm(Encoder& e, const NhMat& W, const Buffer& xh, const Buf
   }
   // up to 8 rows (verify, the drafter's block): the 8-row MMA kernels (weights decoded into registers; NVFP4 in
   // layout L0)
-  if (M <= 8 && v8_ && W.fmt != NhFmt::FP8 && W.fmt != NhFmt::BF16 && !W.l2) {
+  if (M <= 8 && v8_ && W.fmt != NhFmt::FP8 && W.fmt != NhFmt::BF16 && W.fmt != NhFmt::MlxAffine && !W.l2) {
     // split-K: 4 simdgroups share 8 NB rows and split K (measured 6-35% over a block of rows per simdgroup); 32 rows
     // (NB 4) for 4k-32k outputs (FP4 in_proj 0.263 vs 0.315 ms, out_proj 0.139 vs 0.153, IQ2 shared expert 0.105 vs
     // 0.114, Q8 4096-row 0.077 vs 0.085), 16 for the 1024-row latent and the 131k-row head
-    const char* fm = W.fmt == NhFmt::Q8 ? "q8" : W.fmt == NhFmt::FP4 ? "fp4" : "iq2";
+    const char* fm = W.fmt == NhFmt::Q8 ? "q8" : W.fmt == NhFmt::FP4 ? "fp4" : W.fmt == NhFmt::MlxAffine ? "mlx" : "iq2";
     const uint32_t nb = W.N >= 4096 && W.N <= 32768 ? 4 : 2, rows_tg = 8 * nb;
     const V8P p{W.N, W.K, x_ld ? x_ld : W.K, y_ld ? y_ld : W.N, uint32_t(M), W.gs, uint32_t(epi)};
     e.use(pipe(std::string("nh_v8_") + fm + "_s" + std::to_string(nb)));
@@ -3119,11 +3266,13 @@ void NemotronH::enc_gemm(Encoder& e, const NhMat& W, const Buffer& xh, const Buf
   std::string name = std::string(W.fmt == NhFmt::Q8    ? "nh_gemm_q8"
                                        : W.fmt == NhFmt::FP4 ? (W.l2 ? "nh_gemm_fp4l2" : "nh_gemm_fp4")
                                        : W.fmt == NhFmt::FP8 ? "nh_gemm_fp8"
+                                       : W.fmt == NhFmt::MlxAffine ? "nh_gemm_mlx"
                                        : W.fmt == NhFmt::BF16 ? "nh_gemm_bf16w"
                                                               : "nh_gemm_iq2") +
                            "_m" + std::to_string(bm);
   if (tg) name.insert(8, "t_");  // nh_gemm_t_<fmt>_m64
-  const GemmP p{uint32_t(M), W.N, W.K, x_ld ? x_ld : W.K, y_ld ? y_ld : W.N, W.gs, uint32_t(epi), 0, 0, 1};
+  const GemmP p{uint32_t(M), W.N, W.K, x_ld ? x_ld : W.K, y_ld ? y_ld : W.N,
+                W.fmt == NhFmt::MlxAffine ? float(W.bits) : W.gs, uint32_t(epi), 0, 0, 1};
   e.use(pipe(name));
   e.buf(0, xh);
   e.buf(1, W.q);
@@ -3315,12 +3464,14 @@ void NemotronH::enc_prefill_gemm(Encoder& e, Seq& s, int pos0, int T) {
       if (ffn_ane) ane_->ffn_launch(e, i, pxh_, T);
       const uint32_t max_tiles = P / bm + uint32_t(L.E) + 1;
       {
-        const GemmP gp{P, uint32_t(L.I), uint32_t(cfg_.latent), uint32_t(cfg_.latent), uint32_t(L.I), 1.0f, 2,
-                       uint32_t(L.up_e.q_exp()), uint32_t(L.up_e.s_exp()), k};
         const bool fp4 = L.up_e.fmt == NhFmt::FP4;
+        const bool mlx = L.up_e.fmt == NhFmt::MlxAffine;
+        const GemmP gp{P, uint32_t(L.I), uint32_t(cfg_.latent), uint32_t(cfg_.latent), uint32_t(L.I), mlx ? float(L.up_e.bits) : 1.0f, 2,
+                       uint32_t(L.up_e.q_exp()), uint32_t(L.up_e.s_exp()), k};
         // (nh_x4_moe_* need K % 128: Lightning's down projection, K 1856, stays on nh_gemm_fp4_moe_dn)
         const bool x4m = fp4 && x4_ && L.up_e.K % 128 == 0;
-        e.use(pipe(tge   ? (L.up_e.l2 ? "nh_gemm_t_fp4l2_moe_up" : "nh_gemm_t_fp4_moe_up") + ms
+        e.use(pipe(mlx ? "nh_gemm_mlx_moe_up_" + std::string("m") + std::to_string(bm)
+                   : tge   ? (L.up_e.l2 ? "nh_gemm_t_fp4l2_moe_up" : "nh_gemm_t_fp4_moe_up") + ms
                    : x4m ? "nh_x4_moe_up" + ms + (L.up_e.l2 ? "_l2" : "")
                          : (fp4 ? (L.up_e.l2 ? "nh_gemm_fp4l2_moe_up" : "nh_gemm_fp4_moe_up") : "nh_gemm_iq2_moe_up") + ms));
         e.buf(0, lat ? plat_ : pxh_);
@@ -3336,14 +3487,16 @@ void NemotronH::enc_prefill_gemm(Encoder& e, Seq& s, int pos0, int T) {
         e.dispatch((uint32_t(L.I) + 63) / 64, max_tiles, 1, 128);
       }
       {
-        const GemmP gp{P, uint32_t(cfg_.latent), uint32_t(L.I), uint32_t(L.I), uint32_t(cfg_.latent), 1.0f, 0,
-                       uint32_t(L.down_e.q_exp()), uint32_t(L.down_e.s_exp()), k};
         const bool fp4 = L.down_e.fmt == NhFmt::FP4;
+        const bool mlx = L.down_e.fmt == NhFmt::MlxAffine;
+        const GemmP gp{P, uint32_t(cfg_.latent), uint32_t(L.I), uint32_t(L.I), uint32_t(cfg_.latent), mlx ? float(L.down_e.bits) : 1.0f, 0,
+                       uint32_t(L.down_e.q_exp()), uint32_t(L.down_e.s_exp()), k};
         const bool x4m = fp4 && x4_ && L.down_e.K % 128 == 0;
         // (64-row tiles on the matrix units: 128 columns per threadgroup, 2048 rows 3.54-3.66 against 3.94-3.97 ms
         // with 64, tools/nh_pf_bench; the up projection's 64 columns are faster there, 3.09 against 3.57-3.63)
         const bool n128 = tge && bm == 64;
-        e.use(pipe(tge   ? (L.down_e.l2 ? "nh_gemm_t_fp4l2_moe_dn" : "nh_gemm_t_fp4_moe_dn") + ms + (n128 ? "n128" : "")
+        e.use(pipe(mlx ? "nh_gemm_mlx_moe_dn_" + std::string("m") + std::to_string(bm)
+                   : tge   ? (L.down_e.l2 ? "nh_gemm_t_fp4l2_moe_dn" : "nh_gemm_t_fp4_moe_dn") + ms + (n128 ? "n128" : "")
                    : x4m ? "nh_x4_moe_dn" + ms + (L.down_e.l2 ? "_l2" : "")
                          : (fp4 ? (L.down_e.l2 ? "nh_gemm_fp4l2_moe_dn" : "nh_gemm_fp4_moe_dn") : "nh_gemm_iq2_moe_dn") + ms));
         e.buf(0, ph_);
