@@ -4,7 +4,7 @@
 // ---- embedding (Q8 table) ----
 // out[r, :] = embedding row of tokens[tok_off + r]. grid: R threadgroups x 256 threads.
 struct NhEmbedParams {
-  uint D, tok_off;
+  uint D, tok_off, bits;
 };
 [[kernel]] void nh_embed_q8(const device char* q [[buffer(0)]], const device half* s [[buffer(1)]],
                             const device int* tokens [[buffer(2)]], device float* out [[buffer(3)]],
@@ -20,6 +20,19 @@ struct NhEmbedParams {
                               uint ntg [[threads_per_threadgroup]]) {
   const size_t id = size_t(tokens[p.tok_off + r]);
   for (uint k = tid; k < p.D; k += ntg) out[size_t(r) * p.D + k] = as_type<float>(uint(w[id * p.D + k]) << 16);
+}
+
+[[kernel]] void nh_embed_mlx(const device uint32_t* q [[buffer(0)]], const device bfloat* params [[buffer(1)]],
+                             const device int* tokens [[buffer(2)]], device float* out [[buffer(3)]],
+                             constant NhEmbedParams& p [[buffer(4)]], uint r [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]], uint ntg [[threads_per_threadgroup]]) {
+  const size_t row = size_t(tokens[p.tok_off + r]);
+  const device uint32_t* codes = q + row * (size_t(p.D) * p.bits / 32);
+  const device bfloat* rb = params + row * (p.D / 64) * 2;
+  for (uint k = tid; k < p.D; k += ntg) {
+    const device bfloat* sb = rb + (k / 64) * 2;
+    out[size_t(r) * p.D + k] = float(nh_mlx_affine_code(codes, k, p.bits)) * float(sb[0]) + float(sb[1]);
+  }
 }
 
 // ---- RMSNorm: y = x / sqrt(mean(x^2) + eps) * w. grid: R threadgroups x 1024 threads ----
