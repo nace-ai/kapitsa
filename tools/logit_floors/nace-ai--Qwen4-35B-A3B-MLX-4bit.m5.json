@@ -1,0 +1,83 @@
+{
+  "model": "nace-ai--Qwen4-35B-A3B-MLX-4bit",
+  "measured": {
+    "build": "0.2.45 (8c931921)",
+    "mac": "Mac Studio (2026), M5 Ultra (64-core GPU), 96 GB",
+    "macos": "27.2.1",
+    "date": "2026-12-09T11:44:38Z",
+    "records": 192,
+    "source": "bench/corpus.txt",
+    "env": {},
+    "command": "tools/logit_floor.py ~/llb-floor/public2.yzuUzh/public/nace-ai--Qwen4-35B-A3B-MLX-4bit --also NI_QMT=0 --reorder",
+    "also": ["NI_QMT=0"]
+  },
+  "reference_path": "verify",
+  "sources": {
+    "repeat": {"paths": {"prefill": {"records": 8, "bitwise": 8, "top1": 1.0, "flips": 0, "kl_mean": 0.0, "kl_median": 0.0, "kl_p99": 0.0, "kl_max": 0.0, "margin_change_max": 0.0, "tie_margin": 0.0, "nll_change_mean": 0.0, "max_abs_diff": 0.0}, "step": {"records": 192, "bitwise": 192, "top1": 1.0, "flips": 0, "kl_mean": 0.0, "kl_median": 0.0, "kl_p99": 0.0, "kl_max": 0.0, "margin_change_max": 0.0, "tie_margin": 0.0, "nll_change_mean": 0.0, "max_abs_diff": 0.0}, "verify": {"records": 192, "bitwise": 192, "top1": 1.0, "flips": 0, "kl_mean": 0.0, "kl_median": 0.0, "kl_p99": 0.0, "kl_max": 0.0, "margin_change_max": 0.0, "tie_margin": 0.0, "nll_change_mean": 0.0, "max_abs_diff": 0.0}}, "what": "the same build and command run twice", "in_floor": true, "decode": true},
+    "chunk": {"records": 192, "bitwise": 120, "top1": 0.984375, "flips": 3, "kl_mean": 0.0028922623543694375, "kl_median": 0.0, "kl_p99": 0.05110196521456682, "kl_max": 0.1569493273043247, "margin_change_max": 1.23455810546875, "tie_margin": 0.9502811431884766, "nll_change_mean": -0.0020878315188773548, "max_abs_diff": 3.528011202812195, "largest_flip_margin": 0.9502811431884766, "what": "prefill chunks of 512 rows against 2048", "in_floor": true, "decode": false},
+    "step": {"records": 192, "bitwise": 0, "top1": 1.0, "flips": 0, "kl_mean": 6.938760948896657e-11, "kl_median": 3.9654755793764546e-13, "kl_p99": 8.51942779952689e-10, "kl_max": 6.02602298195131e-09, "margin_change_max": 0.00026702880859375, "tie_margin": 0.0, "nll_change_mean": -8.404450456856496e-07, "max_abs_diff": 0.0008609294891357422, "what": "plain decoding (--spec 0) against the verify (8 rows; Flash-Next: its MTP cycle's 3)", "in_floor": true, "decode": true},
+    "repeat NI_QMT=0": {"paths": {"prefill": {"records": 8, "bitwise": 8, "top1": 1.0, "flips": 0, "kl_mean": 0.0, "kl_median": 0.0, "kl_p99": 0.0, "kl_max": 0.0, "margin_change_max": 0.0, "tie_margin": 0.0, "nll_change_mean": 0.0, "max_abs_diff": 0.0}, "step": {"records": 192, "bitwise": 192, "top1": 1.0, "flips": 0, "kl_mean": 0.0, "kl_median": 0.0, "kl_p99": 0.0, "kl_max": 0.0, "margin_change_max": 0.0, "tie_margin": 0.0, "nll_change_mean": 0.0, "max_abs_diff": 0.0}, "verify": {"records": 192, "bitwise": 192, "top1": 1.0, "flips": 0, "kl_mean": 0.0, "kl_median": 0.0, "kl_p99": 0.0, "kl_max": 0.0, "margin_change_max": 0.0, "tie_margin": 0.0, "nll_change_mean": 0.0, "max_abs_diff": 0.0}}, "what": "the same build and command run twice, with NI_QMT=0", "in_floor": true, "decode": true},
+    "chunk NI_QMT=0": {"records": 192, "bitwise": 192, "top1": 1.0, "flips": 0, "kl_mean": 0.0, "kl_median": 0.0, "kl_p99": 0.0, "kl_max": 0.0, "margin_change_max": 0.0, "tie_margin": 0.0, "nll_change_mean": 0.0, "max_abs_diff": 0.0, "what": "prefill chunks of 512 rows against 2048, with NI_QMT=0", "in_floor": true, "decode": false},
+    "step NI_QMT=0": {"records": 192, "bitwise": 0, "top1": 1.0, "flips": 0, "kl_mean": 1.2855057116943736e-10, "kl_median": 2.782515562840397e-13, "kl_p99": 2.0470541594149656e-09, "kl_max": 7.533543674591438e-09, "margin_change_max": 0.000335693359375, "tie_margin": 0.0, "nll_change_mean": 1.4903268157537964e-08, "max_abs_diff": 0.0015025138854980469, "what": "plain decoding (--spec 0) against the verify (8 rows; Flash-Next: its MTP cycle's 3), with NI_QMT=0", "in_floor": true, "decode": true}
+  },
+  "floor": {
+    "flips": 3,
+    "kl_mean": 0.0028922623543694375,
+    "kl_p99": 0.05110196521456682,
+    "kl_max": 0.1569493273043247,
+    "margin_change_max": 1.23455810546875,
+    "tie_margin": 0.9502811431884766,
+    "records": 192,
+    "top1": 0.984375,
+    "set_by": {"flips": "chunk", "kl_mean": "chunk", "kl_p99": "chunk", "kl_max": "chunk", "margin_change_max": "chunk", "tie_margin": "chunk"}
+  },
+  "gate": {
+    "min_top1": 0.96875,
+    "max_mean_kl": 0.00579,
+    "max_p99_kl": 0.103,
+    "near_tie": 0.951,
+    "max_far_flips": 0
+  },
+  "decode_floor": {
+    "flips": 0,
+    "kl_mean": 1.2855057116943736e-10,
+    "kl_p99": 2.0470541594149656e-09,
+    "kl_max": 7.533543674591438e-09,
+    "margin_change_max": 0.000335693359375,
+    "tie_margin": 0.0,
+    "records": 192,
+    "top1": 1.0,
+    "set_by": {"kl_mean": "step NI_QMT=0", "kl_p99": "step NI_QMT=0", "kl_max": "step NI_QMT=0", "margin_change_max": "step NI_QMT=0"}
+  },
+  "decode_gate": {
+    "min_top1": 0.989583,
+    "max_mean_kl": 2.58e-10,
+    "max_p99_kl": 4.1e-09,
+    "near_tie": 0.0,
+    "max_far_flips": 0
+  },
+  "reorder_sources": {
+    "NI_QMT=0": {"what": "the default against NI_QMT=0", "paths": {"prefill": {"records": 8, "bitwise": 0, "top1": 1.0, "flips": 0, "kl_mean": 0.0015640398142773256, "kl_median": 1.460211732576074e-05, "kl_p99": 0.009595313548788661, "kl_max": 0.010171533285839534, "margin_change_max": 0.4113006591796875, "tie_margin": 0.0, "nll_change_mean": 0.01848106247671695, "max_abs_diff": 2.6050126552581787}, "step": {"records": 192, "bitwise": 0, "top1": 0.9947916666666666, "flips": 1, "kl_mean": 0.004641452757193632, "kl_median": 1.08881424852396e-05, "kl_p99": 0.08216658865127559, "kl_max": 0.22576764078904063, "margin_change_max": 1.3813285827636719, "tie_margin": 0.9502677917480469, "nll_change_mean": 0.005190843522593262, "max_abs_diff": 3.623119354248047, "largest_flip_margin": 0.9502677917480469}, "verify": {"records": 192, "bitwise": 0, "top1": 0.9947916666666666, "flips": 1, "kl_mean": 0.004640932281655468, "kl_median": 1.0899202845488421e-05, "kl_p99": 0.08216356615290966, "kl_max": 0.2257682854208005, "margin_change_max": 1.3813323974609375, "tie_margin": 0.9502811431884766, "nll_change_mean": 0.0051899881742794194, "max_abs_diff": 3.6231184005737305, "largest_flip_margin": 0.9502811431884766}}},
+    "NI_QMT=0 NI_MATH_SAFE=1": {"what": "the default against NI_QMT=0, both with NI_MATH_SAFE=1 (no fast math)", "paths": {"prefill": {"records": 8, "bitwise": 0, "top1": 1.0, "flips": 0, "kl_mean": 0.0016812573486778067, "kl_median": 1.8578957490034234e-05, "kl_p99": 0.011715003136617398, "kl_max": 0.01253644660831997, "margin_change_max": 0.2504596710205078, "tie_margin": 0.0, "nll_change_mean": 0.021695387953475528, "max_abs_diff": 1.4066953659057617}, "step": {"records": 192, "bitwise": 0, "top1": 0.9947916666666666, "flips": 1, "kl_mean": 0.0035023925167052277, "kl_median": 7.842879011013277e-06, "kl_p99": 0.05985984592161082, "kl_max": 0.11311970143979574, "margin_change_max": 3.822721481323242, "tie_margin": 1.9742069244384766, "nll_change_mean": 0.007475370793353535, "max_abs_diff": 5.000230491161346, "largest_flip_margin": 0.23721694946289062}, "verify": {"records": 192, "bitwise": 0, "top1": 0.9947916666666666, "flips": 1, "kl_mean": 0.00350187603056977, "kl_median": 7.842997074886989e-06, "kl_p99": 0.05985639772001844, "kl_max": 0.11311657644849953, "margin_change_max": 3.822662353515625, "tie_margin": 1.9742259979248047, "nll_change_mean": 0.0074751744188613425, "max_abs_diff": 5.000249624252319, "largest_flip_margin": 0.2372112274169922}}}
+  },
+  "reorder_floor": {
+    "flips": 1,
+    "kl_mean": 0.004641452757193632,
+    "kl_p99": 0.08216658865127559,
+    "kl_max": 0.2257682854208005,
+    "margin_change_max": 3.822721481323242,
+    "tie_margin": 1.9742259979248047,
+    "records": 192,
+    "kl_median": 1.0899202845488421e-05,
+    "top1": 0.9947916666666666
+  },
+  "reorder_gate": {
+    "min_top1": 0.989583,
+    "max_mean_kl": 0.00929,
+    "max_p99_kl": 0.165,
+    "near_tie": 1.98,
+    "max_far_flips": 0,
+    "max_median_kl": 2.18e-05,
+    "max_nll_change": 0.0434
+  }
+}
