@@ -3,6 +3,7 @@
 #include "model/sampler.h"
 #include "util/load_threads.h"
 #include "model/qwen35.h"
+#include "model/qwen_quant.h"
 #include "ane/proj_split.h"
 #include "engine/device_profile.h"
 #include "model/affine_pack.h"
@@ -796,17 +797,7 @@ static uint32_t iq_mode(const std::string& full, const std::string& name) {
 }
 
 void Qwen35::quant_of(const std::string& full, const std::string& name, int& bits, int& gs, std::string& mode) const {
-  bits = quant_cfg_.value("bits", 4);
-  gs = quant_cfg_.value("group_size", 64);
-  mode = quant_cfg_.value("mode", std::string("affine"));
-  // per-module overrides are keyed by the module path without ".weight"
-  for (auto key : {full, name}) {
-    if (quant_cfg_.contains(key) && quant_cfg_[key].is_object()) {
-      bits = quant_cfg_[key].value("bits", bits);
-      gs = quant_cfg_[key].value("group_size", gs);
-      mode = quant_cfg_[key].value("mode", mode);
-    }
-  }
+  qwen_quant_of(quant_cfg_, full, name, bits, gs, mode);
 }
 
 QLinear Qwen35::qlin(const std::string& name, bool required, bool q20_ok, const WeightStore* from) {
@@ -1543,7 +1534,7 @@ std::unique_ptr<Seq> Qwen35::new_seq(int limit, int initial) {
   Gpu& g = Gpu::get();
   auto s = std::make_unique<Seq>();
   s->limit = limit;
-  s->tok = g.alloc(size_t(limit + 8) * 4, "tokens");
+  s->tok = g.alloc(token_bytes(limit), "tokens");
   const int C = 2 * cfg_.lin_hk * cfg_.lin_dk + cfg_.lin_hv * cfg_.lin_dv;
   size_t bytes = 0;
   for (int i = 0; i < cfg_.layers; ++i) {
@@ -3136,6 +3127,7 @@ bool Qwen35::enc_moe_prefill_small(Encoder& e, const Layer& L, int T, const Buff
   enc_proj(e, {{&L.router, rlog_, false}, {&L.shared_gate, slog_, false}}, xh_, T);
   kp::Topk tp{uint32_t(E), uint32_t(k), cfg_.norm_topk ? 1u : 0u};
   enc_topk_rows(e, tp.E, tp.k, tp.norm != 0, T);
+  fetch_stacked(e, L, ridx_, T, /*prefill=*/true);
   kp::Bucket2 bp{uint32_t(P), uint32_t(k), uint32_t(E), uint32_t(bm), uint32_t(S)};
   e.use(pipe(moe_bucket_name()));
   e.buf(0, ridx_); e.buf(1, spair_); e.buf(2, stok_); e.buf(3, tiles_); e.buf(4, ntiles_);
@@ -3437,6 +3429,7 @@ void Qwen35::enc_moe_prefill(Encoder& e, const Layer& L, int T, const Buffer& xb
   enc_proj(e, {{&L.router, rlog_, false}, {&L.shared_gate, slog_, false}}, xh_, T);
   kp::Topk tp{uint32_t(cfg_.experts), uint32_t(k), cfg_.norm_topk ? 1u : 0u};
   enc_topk_rows(e, tp.E, tp.k, tp.norm != 0, T);
+  fetch_stacked(e, L, ridx_, T, /*prefill=*/true);
   const int per_expert = P / cfg_.experts;
   // 16-row tiles measured fastest for expert GEMMs at every chunk size (32-row tiles hit a
   // 2-3 TFLOP/s pathology on M4 Pro; 64-row tiles waste more rows in partial tiles).
@@ -3536,6 +3529,7 @@ bool Qwen35::enc_moe_prefill_fused(Encoder& e, const Layer& L, int T, const Buff
   enc_proj(e, {{&L.router, rlog_, false}, {&L.shared_gate, slog_, false}}, xh_, T);
   kp::Topk tp{uint32_t(E), uint32_t(k), cfg_.norm_topk ? 1u : 0u};
   enc_topk_rows(e, tp.E, tp.k, tp.norm != 0, T);
+  fetch_stacked(e, L, ridx_, T, /*prefill=*/true);
   kp::Bucket2 bp{uint32_t(P), uint32_t(k), uint32_t(E), uint32_t(bm), uint32_t(S)};
   e.use(pipe(moe_bucket_name()));
   e.buf(0, ridx_); e.buf(1, spair_); e.buf(2, stok_); e.buf(3, tiles_); e.buf(4, ntiles_);

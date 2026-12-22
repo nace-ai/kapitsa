@@ -190,7 +190,8 @@ keep Qwen's head (community oQ `-mtp` packs; quantized as their `config.json` sa
 the trunk's). The official Hugging Face checkpoints of the dense models run as well. A Qwen3.8-Flash-Next
 (`qwen4_exp`) folder also needs its n-gram table: `ple.safetensors`, a GGUF's in `ple.gguf` (read when present; see
 the Q2_0 folders below), or an EXL3 pack's `ngram_table.bin` (read when there is no `ple.safetensors`). Qwen4-35B-A3B
-(`qwen4_moe`) runs on the same path, with the same n-gram table. A Qwen 4 model
+(`qwen4_moe`) runs on the same path, with the same n-gram table. Both can
+[stream 4-bit routed experts from the SSD](#streaming-4-bit-qwen-experts). A Qwen 4 model
 (any other `qwen4*` model_type, or a `qwen4_exp` or `qwen4_moe` config with settings that path does not run: more than
 4,096 hidden, more than 512 experts or 16 per token, several n-gram layers or n-grams past 8, no sparse-attention
 indexer and the like) is refused with each difference, by `pull` before any weights and by `serve` before loading
@@ -948,8 +949,8 @@ server to this Mac as before: it listens on `127.0.0.1`, is not visible and send
 
 A Mac that would not hold the model it is asked for whole sends its requests to a Mac on the network that does, as if
 that Mac were its own server. Whole means in memory: the engine's plan of the model fits this Mac's GPU memory budget
-(the check `kapitsa serve` makes before a download) and no routed experts would stream from the SSD (a
-Qwen3.8-Flash-Next Q2_0 pack whose experts do not all fit). Such a Mac looks for 1.5 s for a server that runs the same
+(the check `kapitsa serve` makes before a download) and no routed experts would stream from the SSD. If the model
+would exceed the budget or stream experts, the Mac looks for 1.5 s for a server that runs the same
 model whole and answers: the same variant first, else the most precise one, then the shortest round trip, then the
 fastest. If there is one, nothing downloads or loads here. Every request under `/v1` (Chat Completions, Messages,
 count_tokens, Responses, the model list) is forwarded with its headers, the API key included, and the reply relayed as
@@ -1151,11 +1152,35 @@ the working set at about 2/3 to 78% of the RAM, depending on its version, hence 
 | 48 GB | 33.0-38.6 GB | yes (770K-922K) | yes (685K-837K) | yes (184K-265K) | yes (475K-724K) |
 
 On a 48 GB Mac the 35B also fits in 6-bit with a full conversation and its draft model, in 8-bit only with shorter ones.
-Flash-Next's `4bit` needs a 128 GB Mac: on 48 and 64 GB its weights alone exceed the budget, and on 96 GB (about 72 GB)
+Keeping Flash-Next's `4bit` resident takes a 128 GB Mac. On 48 and 64 GB its weights alone exceed the budget, and on 96 GB (about 72 GB)
 its fixed part with an 8K cache (74.7 GB) does not fit. `flash-next` takes `64gb` there: 36.7 GB of weights, which on
 a 64 GB Mac (a 44.0-51.5 GB budget) leave room for 134K-371K tokens of KV cache in all. On a 48 GB Mac it needs 37.9 GB
 with an 8K conversation: it is refused at the smaller budget and starts at the larger (38.6 GB) with about 12K tokens of
 KV cache. For Bolt and the other variants, run `kapitsa doctor`.
+
+### Streaming 4-bit Qwen experts
+
+On one Mac, `kapitsa serve` keeps the weights resident when they fit at startup. If they do not fit, it can read
+the routed experts directly from the original safetensors files. This works for Qwen 4 and Flash-Next with stacked
+MLX affine 4-bit experts, group size 64, U32 weights and BF16 scales and biases in every trunk layer. The shared
+experts and the MTP head stay in memory. The `flash-next` shortcut still prefers a variant that fits resident.
+To stream the larger pack, name `flash-next:4bit` explicitly.
+
+```sh
+kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit
+NI_EXPERT_STORE=8 kapitsa serve --model nace-ai/Qwen4-35B-A3B-MLX-4bit
+```
+
+The second command pins the expert cache to 8 GB, rounded down to whole experts. The rest of the model, buffers
+and conversation state also count toward `--mem-budget`. Automatic sizing leaves 512 MiB in reserve
+(`expert_store_reserve_bytes` in `doctor --json`). The cache needs at least three layers of experts
+(1.36 GB on this 35B pack). One more layer (432 MiB) holds the experts selected for the current computation.
+Smaller caches can cause more SSD reads and slower replies. Use `kapitsa doctor --model MODEL` to see the
+planned store and check the `expert store` line at load for the actual size. `NI_EXPERT_STORE=off`, `0`, `all`
+or a pin large enough for every expert keeps all the affine weights resident. `--disk-cache` controls saved
+conversation prefixes separately.
+
+### Streaming Q2_0 Flash-Next experts
 
 A Flash-Next folder whose routed experts are in Q2_0 (2.25 bits a weight; `tools/qwen4_exp_q20.py` builds one from
 ISTA-DASLab's GSQ-RCO GGUF and Nace AI's 4-bit pack: 38.3 GB of model files, plus the 32 GB n-gram table; it refuses

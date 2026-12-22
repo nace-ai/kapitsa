@@ -693,6 +693,63 @@ void case_nine(const Pack& p, const char* what = "nine planes") {
          (unsigned long long)s.evictions, s.bytes / 1e6);
 }
 
+// One layer's stacked view is shared by every turn. Include a hit after another layer overwrote the
+// same indices and enough misses to cross the arena's buffer boundary and evict earlier slots.
+void case_stacked(const Pack& p) {
+  const uint32_t E = p.E, L = uint32_t(p.layers.size()), nslots = 3 * E;
+  Arena a(p.planes, nslots, L, E);
+  Event ev;
+  std::vector<uint8_t> scratch(size_t(E) * p.planes.bytes, 0xA5), expected = scratch;
+  ExpertCache::Options o;
+  o.fill = false;
+  o.stacked = scratch;
+  ExpertCache c(p.files, p.layers, E, p.planes, nslots, a.m, ev.sync(), o);
+  uint64_t value = 0;
+  auto turn = [&](uint32_t l, const std::vector<uint32_t>& ids) {
+    ExpertCache::Req r;
+    r.layer = int(l);
+    r.ids = ids.data();
+    r.n = uint32_t(ids.size());
+    r.ready = ++value;
+    r.go = ++value;
+    c.post(r);
+    ev.v.store(r.ready, std::memory_order_release);
+    while (ev.v.load(std::memory_order_acquire) < r.go) std::this_thread::yield();
+    for (uint32_t e : ids)
+      for (uint32_t j = 0; j < p.planes.n; ++j) {
+        const size_t off = size_t(E) * p.planes.at[j] + size_t(e) * p.planes.len[j];
+        for (uint32_t i = 0; i < p.planes.len[j]; ++i) expected[off + i] = byte_of(l, j, e, i);
+      }
+    CHECK(scratch == expected, "stacked layer %u: wrong bytes or a write outside the routed planes", l);
+  };
+  turn(0, {0, E - 1, 0});
+  turn(1, {0, E - 1});
+  turn(0, {0, 0});
+  CHECK(c.stats().hits == 1 && c.stats().misses == 4, "stacked: duplicate ids or cache hit counted incorrectly");
+  std::vector<uint32_t> all(E);
+  std::iota(all.begin(), all.end(), 0u);
+  for (uint32_t l = 0; l < L; ++l) turn(l, all);
+  const auto s = c.stats();
+  CHECK(s.evictions > 0, "stacked: no eviction");
+  auto rejected = [&](uint32_t slots, std::span<uint8_t> bytes) {
+    FatalRecovery recover;
+    Arena b(p.planes, slots, L, E);
+    Event e;
+    ExpertCache::Options bad;
+    bad.stacked = bytes;
+    try {
+      ExpertCache cache(p.files, p.layers, E, p.planes, slots, b.m, e.sync(), bad);
+    } catch (const FatalError& ex) {
+      return std::string(ex.what()).find("stacked") != std::string::npos;
+    }
+    return false;
+  };
+  CHECK(rejected(nslots, o.stacked.first(scratch.size() - 1)), "stacked: short span accepted");
+  CHECK(rejected(L * E, scratch), "stacked: complete cache accepted span");
+  printf("stacked planes: %llu hits, %llu misses, %llu evictions, two guard cases\n",
+         (unsigned long long)s.hits, (unsigned long long)s.misses, (unsigned long long)s.evictions);
+}
+
 // Layouts the constructor refuses, each with its own message: planes that overlap in the slot (the store's or a
 // layer's), a plane empty or past the slot, a store of 0 or more than kMaxPlanes planes, a layer whose plane count or
 // slot size differs from the store's, and a layer whose sources do not match its planes. p: a pack of nine planes.
@@ -2441,6 +2498,7 @@ int main(int argc, char** argv) {
         const char* const names[2] = {"c.safetensors", "d.safetensors"};
         const Pack p9 = make_pack(dir, 5, 64, &nine, names);
         case_nine(p9);
+        case_stacked(p9);
         case_layout_rejected(p9);
         for (const std::string& f : p9.files) unlink(f.c_str());
         // a mixed pack: 4-bit group 64, 3-bit group 64, 3-bit group 128 with a 4-bit group 32 down, 3-bit group 32
