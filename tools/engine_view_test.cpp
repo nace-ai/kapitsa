@@ -199,7 +199,7 @@ int main() {
            httplib::Headers{{"Content-Length", "1000000"}}}) {
     for (const char* path : {"/engine", "/engine/status"}) {
       httplib::Headers with = h;
-      with.insert(run_key.begin(), run_key.end());
+      for (const auto& kv : run_key) with.emplace(kv.first, kv.second);
       r = cl.Get(path, with);
       CHECK(r && r->status == 403 && error_code(r) == "forbidden_peer");
     }
@@ -211,10 +211,10 @@ int main() {
   }
   CHECK(stub.stops == 0 && stub.switches == 0);
   for (const char* h : {"localhost", "[::1]"}) {
-    r = cl.Get("/engine/status", {{"Host", std::string(h) + ":" + std::to_string(port)}});
+    r = cl.Get("/engine/status", httplib::Headers{{"Host", std::string(h) + ":" + std::to_string(port)}});
     CHECK(r && r->status == 200);
   }
-  r = cl.Get("/engine/status", {{"Origin", "http://" + here}});
+  r = cl.Get("/engine/status", httplib::Headers{{"Origin", "http://" + here}});
   CHECK(r && r->status == 200);
   // the peer check, on a request as httplib fills it in
   httplib::Request far;

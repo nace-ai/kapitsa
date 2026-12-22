@@ -40,6 +40,7 @@
 #include <thread>
 #include <tuple>
 #include <typeinfo>
+#include <vector>
 
 namespace ni {
 
@@ -483,6 +484,11 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   } else {
     src = chat_template_source(opts_.model_dir);
     if (src.empty()) fatal("no chat template in %s", opts_.model_dir.c_str());
+    if (dynamic_cast<Qwen4Exp*>(model_.get()) != nullptr) {
+      if (const std::string bad = chat_template_sort_left(src); !bad.empty())
+        fatal("%s: the chat template uses minja's missing `sort` filter in a form Kapitsa cannot rewrite (only `{%% set NS.V = NS.V | sort(attribute='position') %%}` is): %s",
+              opts_.model_dir.c_str(), bad.c_str());
+    }
     if (flint_) src = flint_template(src);
     tmpl_ = std::make_unique<minja::chat_template>(src, flint_ ? "<|begin_of_text|>" : "",
                                                    flint_ ? "<|end_of_text|>" : "<|im_end|>");
@@ -2322,6 +2328,137 @@ void default_preserve_thinking(ChatRequest& r, bool enabled) {
 
 void Engine::default_template_kwargs(ChatRequest& r) const { default_preserve_thinking(r, preserve_thinking_default_); }
 
+// minja has no `sort` filter, and Qwen4's template orders a run of tool results with one: `{%- set order.pending =
+// order.pending | sort(attribute='position') -%}`, where `position` is an integer (the call's place in the assistant
+// turn). Every chat request failed on it ("Value is not callable"). That one form, `{% set NS.V = NS.V |
+// sort(attribute='position') %}` as a real tag, becomes a stable insertion sort in the same tags: each item goes before
+// the first kept item with a larger position, so ties keep their input order, as Jinja's do. Nothing else is rewritten
+// and no other `sort` is supported: a string key would need Jinja's case folding, so chat_template_sort_left finds any
+// other `| sort` in a real tag and the engine refuses Qwen4 models with one at load — unless the template defines its
+// own `sort` macro or callable variable, which minja already resolves natively. The text is read as Jinja reads it: a
+// {# comment #}, a {% raw %} body and a string literal are text, never a tag.
+struct TemplateTag {
+  size_t begin, end;  // src[begin, end) from "{{" or "{%" through its closing "}}" or "%}"
+};
+
+static std::vector<TemplateTag> chat_template_tags(const std::string& src) {
+  static const std::regex endraw(R"(\{%-?\s*endraw\s*-?%\})");
+  static const std::regex raw(R"(\{%-?\s*raw\s*-?%\})");
+  std::vector<TemplateTag> tags;
+  const size_t n = src.size();
+  for (size_t i = 0; i < n;) {
+    if (src.compare(i, 2, "{#") == 0) {
+      const size_t e = src.find("#}", i + 2);
+      i = e == std::string::npos ? n : e + 2;
+    } else if (src.compare(i, 2, "{{") == 0 || src.compare(i, 2, "{%") == 0) {
+      const char close = src[i + 1] == '{' ? '}' : '%';
+      size_t k = i + 2;
+      int depth = 0;  // dictionary braces: a "}}" inside {{ }} closes the tag only outside them
+      while (k < n && !(src[k] == close && k + 1 < n && src[k + 1] == '}' && (close == '%' || depth == 0))) {
+        if (src[k] == '\'' || src[k] == '"') {  // a string literal: skip it whole
+          const char q = src[k++];
+          while (k < n && src[k] != q) k += src[k] == '\\' ? 2 : 1;
+        } else if (src[k] == '{') {
+          ++depth;
+        } else if (src[k] == '}' && depth > 0) {
+          --depth;
+        }
+        ++k;
+      }
+      const size_t end = std::min(n, k + 2);
+      if (close == '%' && std::regex_match(src.begin() + long(i), src.begin() + long(end), raw)) {
+        std::smatch m;  // the body is text up to {% endraw %}
+        const auto from = src.begin() + long(end);
+        i = std::regex_search(from, src.end(), m, endraw) ? size_t(m.position(0) + m.length(0) + (from - src.begin())) : n;
+        continue;
+      }
+      tags.push_back({i, end});
+      i = end;
+    } else {
+      ++i;
+    }
+  }
+  return tags;
+}
+
+static bool chat_template_defines_sort(const std::string& src) {
+  static const std::regex def(R"RX(^\{%-?\s*(?:macro\s+sort\s*\(|set\s+sort\s*=(?!=)))RX");
+  for (const TemplateTag& t : chat_template_tags(src)) {
+    if (src[t.begin + 1] == '%' &&
+        std::regex_search(src.begin() + long(t.begin), src.begin() + long(t.end), def))
+      return true;
+  }
+  return false;
+}
+
+std::string chat_template_sort_rewritten(const std::string& src_in) {
+  if (chat_template_defines_sort(src_in)) return src_in;
+  static const std::regex srt(
+      R"RX(\{%(-?)\s*set\s+(\w+)\.(\w+)\s*=\s*\2\.\3\s*\|\s*sort\(\s*attribute\s*=\s*(?:'position'|"position")\s*\)\s*(-?)%\})RX");
+  std::string out;
+  size_t last = 0;
+  for (const TemplateTag& t : chat_template_tags(src_in)) {
+    const auto b = src_in.begin() + long(t.begin), e = src_in.begin() + long(t.end);
+    std::smatch m;
+    if (src_in[t.begin + 1] != '%' || !std::regex_match(b, e, m, srt)) continue;
+    const std::string a = m[2].str() + "." + m[3].str();
+    // the helper names are ones the template does not contain (a template's own variable is never overwritten), and
+    // differ per sort: a name is grown by "_" until it occurs in neither the template nor the text built so far
+    const auto fresh = [&](std::string name) {
+      while (src_in.find(name) != std::string::npos || out.find(name) != std::string::npos) name += "_";
+      return name;
+    };
+    const std::string tail = "_" + m[2].str() + "_" + m[3].str();
+    const std::string srt_ns = fresh("srt" + tail), ins_ns = fresh("ins" + tail), item = fresh("srt_item" + tail),
+                      kept = fresh("srt_kept" + tail);
+    const std::string loop =
+        "{%" + m[1].str() + " set " + srt_ns + " = namespace(out=[]) -%}"
+        "{%- for " + item + " in " + a + " -%}"
+        "{%- set " + ins_ns + " = namespace(done=false, res=[]) -%}"
+        "{%- for " + kept + " in " + srt_ns + ".out -%}"
+        "{%- if not " + ins_ns + ".done and " + item + "['position'] < " + kept + "['position'] -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + item + "] -%}{%- set " + ins_ns + ".done = true -%}"
+        "{%- endif -%}"
+        "{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + kept + "] -%}"
+        "{%- endfor -%}"
+        "{%- if not " + ins_ns + ".done -%}{%- set " + ins_ns + ".res = " + ins_ns + ".res + [" + item + "] -%}{%- endif -%}"
+        "{%- set " + srt_ns + ".out = " + ins_ns + ".res -%}"
+        "{%- endfor -%}"
+        "{%- set " + a + " = " + srt_ns + ".out " + m[4].str() + "%}";
+    out.append(src_in, last, t.begin - last);
+    out += loop;
+    last = t.end;
+  }
+  if (last == 0) return src_in;
+  out.append(src_in, last, std::string::npos);
+  return out;
+}
+
+// The first line of a template with a `| sort` filter in a real tag outside its string literals (minja cannot run it,
+// and a request would fail on it every time); "" when there is none or the template defines its own `sort` macro/callable.
+std::string chat_template_sort_left(const std::string& src) {
+  if (chat_template_defines_sort(src)) return "";
+  for (const TemplateTag& t : chat_template_tags(src)) {
+    for (size_t k = t.begin; k < t.end; ++k) {
+      if (src[k] == '\'' || src[k] == '"') {
+        const char q = src[k++];
+        while (k < t.end && src[k] != q) k += src[k] == '\\' ? 2 : 1;
+      } else if (src[k] == '|') {
+        size_t w = k + 1;
+        while (w < t.end && std::isspace(static_cast<unsigned char>(src[w]))) ++w;
+        if (src.compare(w, 4, "sort") == 0 &&
+            (w + 4 >= src.size() || !(std::isalnum(static_cast<unsigned char>(src[w + 4])) || src[w + 4] == '_'))) {
+          const size_t b = src.rfind('\n', k), e = src.find('\n', k), from = b == std::string::npos ? 0 : b + 1;
+          std::string line = src.substr(from, e == std::string::npos ? std::string::npos : e - from);
+          const size_t f = line.find_first_not_of(" \t");
+          return f == std::string::npos ? line : line.substr(f);
+        }
+      }
+    }
+  }
+  return "";
+}
+
 std::string chat_template_source(const std::string& model_dir) {
   std::string src = read_file(model_dir + "/chat_template.jinja");
   if (src.empty()) {
@@ -2338,6 +2475,7 @@ std::string chat_template_source(const std::string& model_dir) {
   // template renders its tools so; flint_template drops it too)
   static const std::string ea = "tojson(ensure_ascii=False)";
   for (size_t at = 0; (at = src.find(ea, at)) != std::string::npos; at += 6) src.replace(at, ea.size(), "tojson");
+  src = chat_template_sort_rewritten(src);
   return src;
 }
 
@@ -3958,6 +4096,11 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // flight then has sampled a token not handled yet (tc_unhandled)
   int tc_rows = 0;
   bool tc_break = false, tc_unhandled = false;
+  // NI_TRACE_TOKENS=<file> (tests: batched against single-stream outputs): each speculative cycle's tokens and the
+  // margin between the two largest logits of the row that chose each, one JSON line per request at its end
+  static const char* trace_path = getenv("NI_TRACE_TOKENS") && *getenv("NI_TRACE_TOKENS") ? getenv("NI_TRACE_TOKENS")
+                                                                                         : nullptr;
+  std::vector<int> tr_ids;  // every handled token, in order (the trace's "ids")
   // Handles one generated token; returns false when generation must stop (finish is set), or when a speculative loop
   // gives the reply to the constrained loop (g_break).
   auto handle = [&](int t) -> bool {
@@ -3972,6 +4115,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       return false;
     }
     ++gen;
+    if (trace_path) tr_ids.push_back(t);
     if (live) live->tokens.store(gen, std::memory_order_relaxed);
     if (std::find(eos.begin(), eos.end(), t) != eos.end()) {
       finish = "stop";
@@ -4030,10 +4174,6 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     live->last.store(m, std::memory_order_relaxed);
     live->cycles.fetch_add(1, std::memory_order_relaxed);
   };
-  // NI_TRACE_TOKENS=<file> (tests: batched against single-stream outputs): each speculative cycle's tokens and the
-  // margin between the two largest logits of the row that chose each, one JSON line per request at its end
-  static const char* trace_path = getenv("NI_TRACE_TOKENS") && *getenv("NI_TRACE_TOKENS") ? getenv("NI_TRACE_TOKENS")
-                                                                                         : nullptr;
   std::vector<int> tr_tok;
   std::vector<float> tr_margin;
   const std::function<void(const float*, int, const int*)> trace_fn = [&](const float* rows, int m, const int* toks) {
@@ -4102,8 +4242,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
                          tree ? dfl_->tree_desc() : nullptr);
   };
   // Thinking budget: DFlash2 cycles (KFlash trees and chains) and the constrained loop mask their rows near the cap.
-  // The other loops (LiLiCorr, Dory, n-gram, MTP, plain steps) hand over to the constrained loop in time: the rest of
-  // the reply is plain steps there, slower but exact.
+  // The MTP loop feeds the forced tokens itself and keeps its drafts for the reply (NI_TC_INLINE, below). The other loops
+  // (LiLiCorr, Dory, n-gram, plain steps, MTP with NI_TC_INLINE=0) hand over to the constrained loop in time: the rest
+  // of the reply is plain steps there, slower but exact.
   const bool dfl_loop = !clover_own && !g_direct && !lili_ && dfl_ && !full_steps;
   if (tc.on() && !g_direct && !dfl_loop) tc_rows = think_handover_rows(spec_loop);
   // (a cap that close: the constrained loop from the first token, as the hand-over could come too late)
@@ -4809,27 +4950,85 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       hsrc = slot.park_h;
       h_row0 = 0;
     };
+    // NI_TC_INLINE (default on; 0: the hand-over to masked plain steps): a thinking budget without a grammar stays in
+    // this loop. A cycle near the cap keeps only the samples before the first forced position; at it, the forced tokens
+    // (the closing text, </think>) are written by the host and fed as a verify's rows, whose last row samples the first
+    // token of the reply. A masked row could only sample its forced token, so the reply is the one the hand-over
+    // writes, and the rest of it keeps the MTP drafts.
+    static const bool tc_inline_on = [] {
+      const char* v = getenv("NI_TC_INLINE");
+      return !(v && *v && atoi(v) == 0);
+    }();
+    const bool tc_inline = tc_rows > 0 && !gm && tc_inline_on;
+    if (tc_inline) tc_rows = 0;
+    constexpr int kForcedRows = 4;  // the most rows of a forced cycle (the small-batch verify of an MoE model)
     bool go = handle(s.tokens()[n]);
     while (go) {
-      if (P + depth + 2 >= s.cap) {
+      const int fr = tc_inline ? tc.free_rows() : 0x7fffffff;  // unmasked samples this cycle may keep
+      const int nf = fr == 0 ? tc.forced_left() : 0;            // a forced cycle: the forced tokens still to write
+      // Near the context's end a cycle takes fewer rows: its last row is at most limit - 3, the last position the plain
+      // steps feed, so the reply ends at the same token with any depth (and with NI_TC_INLINE on or off).
+      const int fit = s.limit - 3 - P;                          // the most rows after tokens[P] that fit
+      if (fit < 0) {
+        finish = "length";
+        res.context_full = true;
+        break;
+      }
+      const int R = std::min({nf + 1, kForcedRows, fit + 1});  // its rows: tokens[P] and R - 1 forced tokens
+      const int d = std::min(depth, fit);                       // a drafting cycle's drafts
+      const int rows = nf > 0 ? R - 1 : d;                      // the cycle's rows after tokens[P]
+      if (P + rows + 2 >= s.cap) {
         // the KV cache grows between cycles; only the prompt's deferred MTP history can still be in flight
         if (mtp_e) mtp_e->wait();
-        if (P + depth + 2 >= s.limit || !grow_kv(std::min(s.limit, P + depth + 3), park)) {
+        if (!grow_kv(std::min(s.limit, P + rows + 3), park)) {
           finish = "length";
           res.context_full = true;
           break;
         }
       }
+      if (nf > 0) {
+        if (mtp_e) mtp_e->wait();
+        int* tw = s.tokens();
+        for (int j = 1; j < R; ++j) tw[P + j] = tc.forced_ahead(j - 1);
+        auto ef = g.begin();
+        q35_->encode_mtp(*ef, s, P - c, c, P - c + 1, hsrc, h_row0, -1);
+        q35_->encode_verify(*ef, s, P, R, sp, uint32_t(P));
+        ef->commit_and_wait();
+        // the token after the last row: the reply's first when every forced token was fed, else the next forced one
+        tw = s.tokens();
+        tw[P + R] = R - 1 == nf ? q35_->samples()[R - 1] : tc.forced_ahead(R - 1);
+        int m = 0;
+        while (m < R) {
+          ++m;
+          if (!handle(tw[P + m])) {
+            go = false;
+            break;
+          }
+        }
+        ++spec_cycles_;
+        cycle_done(m);
+        q35_->commit_rows(s, m);
+        c = m;
+        h_row0 = 0;
+        hsrc = q35_->hidden_rows();
+        P += m;
+        if (go && contended()) {
+          park();
+          yield_turn(res);
+        }
+        continue;
+      }
       auto e2 = g.begin();
-      q35_->encode_mtp(*e2, s, P - c, c, P - c + 1, hsrc, h_row0, P + 1);
-      for (int k = 2; k <= depth; ++k)
+      q35_->encode_mtp(*e2, s, P - c, c, P - c + 1, hsrc, h_row0, d > 0 ? P + 1 : -1);
+      for (int k = 2; k <= d; ++k)
         q35_->encode_mtp(*e2, s, P + k - 2, 1, P + k - 1, q35_->mtp_post(), k == 2 ? c - 1 : 0, P + k, false);
-      q35_->encode_verify(*e2, s, P, depth + 1, sp, uint32_t(P));
+      q35_->encode_verify(*e2, s, P, d + 1, sp, uint32_t(P));
       e2->commit_and_wait();
       const int* y = q35_->samples();
       int* tk = s.tokens();
       int a = 0;
-      while (a < depth && tk[P + 1 + a] == y[a]) ++a;
+      while (a < d && tk[P + 1 + a] == y[a]) ++a;
+      if (fr > 0 && a + 1 > fr) a = fr - 1;  // (NI_TC_INLINE: the samples from the first forced position on are not taken)
       tk[P + a + 1] = y[a];
       // emit up to a+1 tokens; m = how many were consumed before stopping
       int m = 0;
@@ -5030,11 +5229,13 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   else if (depth > 0 && spec_cycles_ > 0)
     logd("spec: %.2f accepted/drafted over %ld cycles", double(spec_accepted_) / (spec_cycles_ * depth), spec_cycles_);
   res.decode_ms = now_ms() - t1;
-  if (trace_path) {  // one line: the prompt (FNV-1a of its ids), the first token, then each cycle's tokens and margins
+  if (trace_path) {  // one line: the prompt (FNV-1a of its ids), the first token, each cycle's tokens and margins, and
+                     // every generated token (ids), whichever loop handled it
     uint64_t h = 1469598103934665603ull;
     for (int t : prompt) h = (h ^ uint64_t(uint32_t(t))) * 1099511628211ull;
     nlohmann::json j{{"prompt_hash", std::to_string(h)}, {"prompt_tokens", n}, {"temperature", r.temperature},
-                     {"first", s.tokens()[n]}, {"tokens", tr_tok}, {"margins", tr_margin}, {"batched", res.batched}};
+                     {"first", s.tokens()[n]}, {"tokens", tr_tok}, {"margins", tr_margin}, {"ids", tr_ids},
+                     {"batched", res.batched}};
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
     if (FILE* f = fopen(trace_path, "a")) {

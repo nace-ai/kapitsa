@@ -143,7 +143,8 @@ not ask for abstractions, interfaces or configuration the change does not need.
 - `kapitsa update` and `install.sh`: a download is used only after its sha256 and signature are verified, and the swap stays
   a single rename with the old binary kept for `--rollback`.
 - New dependencies: Kapitsa builds with Xcode Command Line Tools and CMake alone. Flag any new library, package manager
-  or build-time download. `third_party/` is vendored: flag edits to it.
+  or build-time download. `third_party/` is vendored: flag local patches to it. An update that replaces a library with an unmodified upstream
+  release and names the new version in `THIRD_PARTY_NOTICES` is allowed.
 - Comments in this repo explain *why*; a change to non-obvious numerics or protocol code that removes its explanation
   deserves a comment.
 

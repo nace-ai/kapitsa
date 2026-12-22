@@ -11,6 +11,7 @@
 #include "engine/think_control.h"
 #include "kernels/kflash.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -397,6 +398,37 @@ int main() {
     check(bad == 0, "random chains and trees: fill() agrees with push() on every acceptable row", first);
     check(near_bad == 0, "random: a control not near(rows) forces none of its rows", near_first);
   }
+  {  // forced_left() and forced_ahead() against fill(): fed the forced tokens as a chain, rows 0 .. forced_left() - 1
+     // each allow only forced_ahead() of their row, and the row after them allows every token. A closing text holding
+     // a tool call (with end_on_tool_call) or </think> ends the control there, as it ends fill()'s forcing.
+    std::mt19937 rng(1601);
+    int bad = 0;
+    std::string first;
+    for (int it = 0; it < 20000; ++it) {
+      ThinkControl tc;
+      const int cap = 1 + int(rng() % 12);
+      std::vector<int> forced(static_cast<size_t>(rng() % 6), int(kT1));
+      if (!forced.empty() && rng() % 2) forced[rng() % forced.size()] = rng() % 2 ? int(kCall) : int(kClose);
+      forced.push_back(kClose);
+      const int call = rng() % 2 ? kCall : -1;
+      tc.start(cap, forced, kOpen, kClose, call, true, spaces());
+      // reasoning tokens up to the first forced position, or a few into the forced ones (as fill() would force them)
+      while (tc.free_rows() > 0) tc.push(kA);
+      for (int k = int(rng() % 3); k > 0 && tc.forced_left() > 0; --k) tc.push(tc.forced_ahead(0));
+      const int nf = tc.forced_left();
+      if (nf == 0) continue;
+      std::vector<int> chain(size_t(nf) + 1, 0);
+      for (int r = 1; r <= nf; ++r) chain[size_t(r)] = tc.forced_ahead(r - 1);
+      const auto rows = rows_of(tc, chain, 0, nf + 1, nullptr, nf + 1);
+      std::vector<int> want;
+      for (int r = 0; r < nf; ++r) want.push_back(tc.forced_ahead(r));
+      want.push_back(-1);
+      if (rows != want && !bad++)
+        first = "cap " + std::to_string(cap) + ", forced " + str(forced) + "call " + std::to_string(call) + ": rows " +
+                str(rows) + "want " + str(want);
+    }
+    check(bad == 0, "forced_left/forced_ahead: the forced tokens fill() forces, and none past the control's end", first);
+  }
   {  // whole replies under each decode loop's gating: a target that does not
      // close its reasoning by itself and a drafter that mostly predicts it, so accepted runs are long. Whatever the
      // loop, the capped block must end within the cap (a cap of 0 inside the reasoning: by its one forced token).
@@ -405,7 +437,10 @@ int main() {
      // handing over to masked plain steps at near(think_handover_rows(true)) after a handled token; 2 the plain loop,
      // one unhandled step in flight, handing over at near(think_handover_rows(false)); 3 batched plain passes, the next
      // pass encoded (masked when near(kBatchNear)) before the host handled the pass in flight; 4 a batched cycle of up
-     // to 8 rows masked when near(kBatchNear). Batched members' masks: think_member_masks().
+     // to 8 rows masked when near(kBatchNear); 5 the MTP loop with NI_TC_INLINE (depth 1, chains of 2 rows, never
+     // masked): a cycle keeps at most free_rows() samples, and at the first forced position a forced cycle feeds up to 3
+     // forced tokens (forced_ahead()) and keeps its last row's sample once every forced token was fed. Batched
+     // members' masks: think_member_masks().
     std::mt19937 rng(950);
     const int alphabet[] = {kA, kB, kOpen, kClose, kCall, kT1, kNl, kSp};
     auto state_of = [](const ThinkControl& tc) {
@@ -473,7 +508,9 @@ int main() {
       ThinkControl tc;
       const int cap = int(rng() % (it % 2 ? 80u : 12u));
       const bool in_think = cap == 0 || rng() % 2 == 0;  // (the engine starts a cap of 0 only inside the reasoning)
-      std::vector<int> forced(static_cast<size_t>(rng() % 3), int(kT1));
+      std::vector<int> forced(static_cast<size_t>(rng() % 6), int(kT1));
+      if (!forced.empty() && rng() % 4 == 0)  // a closing text holding a token that ends the control
+        forced[rng() % forced.size()] = rng() % 2 ? int(kCall) : int(kClose);
       forced.push_back(kClose);
       const int call = rng() % 3 ? -1 : kCall;
       tc.start(cap, forced, kOpen, kClose, call, in_think, spaces());
@@ -490,7 +527,7 @@ int main() {
         }
         tc.push(t);
       };
-      const int mode = it % 5;
+      const int mode = it % 6;
       auto plain_masked = [&] {  // the constrained loop: every step under its mask
         for (int k = 0; tc.armed() && k < 400; ++k) emit(cycle(tc, 1, true, false)[0]);
       };
@@ -555,10 +592,35 @@ int main() {
             in_flight = cycle(tc, 1, mk_next, false, kMember)[0];  // (its mask: the state after pass c's token)
           }
         }
-      } else {
+      } else if (mode == 4) {
         emit(first_tok);
         for (int k = 0; tc.armed() && k < 400; ++k)
           for (int t : cycle(tc, 1 + int(rng() % 8), tc.near(ThinkControl::kBatchNear), false, kMember)) emit(t);
+      } else {
+        const int H = think_handover_rows(true);
+        const bool direct = tc.near(H);  // (tc_direct: the constrained loop from the first token, NI_TC_INLINE off)
+        emit(first_tok);
+        if (direct) {
+          plain_masked();
+        } else {
+          for (int k = 0; tc.armed() && k < 400; ++k) {
+            const int fr = tc.free_rows();
+            if (fr == 0 && tc.forced_left() > 0) {
+              const int nf = tc.forced_left();
+              const int R = std::min(nf + 1, 4);
+              std::vector<int> fed;
+              for (int j = 1; j < R; ++j) fed.push_back(tc.forced_ahead(j - 1));
+              ThinkControl after = tc;  // the last row's sample follows the fed forced tokens
+              for (int t : fed) after.push(t);
+              fed.push_back(R - 1 == nf ? cycle(after, 1, false, false)[0] : tc.forced_ahead(R - 1));
+              for (int t : fed) emit(t);
+              continue;
+            }
+            std::vector<int> out = cycle(tc, 2, false, false);
+            if (fr > 0 && int(out.size()) > fr) out.resize(size_t(fr));  // (the samples from the first forced position)
+            for (int t : out) emit(t);
+          }
+        }
       }
       const int most = cap == 0 ? 1 : cap;
       if (tc.armed()) ++open_end;

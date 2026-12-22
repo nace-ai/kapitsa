@@ -60,6 +60,20 @@ void ThinkControl::push(int t) {
   st_ = step(st_, t);
 }
 
+int ThinkControl::forced_left() const {
+  if (!armed() || st_.phase != kThink || st_.think < at_) return 0;
+  // the forced tokens from here, each stepped as fill() steps a row's path, until one of them ends the control (the
+  // last one, </think>, always does)
+  State s = st_;
+  int n = 0;
+  const int most = int(forced_.size()) - (st_.think - at_);
+  while (s.phase == kThink && n < most) {
+    s = step(s, forced_at(s.think));
+    ++n;
+  }
+  return n;
+}
+
 int ThinkControl::forced_at(int pos) const {
   if (cap_ < 0 || pos < at_ || forced_.empty()) return -1;
   // past the last forced token the path holds </think> (the control ended), so the clamp is never read but keeps the

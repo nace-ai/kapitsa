@@ -179,7 +179,7 @@ void Router::forward(const httplib::Request& req, httplib::Response& res, const 
   }
   job->worker = std::thread([raw, up = std::move(up), host = to->host, port = to->port, stream] {
     httplib::Client c(host, port);
-    c.set_url_encode(false);
+    c.set_path_encode(false);
     c.set_connection_timeout(3, 0);
     c.set_read_timeout(stream ? 600 : 3600, 0);
     c.set_write_timeout(60, 0);

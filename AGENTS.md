@@ -153,7 +153,7 @@ matching tokenizer type do not establish identity. This CPU coverage does not wa
 interleaved speed gates below, and does not establish an inference speedup.
 
 Everything else needs a model folder, often the GPU too (`parser_test MODEL_DIR`, `ink2_check MODEL_DIR`, `tests/vision/check_cpu.py`, `logit_dump`,
-`batch_check`, `ni_v8check`, `tests/test_server.py URL`, `tests/test_disk_cache.py`, `tests/test_draft.py`,
+`batch_check`, `ni_v8check`, `tests/test_server.py URL`, `tests/test_disk_cache.py`, `tests/test_draft.py`, `tests/test_think_cap_edge.py`,
 `tests/test_structured.py URL`, `tests/test_topk_full_tree.py`, `logit_mask_check`, `split_check`, `tests/test_split.py`, `tests/test_pair.py`,
 `tests/test_ane_split_abort.py`, `tests/test_systemone.py`, `tests/test_sampled_tokens.py`, `tests/test_topk_omitted.py`): run it only when allowed, and report it as run.
 
@@ -279,7 +279,8 @@ snapshot holds) that the model's `disk_format()` does not show must bump `kState
 states wrongly.
 
 **Dependencies.** None without a strong reason: Kapitsa builds with Xcode CLT and CMake alone. `third_party/` is
-vendored; do not edit it.
+vendored; do not patch it. An update replaces a library's files with an unmodified upstream release and names the
+new version in `THIRD_PARTY_NOTICES` (#1552 moved cpp-httplib to 0.70.0 for its security fixes).
 
 **Python.** Tools, benchmarks and tests are stdlib-first scripts. `ruff` runs as a correctness gate only (`ruff.toml`);
 do not reformat files you are not changing.

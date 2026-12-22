@@ -439,14 +439,18 @@ folder holds its GGUF file until the import replaces the folder with the convers
   as not checked yet.
 - `HF_TOKEN`, or the token `hf auth login` saved, is sent for gated or private repos; `HF_ENDPOINT` points at a mirror.
 
-To refresh a stale unpinned Hugging Face model, stop any server or pull using it. Back up your local files outside
-its model folder: `kapitsa rm` deletes the entire folder. Then replace `org/name` with the repo ID and run:
+`kapitsa pull org/name` checks Hugging Face for a new revision and downloads only files it cannot reuse.
+`kapitsa serve --model org/name` also checks before loading. A running server keeps the revision it loaded. Stop it
+before using `pull` to update that model. If Kapitsa cannot reach the file list, it can still use a complete copy on disk.
 
-```sh
-kapitsa rm org/name && kapitsa pull org/name
-```
+If the upstream checksum is unchanged, `kapitsa pull` can keep local edits such as a custom chat template. Kapitsa
+still checks the weights, tokenizer, and n-gram table against the incoming revision. If an update would replace or
+remove files you edited, `pull` stops and names them. `serve` warns and uses the complete installed copy instead.
+Back up your edits before retrying with `kapitsa pull --force org/name`. `--force` can replace tracked files, but it
+cannot take over a file the previous download did not own. To keep using a specific revision, pull and serve
+`org/name@revision` instead.
 
-If Kapitsa was killed during a pinned model repair, it can leave a `.kapitsa-pin-repair.*` folder beside the model.
+If Kapitsa was killed during a model update or repair, it can leave a `.kapitsa-pin-repair.*` folder beside the model.
 Wait until all pulls and repairs in that store have stopped. Inspect the leftover and back up any files you want to keep.
 Replace the example path with the exact path to that leftover folder. Do not use a wildcard.
 
@@ -489,7 +493,7 @@ loaded: the server sends its requests there ([Several Macs](#several-macs)). In 
 | `--private` | off | This Mac only: listen on `127.0.0.1`, stay out of sight of Kapitsa on the other Macs and never send them requests ([Several Macs](#several-macs)). |
 | `--local` | off | Run the model on this Mac even when another Mac on the network runs it whole ([Several Macs](#several-macs)). |
 | `--api-key KEY` | none | Require `Authorization: Bearer KEY` or `x-api-key: KEY`. |
-| `--allow-switch` | off | Let a request naming another model, or `POST /v1/models/switch`, load that model (it may download gigabytes). Off, the `model` field is ignored, as clients send names of their own. Without `--api-key` it keeps the server on this Mac, as `--private` does, and says so; with a network `--host` it needs `--api-key`. |
+| `--allow-switch` | off | Let a request naming another model, `POST /v1/models/switch`, or `POST /v1/models/unload` change or unload the served model (switching may download gigabytes unless `local_only` is true). Off, the `model` field is ignored, as clients send names of their own. Without `--api-key` it keeps the server on this Mac, as `--private` does, and says so; with a network `--host` it needs `--api-key`. |
 | `--idle-unload MIN\|auto\|0` | `auto`: after 10 minutes without a request, while macOS reports memory pressure | Release the model from the GPU after MIN minutes without a request (0.5 or more); the next request loads it again, a few seconds for a model on the internal SSD (the 27B: 1.7 s of loading, a first request 5.3 s against 2.8 s). `auto` releases only under memory pressure, which is when an idle server holds memory another app needs; `0` never. A server paired with another Mac keeps its model. |
 | `--model-id ID` | the model's name | The model's name in the API. |
 | `--context N` | the model's limit (256K, 1M), less where memory is tight | Context per conversation: tokens (`131072`), `k` or `m` of them (`128k`, `1m`), or `max`, the model's own limit ([Context](#context)). `--ctx N` works too. |
@@ -624,7 +628,8 @@ OpenAI clients use the base URL `http://127.0.0.1:8000/v1`, Anthropic clients `h
 | `POST /v1/draft` | Reads the user's draft of a conversation's next message ahead while they type, so the request, once sent, prefills only what was typed since: `{"model", "after", "text"}` ([below](#reading-ahead-while-the-user-types)). |
 | `GET /v1/models` | Available models (active model first, downloaded models, and catalog models); includes `active`, `downloaded`, `context_fit`, and `slots`. |
 | `GET /v1/models/:model` | Information about a specific model. |
-| `POST /v1/models/switch` | With `--allow-switch`: switches the active model, `{"model": "<name>"}` (403 without the flag). While it loads, other requests get 503 with `Retry-After`. A model that fails to load leaves the previous one serving. |
+| `POST /v1/models/switch` | With `--allow-switch`: switches the active model, `{"model": "<name>", "local_only": false}` (403 without the flag). Pass `"local_only": true` to require the target model to already be downloaded locally; if it is not, returns 400 without downloading or disrupting the active model. While it loads, other requests get 503 with `Retry-After`. A model that fails to load leaves the previous one serving. |
+| `POST /v1/models/unload` | With `--allow-switch`: waits for in-flight requests, saves caches, and releases the active model's GPU weights while keeping the server alive (403 without the flag). The next request or switch reloads the model. Idempotent when already unloaded (`{"status": "ok", "unloaded": false, "previous_model": null}`). |
 | `POST /api/chat` | Ollama chat completions: newline-delimited JSON streaming (`application/x-ndjson`). Handles `messages`, `tools`, `think`, `format`, `options` (temperature, top_p, top_k, seed, num_predict, stop, penalties), and `images`. `num_predict` of -1 or -2 leaves the server default. Reasoning in `message.thinking`. |
 | `POST /api/generate` | Ollama text generation: `prompt`, `system`, `images`, `format`, `options`. Same streaming format. Reasoning in a `thinking` field. |
 | `GET /api/tags` | Ollama model list: loaded and installed models. |
@@ -782,9 +787,11 @@ model writes its reply in the same turn.
   field counts the capped block only. The alternative, capping every block so that the budget bounds the reply's total
   reasoning, has not been tried.
 - **How it decodes:** the forced token is a mask on the rows a step samples, the one structured output uses, so
-  speculative decoding stays exact. DFlash2 and KFlash cycles and batched requests mask their rows near the cap. MTP,
-  LiLiCorr, prompt lookup, Dory's drafts and plain decoding hand over to masked plain steps before a sample can reach
-  it, and the rest of that reply decodes at plain-step speed. A capped Nemotron-H request decodes outside batches until
+  speculative decoding stays exact. DFlash2 and KFlash cycles and batched requests mask their rows near the cap. The
+  MTP loop (no grammar) keeps only the samples before the cap, feeds the forced tokens itself as verify rows and goes
+  on drafting for the reply (`NI_TC_INLINE=0`: it hands over as below). LiLiCorr, prompt lookup, Dory's drafts and
+  plain decoding hand over to masked plain steps before a sample can reach it, and the rest of that reply decodes at
+  plain-step speed. A capped Nemotron-H request decodes outside batches until
   its reasoning ends, or for the rest of the reply once it has handed over. Without a budget no row is masked.
   Clover's own decoding modes apply their generation_config controls instead.
 - **Where it applies:** a model whose tokenizer has a `</think>` token, with thinking on. Elsewhere (Nemotron Nano 9B v2,
@@ -1421,6 +1428,7 @@ KFlash's knobs are `NI_KFLASH_<NAME>`; each was `NI_DFLASH_<NAME>` before #362 a
 | `HF_TOKEN` | the token `hf auth login` saved | Hugging Face token for gated or private repos. |
 | `HF_ENDPOINT` | `https://huggingface.co` | A Hugging Face mirror. |
 | `HF_HOME`, `HF_HUB_CACHE` | `~/.cache/huggingface`, `$HF_HOME/hub` | The Hugging Face cache, whose files downloads reuse. |
+| `NI_TC_INLINE` | on | A thinking budget's close in the MTP loop: the loop feeds the forced tokens itself and the reply keeps the MTP drafts. `0` hands the reply over to masked plain steps before the cap, as the other loops do. A request with a grammar always hands over. |
 | `NI_LOG` | `1` | `0` quiet, `1` a line per request with its timings, `2` debug. |
 | `NI_QWEN_SAMPLE_SG` | on for Apple10 (M5); off on M1–M4 | Qwen35 ordinary sampling: SIMD stage-1 top-k selection when K >= 8. Read at model load; `1` explicitly enables it on older Macs, `0` keeps the original selection on any Mac. Greedy, smaller K, stage 2 and speculative verification are unchanged. The M4 Pro measurements used the new path; reproducing them on M4 now requires `1`. |
 | `NI_V8_PACKED_COEFF_NF1` | on for Qwen3.5 4B and 9B on M3 and M4 Macs (apple_family == 9) with ≥ 24 GiB RAM | Prepacked 4-bit/group-64 verify and local v1 DFlash2 projections with lossless BF16 coefficient encoding. The 4B adds about 2.44 GiB with its default drafter; 8/16 GB M3/M4 Macs don't pay that by default. For 9B, only 4-bit/group-64 down projections are eligible. The legacy 4-bit target plus local v1 drafter adds 977.2 MiB. The catalog's mixed 4/5-bit Nace Q4 target has 5-bit down projections, so it packs zero static target projections. `0` disables packing. Other shapes/formats keep their existing kernels. Widened from M4 10-core/M4 Pro 20-core to M3/M4 (family 9) with a 24 GiB RAM floor (#393); 9B not verified on M3 (not available on M3 Pro). |
