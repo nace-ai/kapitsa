@@ -374,6 +374,26 @@ const std::vector<CatalogModel>& catalog(const ni::DeviceProfile& device) {
             .companions = {},
             .download_gb = 10.76},
        }},
+      // not in by_preference (src/server/main.cpp): never picked without --model
+      {.name = "qwen4-35b-a3b",
+       .aliases = {"qwen4", "qwen4-35b"},
+       .title = "Qwen4-35B-A3B",
+       .about = "Qwen 4 MoE, 3B active per token: hyper-connections, sparse attention, an n-gram table read from the SSD",
+       .brief = "Qwen 4 MoE: 3B active, image input",
+       .default_variant = "4bit",
+       .fallbacks = {},
+       .variants = {
+           // Nace AI's quantization of Qwen/Qwen4-35B-A3B @ c06f0c19 (tools/convert_qwen4_exp.py, recipe
+           // "8,experts=4:64"): the MTP head in mtp.safetensors, the n-gram table in ple.safetensors (mapped, outside
+           // GPU memory), the vision tower in the shards
+           {.name = "4bit",
+            .quant = "MLX affine 4-bit experts, 8-bit attention / DeltaNet / hyper-connections / embedding / head, "
+                     "4-bit n-gram table",
+            .repo = "nace-ai/Qwen4-35B-A3B-MLX-4bit",
+            .revision = "cfe6918330af8f80d23b56821e02394efa4f71f4",
+            .companions = {},
+            .download_gb = 35.35},
+       }},
       // a 128 GB Mac's model, not in by_preference (src/server/main.cpp): never picked without --model
       {.name = "qwen3.8-flash-next",
        .aliases = {"flash-next", "flash"},
