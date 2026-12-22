@@ -208,7 +208,7 @@ int main() {
   const ni::DefaultRow* narrow = row("kflash_narrow");
   CHECK(slices && hc && moe && tree && narrow);
   CHECK(slices->scope == ni::DefaultScope::kMatrix && slices->win_pct == 9 && slices->live && !slices->exclusive);
-  CHECK(hc->scope == ni::DefaultScope::kWide && hc->win_pct == 2 && moe->win_pct == 1);
+  CHECK(hc->scope == ni::DefaultScope::kWideGpu && hc->win_pct == 2 && moe->win_pct == 1);
   CHECK(tree->win_pct == 27 && narrow->win_pct == 24 && tree->scope == ni::DefaultScope::kWide);
   CHECK(std::string(slices->where).find("widened by judgment, sweep 1") != std::string::npos);
   CHECK(std::string(hc->where).find("widened by judgment, sweep 1") != std::string::npos);
@@ -217,6 +217,13 @@ int main() {
   CHECK(ni::default_matches(*slices, m5pro) && ni::default_matches(*slices, m5max));
   CHECK(!ni::default_matches(*slices, ni::resolve_device(mac(9, 20, "Apple M4 Pro", g48))));
   CHECK(ni::default_matches(*hc, m5max) && !ni::default_matches(*hc, m5pro));
+  // hc_wide follows the GPU's width alone: the M2 Ultra's 60 cores and an M4 Max's 40 take it, matrix units or not
+  CHECK(ni::default_matches(*hc, ni::resolve_device(mac(8, 60, "Apple M2 Ultra", 64L << 30))));
+  CHECK(ni::default_matches(*hc, ni::resolve_device(mac(9, 40, "Apple M4 Max", 64L << 30))));
+  CHECK(!ni::default_matches(*hc, ni::resolve_device(mac(8, 38, "Apple M2 Max", 64L << 30))));
+  CHECK(!ni::default_matches(*hc, ni::resolve_device(mac(9, 20, "Apple M4 Pro", g48))));
+  CHECK(!ni::default_matches(*hc, ni::resolve_device(unread)));  // an unread Max's fallback 24 cores
+  CHECK(!ni::default_matches(*moe, ni::resolve_device(mac(8, 60, "Apple M2 Ultra", 64L << 30))));
   CHECK(ni::default_matches(*tree, m5max) && !ni::default_matches(*narrow, m5pro));
 
   const char* guards[] = {"ultra_gpu", "pre_m3_gpu"};
@@ -331,6 +338,8 @@ int main() {
   const auto old_wide = [](const ni::DeviceFacts& d, const ni::ModelFacts&) {
     return d.apple_family >= 10 && d.cores >= 40;
   };
+  // hc_wide since the M2 Ultra's measurement: the cores alone (DefaultScope::kWideGpu)
+  const auto wide_gpu = [](const ni::DeviceFacts& d, const ni::ModelFacts&) { return d.cores >= 40; };
   ni::ModelFacts models[5];
   models[0] = ni::ModelFacts{};  // a model nothing keys on
   models[1].moe = true;  // the 35B-A3B
@@ -357,7 +366,7 @@ int main() {
         CHECK(ni::default_on(ni::Knob::kPfWave, p, m) == old_pf_wave(d, m));
         CHECK(ni::default_on(ni::Knob::kKflashHist, p, m) == old_hist(d, m));
         CHECK(ni::default_on(ni::Knob::kGemmSlices, p, m) == old_matrix(d, m));
-        CHECK(ni::default_on(ni::Knob::kHcWide, p, m) == old_wide(d, m));
+        CHECK(ni::default_on(ni::Knob::kHcWide, p, m) == wide_gpu(d, m));
         CHECK(ni::default_on(ni::Knob::kMoe4Dx, p, m) == old_wide(d, m));
         CHECK(ni::default_on(ni::Knob::kTreeG6, p, m) == old_wide(d, m));
         CHECK(ni::default_on(ni::Knob::kKflashNarrow, p, m) == old_wide(d, m));

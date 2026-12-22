@@ -311,6 +311,66 @@ NI_HC_DOWN_SK4(hc_down_sk4_n2_b6, 6, 2)
 NI_HC_DOWN_SK4(hc_down_sk4_n2_b4, 4, 2)
 NI_HC_DOWN_SK4(hc_down_sk4_n2_b8, 8, 2)
 
+// hc_down_sk5<NR>: hc_down_sk4 with each row's v = (X + a y) w for the chunk computed once per threadgroup, into
+// threadgroup memory, instead of once per simdgroup: sk4's 8 simdgroups each load the chunk's X, y and w for every
+// row (36 KB from the caches per threadgroup at 3 rows, for 16 KB of weights). Two rows at a time (8 KB). Lane l's
+// 32 values are float4s 8l .. 8l + 7, kept at (f % 8) * 32 + f / 8 so that a simdgroup's reads are lane-contiguous.
+// v is hc_down_sk2_x's expression and xs its order, so the results are sk4's bit for bit (fn_check FN_ROWS).
+// grid (rank / (8 NR) + R, S * D / 1024), 256 threads.
+template <int BITS, int NR>
+NI_INLINE void hc_down_sk5_impl(const device float* X, const device float* y, const device float* inj_prev,
+                                const device float* w, const device bfloat* winj, const device uint32_t* W,
+                                const device bfloat* Ws, const device bfloat* Wb, device float* part, device float* X2,
+                                device float* stat, constant HcFoldParams& p, uint2 tg, uint tid, uint sg, uint lane,
+                                threadgroup float4* scratch, threadgroup float4* vs) {
+  const uint nd = p.rank / (8 * NR);
+  if (tg.x >= nd) {
+    hc_down_sk2_stat(X, y, inj_prev, w, winj, X2, stat, p, tg.y, tg.x - nd, tid, scratch);
+    return;
+  }
+  const uint SD = p.S * p.D, c = tg.y;
+  const uint k = c * 1024 + tid * 4, s = k / p.D, c0 = k - s * p.D, at = (tid % 8) * 32 + tid / 8;
+  const device float4* x4 = (const device float4*)(X + k);
+  const device float4* y4 = (const device float4*)(y + c0);
+  const float4 w4 = *(const device float4*)(w + k);
+  for (uint r0 = 0; r0 < p.R; r0 += 2) {
+    const uint nr = min(2u, p.R - r0);
+    for (uint j = 0; j < nr; ++j) {
+      const uint r = r0 + j;
+      const float a = p.has_y ? inj_prev[r * 4 + s] : 0.0f;
+      vs[j * 256 + at] = (x4[r * SD / 4] + a * y4[r * p.D / 4]) * w4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < nr; ++j) {
+      float xv[32], xs = 0.0f;
+      for (uint i = 0; i < 8; ++i) {
+        const float4 v = vs[j * 256 + i * 32 + lane];
+        xv[4 * i] = v.x, xv[4 * i + 1] = v.y, xv[4 * i + 2] = v.z, xv[4 * i + 3] = v.w;
+        xs += v.x + v.y + v.z + v.w;
+      }
+      for (uint q = 0; q < uint(NR); ++q)
+        hc_down_sk2_dot<BITS>(W, Ws, Wb, part, p, (tg.x * 8 + sg) * NR + q, c, r0 + j, lane, xv, xs);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+#define NI_HC_DOWN_SK5(NAME, BITS, NR)                                                                         \
+  [[kernel]] void NAME(const device float* X [[buffer(0)]], const device float* y [[buffer(1)]],               \
+                       const device float* inj_prev [[buffer(2)]], const device float* w [[buffer(3)]],        \
+                       const device bfloat* winj [[buffer(4)]], const device uint32_t* W [[buffer(5)]],        \
+                       const device bfloat* Ws [[buffer(6)]], const device bfloat* Wb [[buffer(7)]],           \
+                       device float* part [[buffer(8)]], device float* X2 [[buffer(9)]],                       \
+                       device float* stat [[buffer(10)]], constant HcFoldParams& p [[buffer(11)]],             \
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],    \
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {  \
+    threadgroup float4 scratch[32];                                                                            \
+    threadgroup float4 vs[2 * 256];                                                                            \
+    hc_down_sk5_impl<BITS, NR>(X, y, inj_prev, w, winj, W, Ws, Wb, part, X2, stat, p, tg, tid, sg, lane, scratch, vs); \
+  }
+NI_HC_DOWN_SK5(hc_down_sk5_n2_b4, 4, 2)
+NI_HC_DOWN_SK5(hc_down_sk5_n2_b6, 6, 2)
+NI_HC_DOWN_SK5(hc_down_sk5_n2_b8, 8, 2)
+
 #define NI_HC_UP_MIX3(NAME, BITS, CPT)                                                                         \
   [[kernel]] void NAME(const device float* part [[buffer(0)]], const device float* X2 [[buffer(1)]],           \
                        const device float* stat [[buffer(2)]], const device float* w [[buffer(3)]],            \
