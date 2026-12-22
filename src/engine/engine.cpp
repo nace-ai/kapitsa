@@ -288,9 +288,9 @@ std::string validate_token_suppression(const std::string& model_dir, const std::
   }
   if (path.empty()) return "";
   try {
-    if (Hy4Flash::is_model(model_dir) || Qwen4Exp::is_model(model_dir) || Dory::is_model(model_dir) ||
+    if (Hy4Flash::is_model(model_dir) || Dory::is_model(model_dir) ||
         NemotronH::is_model(model_dir) || Flint::is_model(model_dir) || Clover::is_model(model_dir))
-      return "token suppression: --suppress-tokens currently supports the Qwen35 and Inkling2 backends only";
+      return "token suppression: --suppress-tokens currently supports the Qwen35, Qwen4Exp and Inkling2 backends only";
     const std::string content = read_token_suppression_file(path);
     int vocab_size = 0;
     std::vector<int> protected_ids;
@@ -668,8 +668,8 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   std::shared_ptr<const TokenSuppression> suppression;
   if (suppress) {
     const Model* backend = model_.get();
-    if (typeid(*backend) != typeid(Qwen35) && typeid(*backend) != typeid(Inkling2))
-      throw std::runtime_error("token suppression: --suppress-tokens currently supports the Qwen35 and Inkling2 backends only");
+    if (typeid(*backend) != typeid(Qwen35) && typeid(*backend) != typeid(Qwen4Exp) && typeid(*backend) != typeid(Inkling2))
+      throw std::runtime_error("token suppression: --suppress-tokens currently supports the Qwen35, Qwen4Exp and Inkling2 backends only");
     std::vector<int> protected_ids = stop_ids_;
     for (int t = 0; t < tok_.vocab_size(); ++t)
       if (tok_.is_special(t)) protected_ids.push_back(t);
