@@ -222,7 +222,7 @@ class Qwen4Exp : public Qwen35 {
   bool nx_moe_ok(const Layer& L) const;
   void enc_rows_nx(Encoder& e, const std::vector<const RowSeg*>& segs, const Buffer& x, int R, uint32_t x_ld);
   void enc_moe_nx(Encoder& e, const Layer& L, int R);  // u in xrn_, added to yb_
-  // matrices of one decode row: enc_rows at one row on the narrow-lane kernels, else enc_qmv_multi
+  // matrices of one decode row: all 8-bit on the narrow-lane kernels, any other format on enc_qmv / enc_qmv_multi
   void enc_one(Encoder& e, const std::vector<RowSeg>& segs, const Buffer& x);
   // the same with EXL3 routed experts (src/model/moe_exl3.h): the shared expert on the row kernels, then the routed
   // ones

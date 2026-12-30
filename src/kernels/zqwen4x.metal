@@ -10,7 +10,7 @@
 // caches, and nothing is staged or fenced inside a dispatch. Every step first loads the raw words, scales and biases of
 // all its weight rows, then dequantizes them (s q + b, once for every token row): with bf16 scales read as numbers
 // between the dots, the compiler waits for each row's load in turn (M2 Max, 4 rows: 205 us against 94). The results
-// agree with the other kernels' to ~1e-6 relative, not bitwise.
+// agree with the other kernels' to under 1e-5 of the output's rms (fn_check x-time), not bitwise.
 // From family 9 on registers are allocated as a shader runs; there the gain is the one read of the weights for every row.
 // 12288 x 2048 8-bit, R = 1 / 2 / 3 / 4 / 5 / 6, us of GPU time: M2 Max (30 cores) 76 / 78 / 82 / 94 / 121 / 138, M4 Pro
 // (16 cores) 106 / 108 / 109 / 111 / 168 / 215 (qmvs_multi there: 109 / 117 / 172 / 230 / 321 / 340).

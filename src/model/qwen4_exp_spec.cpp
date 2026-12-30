@@ -92,7 +92,9 @@ void Qwen4Exp::enc_rows_nx(Encoder& e, const std::vector<const RowSeg*>& segs, c
 }
 
 void Qwen4Exp::enc_one(Encoder& e, const std::vector<RowSeg>& segs, const Buffer& x) {
-  if (narrow_lanes()) {
+  bool nx = narrow_lanes() && segs[0].L->K % 64 == 0;
+  for (const RowSeg& r : segs) nx = nx && r.L->q8();
+  if (nx) {
     enc_rows(e, segs, x, 1);
     return;
   }
@@ -106,7 +108,7 @@ bool Qwen4Exp::nx_moe_ok(const Layer& L) const {
   const auto& c = cfg_;
   return narrow_lanes() && !L.eg.exl3 && !L.eg.iq && !L.eg.q20 && L.eg.q4() && L.eu.q4() && L.ed.q4() && L.sg.q8() &&
          L.su.q8() && L.sd.q8() && L.router.q8() && L.shared_gate.q8() && c.hidden % 256 == 0 && c.moe_I % 256 == 0 &&
-         c.shared_I == c.moe_I && c.experts <= 512 && c.top_k <= 16;
+         c.shared_I == c.moe_I && c.experts == 256 && c.top_k <= 8;
 }
 
 // router and shared-expert gate on the row kernels, the top-k per row, then moex_gu / moex_down: every row reads its
@@ -115,7 +117,7 @@ void Qwen4Exp::enc_moe_nx(Encoder& e, const Layer& L, int R) {
   const uint32_t D = uint32_t(cfg_.hidden), I = uint32_t(cfg_.moe_I), k = uint32_t(cfg_.top_k);
   enc_rows(e, {{&L.router, rlog_}, {&L.shared_gate, slog_}}, xrn_, R);
   kp::Topk tp{uint32_t(cfg_.experts), k, cfg_.norm_topk ? 1u : 0u};
-  e.use(pipe4(cfg_.experts == 256 && k <= 8 ? "moe_topk256_rows" : "moe_topk_rows"));
+  e.use(pipe4("moe_topk256_rows"));  // nx_moe_ok: 256 experts, k <= 8
   e.buf(0, rlog_); e.buf(1, slog_); e.buf(2, ridx_); e.buf(3, rwts_);
   e.val(4, tp);
   e.dispatch(uint32_t(R), 1, 1, 32);

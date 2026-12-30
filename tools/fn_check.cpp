@@ -1357,11 +1357,11 @@ void test_x_hc() {
     if (R <= 4) {
       const double td = x_time(NL, [&](Encoder& e, uint32_t l) { down(e, "hc_down_sk3_n2_b8", *o0, l, RK / 16, KC, 256); });
       const double tu = x_time(NL, [&](Encoder& e, uint32_t l) { up(e, u0, *o0, l, ug, 256); });
-    const double tb = x_time(NL, [&](Encoder& e, uint32_t l) {
-      down(e, "hc_down_sk3_n2_b8", *o0, l, RK / 16, KC, 256);
-      up(e, u0, *o0, l, ug, 256);
-    });
-    printf("hc R=%u old: down %.1f up %.1f pair %.1f us\n", R, td, tu, tb);
+      const double tb = x_time(NL, [&](Encoder& e, uint32_t l) {
+        down(e, "hc_down_sk3_n2_b8", *o0, l, RK / 16, KC, 256);
+        up(e, u0, *o0, l, ug, 256);
+      });
+      printf("hc R=%u old: down %.1f up %.1f pair %.1f us\n", R, td, tu, tb);
     } else {  // no old kernel takes 5 or 6 rows: rows 0-3, then the rest
       printf("hc R=%u\n", R);
       for (uint32_t r0 = 0; r0 < R; r0 += 4) {
