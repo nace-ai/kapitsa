@@ -1200,6 +1200,35 @@ void Qwen4Exp::enc_gr_rows(Encoder& e, const GatedRes& g, int R, const Buffer& X
     e.dispatch(D / 8, 1, 1, 256);
     return;
   }
+  // the narrow-lane pair with its shared middle step (zqwen4x.metal), up to 6 rows a pass
+  if (narrow_lanes() && g.down.q8() && g.up.q8() && S == 4 && rank == 256 && D % 1024 == 0) {
+    for (int r0 = 0, n = 0; r0 < R; r0 += n) {
+      n = R - r0 > 8 ? 6 : R - r0 > 6 ? 4 : R - r0;
+      const struct {
+        uint32_t R, D, S, rank, kc, u_ld, has_y, has_inj;
+        float eps;
+      } np{uint32_t(n), D, S, rank, SD / 1024, u_ld, inject ? 1u : 0u, g.inj ? 1u : 0u, cfg_.eps};
+      const size_t xo = (x_row0 + size_t(r0)) * SD * 4, yo = size_t(r0) * D * 4, io = size_t(r0) * S * 4;
+      const uint32_t dr = n > 4 ? 2 : 4;
+      e.use(pipe("hcx_down_t" + std::to_string(n) + "_r" + std::to_string(dr)));
+      e.buf(0, X, xo); e.buf(1, yb_, yo); e.buf(2, inj_prev, io); e.buf(3, g.norm->buf);
+      e.buf(4, g.inj ? g.inj.w->buf : g.norm->buf); e.buf(5, g.down.w->buf); e.buf(6, g.down.s->buf);
+      e.buf(7, g.down.b->buf); e.buf(8, hpart_); e.buf(9, hx2_); e.buf(10, hstat_);
+      e.val(11, np);
+      e.dispatch(((rank / dr + 1) * np.kc + 1) / 2, 1, 1, 64);
+      e.use(pipe("hcx_mid"));
+      e.buf(0, hpart_); e.buf(1, hstat_); e.buf(2, inj_out, io);
+      e.val(3, np);
+      e.dispatch(rank / 128, uint32_t(n), 1, 32);
+      e.use(pipe("hcx_up_t" + std::to_string(n) + (n > 2 ? "_w2" : "_w4")));
+      e.buf(0, hpart_); e.buf(1, hx2_); e.buf(2, hstat_); e.buf(3, g.norm->buf);
+      e.buf(4, g.up.w->buf); e.buf(5, g.up.s->buf); e.buf(6, g.up.b->buf); e.buf(7, u, size_t(r0) * u_ld * 4);
+      e.buf(8, X, xo); e.buf(9, yb_, yo);
+      e.val(11, np);
+      e.dispatch(D / 16, 1, 1, 64);
+    }
+    return;
+  }
   // the whole mix in two dispatches: hc_pre folded into the split-K GEMVs (NI_HC_FOLD=0: hc_pre + the two below;
   // real pack, M5 Max, p700 decode, 3 interleaved rounds: 74.0 vs 71.2 tok/s, same greedy ids)
   static const bool fold = !(getenv("NI_HC_FOLD") && !strcmp(getenv("NI_HC_FOLD"), "0"));
@@ -1365,7 +1394,7 @@ void Qwen4Exp::enc_gr_prefill(Encoder& e, const GatedRes& g, int T, const Buffer
 }
 
 void Qwen4Exp::enc_gdn4(Encoder& e, Seq& s, int li, const Layer& L, const Buffer& u) {
-  enc_qmv_multi(e, {{&L.qkv, qkv_}, {&L.z, zb_}, {&L.b, bb_}, {&L.a, ab_}}, u, nullptr);
+  enc_one(e, {{&L.qkv, qkv_}, {&L.z, zb_}, {&L.b, bb_}, {&L.a, ab_}}, u);
   const uint32_t C = 2 * cfg_.lin_hk * cfg_.lin_dk + cfg_.lin_hv * cfg_.lin_dv;
   kp::GdnPrep pp{1, uint32_t(cfg_.lin_hk), uint32_t(cfg_.lin_hv), C};
   e.use(pipe("gdn_prep"));
@@ -1380,7 +1409,7 @@ void Qwen4Exp::enc_gdn4(Encoder& e, Seq& s, int li, const Layer& L, const Buffer
   e.buf(5, s.rec[size_t(li)]); e.buf(6, zb_); e.buf(7, L.gnorm->buf); e.buf(8, gout_);
   e.val(9, sp);
   e.dispatch(uint32_t(cfg_.lin_hv), 1, 1, 1024);
-  enc_qmv(e, L.out, gout_, yb_, nullptr, nullptr);
+  enc_one(e, {{&L.out, yb_}}, gout_);
 }
 
 void Qwen4Exp::enc_qsa(Encoder& e, const Seq& s, const Qwen4Layer& F, const Buffer& iqk, uint32_t ld, int R, int pos0,
@@ -1580,7 +1609,7 @@ void Qwen4Exp::enc_attn_sparse(Encoder& e, const Buffer& kc, const Buffer& vc, i
 }
 
 void Qwen4Exp::enc_attn4(Encoder& e, Seq& s, int li, const Layer& L, const Qwen4Layer& F, int pos, const Buffer& u) {
-  enc_qmv_multi(e, {{&L.q, qg_}, {&L.k, kr_}, {&L.v, vr_}, {&F.iqk, iqk_}}, u, nullptr);
+  enc_one(e, {{&L.q, qg_}, {&L.k, kr_}, {&L.v, vr_}, {&F.iqk, iqk_}}, u);
   kp::AttnPrep ap{1, uint32_t(cfg_.hq), uint32_t(cfg_.hkv), uint32_t(cfg_.head_dim), uint32_t(cfg_.rot_dims),
                   uint32_t(pos), uint32_t(s.cap), cfg_.eps, cfg_.theta};
   e.use(pipe(mrope(s) ? "attn_prep_m" : "attn_prep"));
@@ -1592,14 +1621,14 @@ void Qwen4Exp::enc_attn4(Encoder& e, Seq& s, int li, const Layer& L, const Qwen4
   if (qsa_fusable(1) && qsa_sparse(pos)) {  // the fused chain (NI_QSA_FUSE): the four dispatches as one
     enc_qsa_fused(e, s, F, iqk_, F.iqk.N, 1, pos, s.ixk[size_t(li)], s.ixb[size_t(li)]);
     enc_attn_sparse(e, s.kc[size_t(li)], s.vc[size_t(li)], s.cap, 1, true, 0);
-    enc_qmv(e, L.o, attn_out_, yb_, nullptr, nullptr);
+    enc_one(e, {{&L.o, yb_}}, attn_out_);
     return;
   }
   enc_qsa(e, s, F, iqk_, F.iqk.N, 1, pos, s.ixk[size_t(li)], s.ixb[size_t(li)]);
   if (qsa_sparse(pos)) {  // the selected blocks only
     enc_qsa_select(e, s.ixb[size_t(li)], 1, pos, 0);
     enc_attn_sparse(e, s.kc[size_t(li)], s.vc[size_t(li)], s.cap, 1, true, 0);
-    enc_qmv(e, L.o, attn_out_, yb_, nullptr, nullptr);
+    enc_one(e, {{&L.o, yb_}}, attn_out_);
     return;
   }
   // dense attention over [0, pos] (exact while pos + 1 <= budget + ratio - 1)
@@ -1617,7 +1646,7 @@ void Qwen4Exp::enc_attn4(Encoder& e, Seq& s, int li, const Layer& L, const Qwen4
   e.buf(0, part_o_); e.buf(1, part_ml_); e.buf(2, qg_); e.buf(3, attn_out_);
   e.val(4, dp);
   e.dispatch(cfg_.hq, 1, 1, cfg_.head_dim);
-  enc_qmv(e, L.o, attn_out_, yb_, nullptr, nullptr);
+  enc_one(e, {{&L.o, yb_}}, attn_out_);
 }
 
 // MoE of one row (u = the block input, fp32): router + shared gate, top-k, the fused 4-bit expert kernels (Q2_0
@@ -1632,7 +1661,8 @@ void Qwen4Exp::enc_moe4(Encoder& e, const Layer& L, const Buffer& u) {
   const bool q20 = L.eg.q20;  // check_formats: all three Q2_0 and a 4-bit shared expert
   if (!q20 && !(L.eg.q4() && L.eu.q4() && L.ed.q4() && L.sg.q4() && L.su.q4() && L.sd.q4())) {
     if (u.mtl != xrn_.mtl) fatal("enc_moe4: the input must be xrn_");
-    enc_moe_rows(e, L, 1, yb_, false, &xrn_);
+    if (nx_moe_ok(L)) enc_moe_nx(e, L, 1);
+    else enc_moe_rows(e, L, 1, yb_, false, &xrn_);
     return;
   }
   constexpr uint32_t nsg = 8, gu_rows = 2, rows = 2;
@@ -1683,7 +1713,7 @@ void Qwen4Exp::enc_moe4(Encoder& e, const Layer& L, const Buffer& u) {
 // The n-gram block of R rows (decode / verify): key / value projections of the staged rows, then ple_rows
 void Qwen4Exp::enc_ple_rows(Encoder& e, Seq& s, int R, int pos0, const Buffer& rows) {
   if (R == 1) {
-    enc_qmv_multi(e, {{&ple_key_, ple_k_}, {&ple_val_, ple_v_}}, rows, nullptr);
+    enc_one(e, {{&ple_key_, ple_k_}, {&ple_val_, ple_v_}}, rows);
   } else {
     enc_rows(e, {{&ple_key_, ple_k_}, {&ple_val_, ple_v_}}, rows, R);
   }

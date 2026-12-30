@@ -14,7 +14,7 @@ set(ALL "${COMMON}\n")
 # points and supply no declarations needed by the format instantiations.
 set(BASE_ONLY
   clover.metal exl3moe.metal qwen4.metal verify8_fuse.metal
-  verify8_packed_coeff.metal vit.metal zq2moe.metal zqwen4v.metal)
+  verify8_packed_coeff.metal vit.metal zq2moe.metal zqwen4v.metal zqwen4x.metal)
 foreach(m ${METALS})
   file(READ ${m} BODY)
   string(REGEX REPLACE "#include \"(common|kv_int8)\\.h\"" "" BODY "${BODY}")

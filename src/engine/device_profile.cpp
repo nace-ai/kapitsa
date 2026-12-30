@@ -180,6 +180,12 @@ const DefaultRow kDefaults[] = {
     // +20-22%, prefill +8-16%; 192 step rows 1 flip, mean KL 2.0e-3 (within the fast fallback bar).
     {"ink2_q8_fast", Knob::kInk2Q8Fast, ModelClass::kOther, DefaultScope::kAll, nullptr, "on", 20, 29, false,
      "Mac mini M6 (+29.2%, -1.04 GB), M5 Pro (+20-22%); fast profile only", true},
+    // Qwen4's narrow-lane decode and verify kernels (src/kernels/zqwen4x.metal, NI_NX): the 8-bit projections, the gated
+    // residual and the 4-bit experts with one word of weights a lane, each read once for every token row. Qwen4-35B-A3B
+    // 4-bit, MTP depth 2, ni_run, 5 prompts, interleaved A B A B: M2 Max (30 cores) +47 to +49%, M4 Pro (16 cores) +32 to
+    // +36%. Macs with matrix units were not run.
+    {"narrow_lanes", Knob::kNarrowLanes, ModelClass::kOther, DefaultScope::kNoMatrix, nullptr, "on", 32, 49, false,
+     "M2 Max (+47-49%), M4 Pro (+32-36%)", true},
 };
 
 bool guard_matches(const char* id, const DeviceProfile& dev) {
@@ -264,6 +270,7 @@ bool default_matches(const DefaultRow& row, const DeviceProfile& dev) {
     case DefaultScope::kAneBuiltinNonMatrix:
       return dev.ane && ane_builtin_share(dev.name) && dev.chip != ChipClass::kMatrix && dev.chip != ChipClass::kWide;
     case DefaultScope::kLegacy: return dev.chip == ChipClass::kLegacy;
+    case DefaultScope::kNoMatrix: return dev.chip == ChipClass::kLegacy || dev.chip == ChipClass::kSimd;
     case DefaultScope::kSimd: return dev.chip == ChipClass::kSimd;
     case DefaultScope::kMatrix: return dev.chip == ChipClass::kMatrix || dev.chip == ChipClass::kWide;
     case DefaultScope::kWide: return dev.chip == ChipClass::kWide;
@@ -281,6 +288,7 @@ const char* scope_name(const DefaultRow& row) {
     case DefaultScope::kAll: return "all";
     case DefaultScope::kAneBuiltinNonMatrix: return "ane-builtin-nonmatrix";
     case DefaultScope::kLegacy: return "legacy";
+    case DefaultScope::kNoMatrix: return "no-matrix";
     case DefaultScope::kSimd: return "simd";
     case DefaultScope::kMatrix: return "matrix";
     case DefaultScope::kWide: return "wide";

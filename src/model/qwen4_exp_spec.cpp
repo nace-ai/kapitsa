@@ -45,6 +45,99 @@ struct HcParams {
 
 }  // namespace
 
+bool Qwen4Exp::narrow_lanes() {
+  static const bool on = [] {
+    const char* v = getenv("NI_NX");
+    return v && *v ? atoi(v) > 0 : default_on(Knob::kNarrowLanes, ModelFacts{});
+  }();
+  return on;
+}
+
+// Up to four 8-bit matrices of one K over R rows on qmvx_multi: 4 weight rows a simdgroup up to 4 token rows, 3 for 5
+// and 6 (more rows: two passes)
+void Qwen4Exp::enc_rows_nx(Encoder& e, const std::vector<const RowSeg*>& segs, const Buffer& x, int R, uint32_t x_ld) {
+  struct {
+    uint32_t K, R, nseg, x_ld, N[4], tg_begin[5], bits[4], y_ld[4], add[4];
+  } p{};
+  p.K = segs[0]->L->K;
+  p.nseg = uint32_t(segs.size());
+  p.x_ld = x_ld;
+  for (int r0 = 0, n = 0; r0 < R; r0 += n) {
+    n = R - r0 > 8 ? 6 : R - r0 > 6 ? 4 : R - r0;
+    const uint32_t tg_rows = n > 4 ? 6 : 8;
+    e.use(pipe4("qmvx_multi_t" + std::to_string(n)));
+    p.R = uint32_t(n);
+    uint32_t tg = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      const RowSeg& sg = *segs[std::min(i, segs.size() - 1)];
+      const uint32_t y_ld = sg.y_ld ? sg.y_ld : sg.L->N;
+      if (i < segs.size()) {
+        p.N[i] = sg.L->N;
+        p.bits[i] = 8;
+        p.y_ld[i] = y_ld;
+        p.add[i] = sg.add ? 1u : 0u;
+        p.tg_begin[i] = tg;
+        tg += (sg.L->N + tg_rows - 1) / tg_rows;
+      }
+      e.buf(int(i * 4 + 0), sg.L->w->buf);
+      e.buf(int(i * 4 + 1), sg.L->s->buf);
+      e.buf(int(i * 4 + 2), sg.L->b->buf);
+      e.buf(int(i * 4 + 3), sg.y, size_t(r0) * y_ld * 4);
+    }
+    p.tg_begin[segs.size()] = tg;
+    e.buf(16, x, size_t(r0) * x_ld * 4);
+    e.val(17, p);
+    e.dispatch(tg, 1, 1, 64);
+  }
+}
+
+void Qwen4Exp::enc_one(Encoder& e, const std::vector<RowSeg>& segs, const Buffer& x) {
+  if (narrow_lanes()) {
+    enc_rows(e, segs, x, 1);
+    return;
+  }
+  std::vector<Seg> s;
+  for (const RowSeg& r : segs) s.push_back({r.L, r.y});
+  if (s.size() == 1) enc_qmv(e, *s[0].L, x, s[0].y, nullptr, nullptr);
+  else enc_qmv_multi(e, s, x, nullptr);
+}
+
+bool Qwen4Exp::nx_moe_ok(const Layer& L) const {
+  const auto& c = cfg_;
+  return narrow_lanes() && !L.eg.exl3 && !L.eg.iq && !L.eg.q20 && L.eg.q4() && L.eu.q4() && L.ed.q4() && L.sg.q8() &&
+         L.su.q8() && L.sd.q8() && L.router.q8() && L.shared_gate.q8() && c.hidden % 256 == 0 && c.moe_I % 256 == 0 &&
+         c.shared_I == c.moe_I && c.experts <= 512 && c.top_k <= 16;
+}
+
+// router and shared-expert gate on the row kernels, the top-k per row, then moex_gu / moex_down: every row reads its
+// own experts, x and h from device memory
+void Qwen4Exp::enc_moe_nx(Encoder& e, const Layer& L, int R) {
+  const uint32_t D = uint32_t(cfg_.hidden), I = uint32_t(cfg_.moe_I), k = uint32_t(cfg_.top_k);
+  enc_rows(e, {{&L.router, rlog_}, {&L.shared_gate, slog_}}, xrn_, R);
+  kp::Topk tp{uint32_t(cfg_.experts), k, cfg_.norm_topk ? 1u : 0u};
+  e.use(pipe4(cfg_.experts == 256 && k <= 8 ? "moe_topk256_rows" : "moe_topk_rows"));
+  e.buf(0, rlog_); e.buf(1, slog_); e.buf(2, ridx_); e.buf(3, rwts_);
+  e.val(4, tp);
+  e.dispatch(uint32_t(R), 1, 1, 32);
+  kp::Moe mp{D, I, I, k, cfg_.eps};
+  e.use(pipe4("moex_gu_r4"));
+  e.buf(0, L.eg.w->buf); e.buf(1, L.eg.s->buf); e.buf(2, L.eg.b->buf);
+  e.buf(3, L.eu.w->buf); e.buf(4, L.eu.s->buf); e.buf(5, L.eu.b->buf);
+  e.buf(6, L.sg.w->buf); e.buf(7, L.sg.s->buf); e.buf(8, L.sg.b->buf);
+  e.buf(9, L.su.w->buf); e.buf(10, L.su.s->buf); e.buf(11, L.su.b->buf);
+  e.buf(12, xrn_); e.buf(13, eh_);
+  e.val(14, mp);
+  e.buf(15, ridx_);
+  e.dispatch(I / 8, k + 1, uint32_t(R), 64);
+  kp::MoeRowsDown dp{D, I, I, k, 8};
+  e.use(pipe4("moex_down_r4"));
+  e.buf(0, L.ed.w->buf); e.buf(1, L.ed.s->buf); e.buf(2, L.ed.b->buf);
+  e.buf(3, L.sd.w->buf); e.buf(4, L.sd.s->buf); e.buf(5, L.sd.b->buf);
+  e.buf(6, eh_); e.buf(7, ridx_); e.buf(8, rwts_); e.buf(9, yb_);
+  e.val(10, dp);
+  e.dispatch(D / 8, uint32_t(R), 1, 64);
+}
+
 void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffer& x, int R, uint32_t x_ld, bool pair8) {
   if (segs.empty()) return;
   const uint32_t K = segs[0].L->K;
@@ -75,6 +168,12 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
     for (const RowSeg* sg : same) ok = ok && sg->L->K == K;
     if (!ok) {
       for (const RowSeg* sg : same) fallback(*sg);
+      continue;
+    }
+    bool nx = sp0 && narrow_lanes();
+    for (const RowSeg* sg : same) nx = nx && sg->L->q8();
+    if (nx) {
+      enc_rows_nx(e, same, x, R, x_ld ? x_ld : K);
       continue;
     }
     // 4 rows of 4/8-bit — or 8 where the caller asks (pair8: the decode/verify LM head, whose cycle runs the full
@@ -124,6 +223,10 @@ void Qwen4Exp::enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer) 
   }
   const int D = cfg_.hidden, k = cfg_.top_k;
   static const bool old = env_on("NI_ROWS_OLD");
+  if (!old && nx_moe_ok(L)) {
+    enc_moe_nx(e, L, R);
+    return;
+  }
   if (old || cfg_.experts != 512 || k > 16) {
     enc_moe_rows(e, L, R, yb_, mtp_layer, &xrn_);
     return;
@@ -422,12 +525,12 @@ void Qwen4Exp::encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const 
   const bool full_vocab = full_draft_ || bool(s.suppression);
   uint32_t n0 = draft_head_[0].N, n1 = draft_head_[1].N;
   if (full_vocab) {
-    enc_qmv(e, lm_head_, xrn_, dlog_, nullptr, nullptr);
+    enc_one(e, {{&lm_head_, dlog_}}, xrn_);
     n0 = lm_head_.N;
     n1 = 0;
   } else {
-    enc_qmv(e, draft_head_[0], xrn_, dlog_, nullptr, nullptr);
-    enc_qmv(e, draft_head_[1], xrn_, dlog_.view(size_t(n0) * 4, size_t(n1) * 4), nullptr, nullptr);
+    enc_one(e, {{&draft_head_[0], dlog_}}, xrn_);
+    enc_one(e, {{&draft_head_[1], dlog_.view(size_t(n0) * 4, size_t(n1) * 4)}}, xrn_);
   }
   const uint32_t V = n0 + n1, chunk = 2048, ntg = (V + chunk - 1) / chunk;
   enc_token_suppression(e, s, dlog_, 1, int(V), int(V));

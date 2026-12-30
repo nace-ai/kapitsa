@@ -216,6 +216,14 @@ class Qwen4Exp : public Qwen35 {
                 bool pair8 = false);
   // the MoE of R rows of xrn_ into yb_ (router on the row kernels, the 512-expert top-k per row, the experts)
   void enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer);
+  // The narrow-lane kernels (zqwen4x.metal): 8-bit matrices, the 8-bit rank-256 gated residual and the MoE of 4-bit
+  // experts with an 8-bit shared one. NI_NX=1 / 0; default: Macs without matrix units (M1 to M4).
+  static bool narrow_lanes();
+  bool nx_moe_ok(const Layer& L) const;
+  void enc_rows_nx(Encoder& e, const std::vector<const RowSeg*>& segs, const Buffer& x, int R, uint32_t x_ld);
+  void enc_moe_nx(Encoder& e, const Layer& L, int R);  // u in xrn_, added to yb_
+  // matrices of one decode row: enc_rows at one row on the narrow-lane kernels, else enc_qmv_multi
+  void enc_one(Encoder& e, const std::vector<RowSeg>& segs, const Buffer& x);
   // the same with EXL3 routed experts (src/model/moe_exl3.h): the shared expert on the row kernels, then the routed
   // ones
   void enc_moe_exl3_rows(Encoder& e, const Layer& L, int R);
