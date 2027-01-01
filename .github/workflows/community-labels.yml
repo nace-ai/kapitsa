@@ -1,0 +1,36 @@
+# Recompute the labels from GitHub data on the default branch. Never consume a PR artifact,
+# cache, script or checkout. A failed result check still needs the invalid label.
+name: Community benchmark labels
+on:
+  workflow_run:
+    workflows: ["Community benchmark results"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+jobs:
+  label:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/community-bench.yml' &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install jsonschema
+        run: python -m pip install --disable-pip-version-check jsonschema==4.23.0
+      - name: Resolve the open PR and recompute its labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/community_check.py --label-run

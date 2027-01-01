@@ -343,6 +343,12 @@ bad["model"]["precision"] = "6-bit"
 bad_name = "bench/community/results/kapitsa-bench-2026-10-18-m4-pro-qwen3.6-35b-a3b-4bit-dddddd.json"
 contents = {good_name: json.dumps(quick, indent=2), bad_name: json.dumps(bad, indent=2)}
 calls = []
+source = {"id": 42, "full_name": "someone/kapitsa"}
+head = {"repo": source, "sha": "feedface", "ref": "bench/one"}
+pull = {"number": 7, "state": "open", "base": {"ref": "main"}, "head": head, "labels": [{"name": "flagged"}]}
+candidates = [pull]
+advance = False
+results_changed = True
 
 
 class Api(http.server.BaseHTTPRequestHandler):
@@ -359,9 +365,16 @@ class Api(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         calls.append(("GET", u.path, self.headers.get("Accept")))
+        if u.path == "/repos/nace-ai/kapitsa/pulls":
+            assert urllib.parse.parse_qs(u.query)["head"] == ["someone:bench/one"]
+            return self.reply(candidates)
         if u.path == "/repos/nace-ai/kapitsa/pulls/7":
-            return self.reply({"head": {"repo": {"full_name": "someone/kapitsa"}, "sha": "feedface"}, "labels": [{"name": "flagged"}]})
+            if advance and any("/contents/" in c[1] for c in calls):
+                return self.reply(dict(pull, head=dict(head, sha="deadbeef")))
+            return self.reply(pull)
         if u.path == "/repos/nace-ai/kapitsa/pulls/7/files":
+            if not results_changed:
+                return self.reply([{"filename": "README.md", "status": "modified"}])
             return self.reply([{"filename": good_name, "status": "added"}, {"filename": bad_name, "status": "added"},
                                {"filename": "README.md", "status": "modified"}])
         if u.path.startswith("/repos/someone/kapitsa/contents/"):
@@ -397,10 +410,45 @@ check("✅" in rep and "❌" in rep and "precision '6-bit'" in rep, "--github: t
 check("README.md" in rep, "--github: other files the pull request changes are mentioned")
 gets = [c for c in calls if c[0] == "GET" and "/contents/" in c[1]]
 check(len(gets) == 2 and all(c[2] == "application/vnd.github.raw" for c in gets), "--github: the result files read as data at the head commit")
+check(all(c[0] == "GET" for c in calls), "the PR check never writes labels")
+event = os.path.join(tmp, "run.json")
+with open(event, "w") as f:
+    json.dump({"workflow_run": {"head_repository": source, "head_branch": head["ref"],
+                                "head_sha": head["sha"], "pull_requests": []}}, f)
+env.update(GITHUB_EVENT_PATH=event, GITHUB_EVENT_NAME="workflow_run")
+del env["PR_NUMBER"]
+
+
+def run_labels():
+    calls.clear()
+    result = subprocess.run([sys.executable, os.path.join(REPO, "tools", "community_check.py"), "--label-run"],
+                            env=env, capture_output=True, text=True, timeout=120)
+    check(result.returncode == 0, "label job completed", result.stderr[-300:])
+
+
+for case, candidates in [
+    ("stale", [dict(pull, head=dict(head, sha="deadbeef"))]),
+    ("closed", [dict(pull, state="closed")]),
+    ("wrong repository", [dict(pull, head=dict(head, repo={"id": 43}))]),
+    ("wrong base", [dict(pull, base={"ref": "other"})]),
+    ("ambiguous", [pull, pull]),
+]:
+    run_labels()
+    check(all(c[0] == "GET" for c in calls), case + " run cannot write labels")
+candidates = [pull]
+results_changed = False
+run_labels()
+check(all(c[0] == "GET" for c in calls), "an unrelated PR cannot change labels")
+results_changed = True
+advance = True
+run_labels()
+check(all(c[0] == "GET" for c in calls), "a push during validation suppresses stale labels")
+advance = False
+run_labels()
 set_labels = [c for c in calls if c[0] == "POST" and c[1] == "/repos/nace-ai/kapitsa/issues/7/labels"]
 check(set_labels and set(set_labels[0][2]["labels"]) == {"benchmark", "invalid", "quick", "contention"},
-      "--github: labels benchmark, invalid, quick, contention", str(set_labels))
-check(("DELETE", "/repos/nace-ai/kapitsa/issues/7/labels/flagged", None) in calls, "--github: a stale label it manages is removed")
+      "--label-run: labels benchmark, invalid, quick, contention", str(set_labels))
+check(("DELETE", "/repos/nace-ai/kapitsa/issues/7/labels/flagged", None) in calls, "--label-run: a stale label it manages is removed")
 srv.shutdown()
 
 shutil.rmtree(tmp, ignore_errors=True)

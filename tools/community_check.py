@@ -4,7 +4,8 @@
   python3 tools/community_check.py FILE.json...      check result files (exit 1 if one fails)
   python3 tools/community_check.py --github          in CI (.github/workflows/community-bench.yml): the results a pull
                                                      request adds, read as data through the API (none of its code runs),
-                                                     checked, the pull request labeled, a report in the job summary
+                                                     checked, with a report in the job summary
+  python3 tools/community_check.py --label-run       recompute labels after a PR check on the default branch
 
 A result passes when it validates against bench/community/schema.json (needs `pip install jsonschema`; --no-schema
 skips it) and is plausible: a Kapitsa version that was released (a v<version> tag) or is the current one in
@@ -293,11 +294,41 @@ def api(path, token, method="GET", data=None, accept="application/vnd.github+jso
     return json.loads(body) if accept.endswith("json") and body else body
 
 
-def github(schema):
-    """The pull request's result files (read through the API, never checked out), checked; the pull request labeled."""
+def matching_pr(run, repo, token):
+    """Fork runs can have an empty pull_requests array. Resolve the exact open head instead."""
+    source = run.get("head_repository") or {}
+    branch, sha = run.get("head_branch"), run.get("head_sha")
+    if not source.get("full_name") or not source.get("id") or not branch or not sha:
+        return None
+    owner = source["full_name"].split("/")[0]
+    query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{branch}", "per_page": 100})
+    pulls = api(f"repos/{repo}/pulls?{query}", token)
+    matches = [p["number"] for p in pulls if p["state"] == "open" and p["base"]["ref"] == "main"
+               and p["head"]["sha"] == sha and p["head"]["ref"] == branch
+               and (p["head"].get("repo") or {}).get("id") == source["id"]]
+    return matches[0] if len(matches) == 1 else None
+
+
+def github(schema, label_run=False):
+    """Validate PR data. Only the default-branch workflow_run may update labels."""
     token, repo = os.environ["GH_TOKEN"], os.environ["GITHUB_REPOSITORY"]
-    number = int(os.environ["PR_NUMBER"])
+    if label_run:
+        if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run":
+            raise SystemExit("label updates require workflow_run")
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+            run = json.load(f)["workflow_run"]
+        number = matching_pr(run, repo, token)
+        if number is None:
+            print("No unique open PR for this run, skipping labels")
+            return 0
+        expected = run["head_sha"]
+    else:
+        number = int(os.environ["PR_NUMBER"])
+        expected = os.environ.get("EXPECTED_HEAD")
     pr = api(f"repos/{repo}/pulls/{number}", token)
+    if expected and (pr.get("state") != "open" or pr["head"]["sha"] != expected):
+        print("PR closed or updated, skipping stale run")
+        return 0
     head_repo, head_sha = pr["head"]["repo"]["full_name"], pr["head"]["sha"]
     files, page = [], 1
     while True:
@@ -306,6 +337,9 @@ def github(schema):
         if len(batch) < 100:
             break
         page += 1
+    if label_run and not any(f["filename"].startswith("bench/community/results/") for f in files):
+        print("No benchmark changes, skipping labels")
+        return 0
     items, other = [], []
     for f in files:
         name = f["filename"]
@@ -330,6 +364,15 @@ def github(schema):
     with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as fh:
         fh.write(summary)
     print(summary)
+    if not label_run:
+        return 0 if ok else 1
+    # Reading result files may take time. Recheck before making any writes.
+    pr = api(f"repos/{repo}/pulls/{number}", token)
+    if (pr["state"] != "open" or pr["head"]["sha"] != expected or pr["base"]["ref"] != "main"
+            or (pr["head"].get("repo") or {}).get("id") != run["head_repository"]["id"]
+            or pr["head"]["ref"] != run["head_branch"]):
+        print("PR changed during validation, skipping labels")
+        return 0
     # labels: create the ones missing, then set this pull request's (only the ones this check manages)
     for name in labels:
         color, desc = LABELS[name]
@@ -346,12 +389,13 @@ def github(schema):
             pass
     if labels - current:
         api(f"repos/{repo}/issues/{number}/labels", token, "POST", {"labels": sorted(labels - current)})
-    return 0 if ok else 1
+    return 0  # The read-only job reports validation failures.
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("files", nargs="*", help="result files to check")
+    ap.add_argument("--label-run", action="store_true", help="recompute labels for a completed PR run")
     ap.add_argument("--github", action="store_true", help="check a pull request's results in CI (env GH_TOKEN, GITHUB_REPOSITORY, PR_NUMBER)")
     ap.add_argument("--no-schema", action="store_true", help="skip the schema (when jsonschema is not installed)")
     ap.add_argument("--no-git", action="store_true", help="known versions from CMakeLists.txt only, not the git tags")
@@ -363,8 +407,8 @@ def main():
         except ImportError:
             raise SystemExit("the schema check needs jsonschema: pip install jsonschema (or --no-schema)")
         schema = json.load(open(os.path.join(COMMUNITY, "schema.json"), encoding="utf-8"))
-    if a.github:
-        return github(schema)
+    if a.github or a.label_run:
+        return github(schema, a.label_run)
     if not a.files:
         ap.error("name result files, or --github")
     report, ok = check_texts([(f, open(f, encoding="utf-8").read()) for f in a.files], schema, not a.no_git)
