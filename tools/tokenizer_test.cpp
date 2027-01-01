@@ -384,7 +384,7 @@ void check_o200k_pretokenizer() {
       "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|"
       "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|"
       "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-  for (const auto* piece : {"234", "345", "234567", "567", "12345", "123456", "4567",
+  for (const auto* piece : {"234", "345", "234567", "567", "12345", "123456", "4567", "00", "000", "0000123",
                             "\u0661", "\u0662\u0663\u0664", "\u0661\u0662\u0663\u0664"}) add(piece);
   tj["model"]["vocab"] = vocab;
   tj["pre_tokenizer"] = make_pt(nano);
@@ -396,12 +396,27 @@ void check_o200k_pretokenizer() {
     auto got = mtok.encode(text);
     check(got == want, "Nano digit split " + text, "ids " + ids_str(got) + ", want " + ids_str(want));
   };
+  digits("1", {"1"});
+  digits("12", {"12"});
+  digits("123", {"123"});
+  digits("0000123", {"0", "000", "123"});
   digits("1234", {"1", "234"});
   digits("12345", {"12", "345"});
   digits("123456", {"123", "456"});
   digits("1234567", {"1", "234", "567"});
   digits("\u0661\u0662\u0663\u0664", {"\u0661", "\u0662\u0663\u0664"});
   digits("1234.12345", {"1", "234", ".", "12", "345"});
+
+  // A single changed bound must not activate Nano's right-grouping rule.
+  std::string near = nano;
+  near.replace(near.find("{1,2}"), 5, "{1,3}");
+  tj["pre_tokenizer"] = make_pt(near);
+  ni::Tokenizer other;
+  load(other, tj);
+  const auto got = other.encode("1234");
+  const std::vector<int> want = {other.find(byte_level("1")), other.find(byte_level("2")),
+                                 other.find(byte_level("3")), other.find(byte_level("4"))};
+  check(got == want, "near-match regex does not select Nano", "ids " + ids_str(got));
 }
 
 }  // namespace
