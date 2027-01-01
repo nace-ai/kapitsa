@@ -28,6 +28,7 @@ Writing: tokens per second of a 512-token coding answer, median of the runs (5, 
 | [Mac Studio (2025) · M3 Ultra 80-core GPU · 512 GB](#mac-studio-2025--m3-ultra-80-core-gpu--512-gb) | 5 |
 | [Mac Studio (2025) · M4 Max 40-core GPU · 48 GB](#mac-studio-2025--m4-max-40-core-gpu--48-gb) | 2 |
 | [Mac Studio (2025) · M4 Max 40-core GPU · 128 GB](#mac-studio-2025--m4-max-40-core-gpu--128-gb) | 2 |
+| [MacBook Air (13-inch, M4, 2025) · M4 8-core GPU · 16 GB](#macbook-air-13-inch-m4-2025--m4-8-core-gpu--16-gb) | 1 |
 | [MacBook Pro (14-inch, 2025) · M5 10-core GPU · 32 GB](#macbook-pro-14-inch-2025--m5-10-core-gpu--32-gb) | 8 |
 | [Mac mini (2024) · M4 10-core GPU · 24 GB](#mac-mini-2024--m4-10-core-gpu--24-gb) | 2 |
 | [Mac mini (2024) · M4 10-core GPU · 32 GB](#mac-mini-2024--m4-10-core-gpu--32-gb) | 1 |
@@ -481,6 +482,14 @@ Writing: tokens per second of a 512-token coding answer, median of the runs (5, 
 | Run | Writing, T = 0.6 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- | --- |
 | [2026-10-26](results/kapitsa-bench-2026-10-26-m4-max-qwen3.6-35b-a3b-8bit-b9ed27.json) | 184.9 tok/s | 202.4 tok/s | 2,214 tok/s | 1,863 tok/s | 0.04 s | 0.07 s | 37.4 GB | pass | KFlash | 0.2.17 | 15.7.7 | – |
+
+## MacBook Air (13-inch, M4, 2025) · M4 8-core GPU · 16 GB
+
+### Qwen3.5 9B · 4-bit
+
+| Run | Writing, T = 0.6 | Writing, greedy | Reading 4K | Reading 16K | Follow-up 4K | Follow-up 16K | Peak memory | Tool calls | Decoding | Kapitsa | macOS | Flags |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- | --- |
+| [2026-12-26](results/kapitsa-bench-2026-12-26-m4-qwen3.5-9b-4bit-9d3d68.json) | 22.8 tok/s | 25.1 tok/s | 94 tok/s | 90 tok/s | 0.24 s | 0.36 s | 8.2 GB | pass | KFlash | 0.2.43 | 27.3.1 | on battery, Low Power Mode |
 
 ## MacBook Pro (14-inch, 2025) · M5 10-core GPU · 32 GB
 
