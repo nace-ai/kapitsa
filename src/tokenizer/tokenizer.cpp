@@ -139,7 +139,7 @@ inline bool is_Lmo(uint32_t c) { return c >= 0x80 && in_table(kModOther, c); }  
 // |\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // Each alternative is matched as the regex engine does (first alternative that matches, greedy with
 // backtracking): A* B+ backtracks A* until a B follows.
-void pretokenize_word_split(const std::string& s, std::vector<std::string>& out, bool o200k) {
+void pretokenize_word_split(const std::string& s, std::vector<std::string>& out, bool o200k, bool mistral5 = false) {
   std::vector<CP> cps = to_cps(s);
   const size_t n = cps.size();
   auto at = [&](size_t i) { return cps[i].c; };
@@ -179,6 +179,17 @@ void pretokenize_word_split(const std::string& s, std::vector<std::string>& out,
       if (a_end == j0) continue;
       while (B(a_end)) ++a_end;
       j = contraction(a_end);
+    }
+    if (mistral5 && j == i && is_N(at(i))) {
+      size_t end = i+1;
+      while (end < n && is_N(at(end))) ++end;
+      for (size_t z=i; z<end;) {
+        size_t next=z+1+(end-z-1)%3;
+        out.emplace_back(s.substr(cps[z].off, (next==n ? s.size() : cps[next].off)-cps[z].off));
+        z=next;
+      }
+      i=end;
+      continue;
     }
     // 3. \p{N} (Tekken) or \p{N}{1,3} (O200k)
     if (j == i && is_N(at(i))) {
@@ -460,6 +471,11 @@ void Tokenizer::load(const std::string& path) {
       "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|"
       "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|"
       "\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+  static const std::string kMistral5 = [] {
+    std::string p(kTekken);
+    p.replace(p.find(R"(|\p{N}|)"), 7, R"(|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|)");
+    return p;
+  }();
   static const char* kO200k =
       "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
       "(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
@@ -486,6 +502,7 @@ void Tokenizer::load(const std::string& path) {
             p.value("behavior", "") == "Isolated" && !p.value("invert", false)) {
           const std::string& re = p["pattern"]["Regex"].get_ref<const std::string&>();
           if (re == kTekken) split_ = Split::Tekken;
+          else if (re == kMistral5) split_ = Split::Mistral5;
           else if (re == kO200k) split_ = Split::O200k;
         }
   }
@@ -563,7 +580,7 @@ void Tokenizer::load(const std::string& path) {
     added_id_[id] = true;
   }
   std::sort(added_.begin(), added_.end(), [](auto& x, auto& y) { return x.first.size() > y.first.size(); });
-  const char* split_name = split_ == Split::O200k ? "o200k"
+  const char* split_name = split_ == Split::Mistral5 ? "mistral5" : split_ == Split::O200k ? "o200k"
                          : split_ == Split::Tekken ? "tekken"
                          : split_ == Split::Flint ? "flint"
                          : "qwen";
@@ -693,6 +710,7 @@ void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out) con
   if (text.empty()) return;
   std::vector<std::string> words;
   if (split_ == Split::Flint) pretokenize_flint(nfc_ ? nfc(text) : text, words);
+  else if (split_ == Split::Mistral5) pretokenize_word_split(nfc_ ? nfc(text) : text, words, false, true);
   else if (split_ == Split::Tekken) pretokenize_tekken(nfc_ ? nfc(text) : text, words);
   else if (split_ == Split::O200k) pretokenize_o200k(nfc_ ? nfc(text) : text, words);
   else pretokenize(nfc_ ? nfc(text) : text, words);
