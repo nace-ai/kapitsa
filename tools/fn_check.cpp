@@ -28,6 +28,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1292,6 +1293,234 @@ void test_hc_timing() {
   }
 }
 
+// x-time: the narrow-lane kernels (zqwen4x.metal) at Qwen4-35B-A3B's shape (D 2048, S 4, rank 256, 8-bit; 256 4-bit
+// experts of 512, top 8, an 8-bit shared one) against the kernels they replace: times over weight sets streamed from
+// DRAM (best of 4) and the largest relative difference of the outputs. FN_X=hc | moe | qmv runs one part. FN_X_NEW=1: the
+// MoE part without the kernels it compares with, whose static threadgroup memory Metal's validation layer refuses.
+void x_weights(Buf& W, Buf& S, Buf& B, float sc, int bits) {
+  uint64_t z = rng();
+  for (size_t i = 0; i < W.n; ++i) W.b.as<uint32_t>()[i] = uint32_t((z = z * 6364136223846793005ull + 1442695040888963407ull) >> 32);
+  for (size_t i = 0; i < S.n; ++i) S.u16()[i] = f32_to_bf16(sc * (1.0f + 0.1f * float(i % 7)));
+  for (size_t i = 0; i < B.n; ++i) B.u16()[i] = f32_to_bf16(-sc * float(1 << (bits - 1)) * (0.9f + 0.05f * float(i % 5)));
+}
+double x_time(uint32_t n, const std::function<void(Encoder&, uint32_t)>& pass) {
+  double best = 1e30;
+  for (int t = 0; t < 5; ++t) {
+    auto e = Gpu::get().begin();
+    for (uint32_t l = 0; l < n; ++l) pass(*e, l);
+    e->commit_and_wait();
+    const double us = e->gpu_ms() * 1000.0 / n;
+    if (t) best = std::min(best, us);
+  }
+  return best;
+}
+double x_diff(Buf& a, Buf& b, size_t n) {  // max |a - b| over the rms of a
+  double ss = 0, e = 0;
+  for (size_t i = 0; i < n; ++i) ss += double(a.f()[i]) * a.f()[i];
+  const double rms = std::sqrt(ss / double(n)) + 1e-30;
+  for (size_t i = 0; i < n; ++i) {
+    const double d = std::fabs(double(a.f()[i]) - b.f()[i]);
+    e = std::max(e, std::isfinite(d) ? d : 1e30);
+  }
+  return e / rms;
+}
+void test_x_hc() {
+  const uint32_t D = 2048, S = 4, SD = S * D, RK = 256, G = 64, KC = SD / 1024, NL = 64;
+  std::vector<std::unique_ptr<Buf>> Wd, Sd, Bd, Wu, Su, Bu;
+  for (uint32_t l = 0; l < NL; ++l) {
+    Wd.emplace_back(new Buf(size_t(RK) * SD / 4)); Sd.emplace_back(new Buf(RK * SD / G, 2)); Bd.emplace_back(new Buf(RK * SD / G, 2));
+    Wu.emplace_back(new Buf(size_t(SD) * RK / 4)); Su.emplace_back(new Buf(SD * RK / G, 2)); Bu.emplace_back(new Buf(SD * RK / G, 2));
+    x_weights(*Wd[l], *Sd[l], *Bd[l], 0.0003f, 8), x_weights(*Wu[l], *Su[l], *Bu[l], 0.0006f, 8);
+  }
+  auto& gpu = Gpu::get();
+  for (uint32_t R = 1; R <= 6; ++R) {
+    Buf X(R * SD), y(R * D), injp(R * S), w(SD), winj(S * SD, 2);
+    X.fill(-2, 2), y.fill(-1, 1), injp.fill(0, 2), w.fill(0.5f, 1.5f), winj.fill_bf16(-0.05f, 0.05f);
+    struct { uint32_t R, D, S, rank, kc, u_ld, has_y, has_inj; float eps; } p{R, D, S, RK, KC, D, 1, 1, 1e-6f};
+    struct Out { Buf X, y, u, inj, part, X2, stat; };
+    auto make = [&] { return std::unique_ptr<Out>(new Out{Buf(R * SD), Buf(R * D), Buf(R * D), Buf(R * S), Buf(KC * R * RK * 2), Buf(R * SD), Buf(R * KC * 10)}); };
+    auto down = [&](Encoder& e, const std::string& k, Out& o, uint32_t l, uint32_t gx, uint32_t gy, uint32_t tx) {
+      e.use(gpu.pipeline(k));
+      e.buf(0, X.b); e.buf(1, y.b); e.buf(2, injp.b); e.buf(3, w.b); e.buf(4, winj.b); e.buf(5, Wd[l]->b);
+      e.buf(6, Sd[l]->b); e.buf(7, Bd[l]->b); e.buf(8, o.part.b); e.buf(9, o.X2.b); e.buf(10, o.stat.b); e.val(11, p);
+      e.dispatch(gx, gy, 1, tx);
+    };
+    auto up = [&](Encoder& e, const std::string& k, Out& o, uint32_t l, uint32_t gx, uint32_t tx) {
+      e.use(gpu.pipeline(k));
+      e.buf(0, o.part.b); e.buf(1, o.X2.b); e.buf(2, o.stat.b); e.buf(3, w.b); e.buf(4, Wu[l]->b); e.buf(5, Su[l]->b);
+      e.buf(6, Bu[l]->b); e.buf(7, o.u.b); e.buf(8, o.X.b); e.buf(9, o.y.b); e.buf(10, o.inj.b); e.val(11, p);
+      e.dispatch(gx, 1, 1, tx);
+    };
+    auto o0 = make();
+    const std::string u0 = R == 1 ? "hc_up_mix3_c2_b8" : "hc_up_mix4_c4_b8";
+    const uint32_t ug = R == 1 ? D / 32 : D / 64;
+    if (R <= 4) {
+      const double td = x_time(NL, [&](Encoder& e, uint32_t l) { down(e, "hc_down_sk3_n2_b8", *o0, l, RK / 16, KC, 256); });
+      const double tu = x_time(NL, [&](Encoder& e, uint32_t l) { up(e, u0, *o0, l, ug, 256); });
+      const double tb = x_time(NL, [&](Encoder& e, uint32_t l) {
+        down(e, "hc_down_sk3_n2_b8", *o0, l, RK / 16, KC, 256);
+        up(e, u0, *o0, l, ug, 256);
+      });
+      printf("hc R=%u old: down %.1f up %.1f pair %.1f us\n", R, td, tu, tb);
+    } else {  // no old kernel takes 5 or 6 rows: rows 0-3, then the rest
+      printf("hc R=%u\n", R);
+      for (uint32_t r0 = 0; r0 < R; r0 += 4) {
+        const uint32_t n = std::min(4u, R - r0);
+        auto q = p;
+        q.R = n;
+        auto e = gpu.begin();
+        e->use(gpu.pipeline("hc_down_sk3_n2_b8"));
+        e->buf(0, X.b, size_t(r0) * SD * 4); e->buf(1, y.b, size_t(r0) * D * 4); e->buf(2, injp.b, size_t(r0) * S * 4);
+        e->buf(3, w.b); e->buf(4, winj.b); e->buf(5, Wd[NL - 1]->b); e->buf(6, Sd[NL - 1]->b); e->buf(7, Bd[NL - 1]->b);
+        e->buf(8, o0->part.b); e->buf(9, o0->X2.b); e->buf(10, o0->stat.b); e->val(11, q);
+        e->dispatch(RK / 16, KC, 1, 256);
+        e->use(gpu.pipeline(n == 1 ? "hc_up_mix3_c2_b8" : "hc_up_mix4_c4_b8"));
+        e->buf(0, o0->part.b); e->buf(1, o0->X2.b); e->buf(2, o0->stat.b); e->buf(3, w.b); e->buf(4, Wu[NL - 1]->b);
+        e->buf(5, Su[NL - 1]->b); e->buf(6, Bu[NL - 1]->b); e->buf(7, o0->u.b, size_t(r0) * D * 4);
+        e->buf(8, o0->X.b, size_t(r0) * SD * 4); e->buf(9, o0->y.b, size_t(r0) * D * 4);
+        e->buf(10, o0->inj.b, size_t(r0) * S * 4); e->val(11, q);
+        e->dispatch(n == 1 ? D / 32 : D / 64, 1, 1, 256);
+        e->commit_and_wait();
+      }
+    }
+    const std::string T = "_t" + std::to_string(R);
+    auto mid = [&](Encoder& e, Out& o) {
+      e.use(gpu.pipeline("hcx_mid"));
+      e.buf(0, o.part.b); e.buf(1, o.stat.b); e.buf(2, o.inj.b); e.val(3, p);
+      e.dispatch(RK / 128, R, 1, 32);
+    };
+    for (uint32_t rows : {R > 4 ? 2u : 4u})
+      for (uint32_t wr : {R > 2 ? 2u : 4u}) {
+        auto o1 = make();
+        const std::string kd = "hcx_down" + T + "_r" + std::to_string(rows), ku = "hcx_up" + T + "_w" + std::to_string(wr);
+        const uint32_t dg = ((RK / rows + 1) * KC + 1) / 2;
+        const double nd = x_time(NL, [&](Encoder& e, uint32_t l) { down(e, kd, *o1, l, dg, 1, 64); });
+        const double nm = x_time(NL, [&](Encoder& e, uint32_t) { mid(e, *o1); });
+        const double nu = x_time(NL, [&](Encoder& e, uint32_t l) { up(e, ku, *o1, l, D / 16, 64); });
+        const double nb = x_time(NL, [&](Encoder& e, uint32_t l) {
+          down(e, kd, *o1, l, dg, 1, 64);
+          mid(e, *o1);
+          up(e, ku, *o1, l, D / 16, 64);
+        });
+        const double err = std::max({x_diff(o0->X, o1->X, R * SD), x_diff(o0->u, o1->u, R * D), x_diff(o0->inj, o1->inj, R * S)});
+        printf("   %s %.1f  mid %.1f  %s %.1f  all %.1f us  diff %.1e  (tptg %u %u)\n", kd.c_str(), nd, nm, ku.c_str(), nu, nb,
+               err, gpu.pipeline(kd).max_threads, gpu.pipeline(ku).max_threads);
+        if (!(err < 1e-4)) ++g_fail;
+      }
+  }
+}
+void test_x_moe() {
+  const uint32_t D = 2048, I = 512, k = 8, E = 256, G = 64, NL = 48;
+  Buf gw(size_t(E) * I * D / 8), gs(size_t(E) * I * D / G, 2), gb(size_t(E) * I * D / G, 2);
+  Buf uw(size_t(E) * I * D / 8), us(size_t(E) * I * D / G, 2), ub(size_t(E) * I * D / G, 2);
+  Buf dw(size_t(E) * I * D / 8), ds(size_t(E) * I * D / G, 2), db(size_t(E) * I * D / G, 2);
+  Buf sgw(I * D / 4), sgs(I * D / G, 2), sgb(I * D / G, 2), suw(I * D / 4), sus(I * D / G, 2), sub(I * D / G, 2);
+  Buf sdw(I * D / 4), sds(I * D / G, 2), sdb(I * D / G, 2);
+  x_weights(gw, gs, gb, 0.004f, 4), x_weights(uw, us, ub, 0.004f, 4), x_weights(dw, ds, db, 0.004f, 4);
+  x_weights(sgw, sgs, sgb, 0.0003f, 8), x_weights(suw, sus, sub, 0.0003f, 8), x_weights(sdw, sds, sdb, 0.0003f, 8);
+  struct { uint32_t D, I, SI, k; float eps; } mp{D, I, I, k, 1e-6f};
+  struct { uint32_t D, I, SI, k, sb; } dp{D, I, I, k, 8};
+  auto& gpu = Gpu::get();
+  for (uint32_t R = 1; R <= 6; ++R) {
+    Buf x(R * D), idx(NL * R * k), wts(R * (k + 1)), h0(R * (k + 1) * I), h1(R * (k + 1) * I), y0(R * D), y1(R * D);
+    x.fill(-2, 2), wts.fill(0, 0.3f);
+    // each layer's rows pick 8 of a pool sized for the measured share of distinct picks (81 / 71 / 63 / 58 / 55%)
+    const uint32_t npool[7] = {0, 256, 26, 24, 23, 25, 27};
+    for (uint32_t l = 0; l < NL; ++l) {
+      std::vector<uint32_t> pool(E);
+      for (uint32_t j = 0; j < E; ++j) pool[j] = j;
+      std::shuffle(pool.begin(), pool.end(), rng);
+      pool.resize(npool[R]);
+      for (uint32_t r = 0; r < R; ++r) {
+        std::shuffle(pool.begin(), pool.end(), rng);
+        for (uint32_t j = 0; j < k; ++j) idx.b.as<uint32_t>()[(l * R + r) * k + j] = pool[j];
+      }
+    }
+    auto gu = [&](Encoder& e, const char* kn, Buf& h, uint32_t l, uint32_t gx, uint32_t tx) {
+      e.use(gpu.pipeline(kn));
+      e.buf(0, gw.b); e.buf(1, gs.b); e.buf(2, gb.b); e.buf(3, uw.b); e.buf(4, us.b); e.buf(5, ub.b);
+      e.buf(6, sgw.b); e.buf(7, sgs.b); e.buf(8, sgb.b); e.buf(9, suw.b); e.buf(10, sus.b); e.buf(11, sub.b);
+      e.buf(12, x.b); e.buf(13, h.b); e.val(14, mp); e.buf(15, idx.b, size_t(l) * R * k * 4);
+      e.dispatch(gx, k + 1, R, tx);
+    };
+    auto dn = [&](Encoder& e, const char* kn, Buf& h, Buf& y, uint32_t l, uint32_t gx, uint32_t tx) {
+      e.use(gpu.pipeline(kn));
+      e.buf(0, dw.b); e.buf(1, ds.b); e.buf(2, db.b); e.buf(3, sdw.b); e.buf(4, sds.b); e.buf(5, sdb.b);
+      e.buf(6, h.b); e.buf(7, idx.b, size_t(l) * R * k * 4); e.buf(8, wts.b); e.buf(9, y.b); e.val(10, dp);
+      e.dispatch(gx, R, 1, tx);
+    };
+    const char *g0 = "moeg_gu_rows_f4g64_f8g64", *d0 = "moeg_down_rows_f4g64_f8g64";
+    if (getenv("FN_X_NEW")) {
+      auto e = gpu.begin();
+      gu(*e, "moex_gu_r4", h1, 0, I / 8, 64);
+      dn(*e, "moex_down_r4", h1, y1, 0, D / 8, 64);
+      e->commit_and_wait();
+      printf("moe R=%u: the new kernels ran\n", R);
+      continue;
+    }
+    const double tg = x_time(NL, [&](Encoder& e, uint32_t l) { gu(e, g0, h0, l, I / 16, 256); });
+    const double td = x_time(NL, [&](Encoder& e, uint32_t l) { dn(e, d0, h0, y0, l, D / 16, 256); });
+    printf("moe R=%u old: gate/up %.1f down %.1f us\n", R, tg, td);
+    for (const char* kn : {"moex_gu_r4"}) {
+      const uint32_t rows = kn[9] - '0';
+      const double t = x_time(NL, [&](Encoder& e, uint32_t l) { gu(e, kn, h1, l, I / (2 * rows), 64); });
+      const double err = x_diff(h0, h1, h0.n);
+      printf("   %s %.1f us  diff %.1e (tptg %u)\n", kn, t, err, gpu.pipeline(kn).max_threads);
+      if (!(err < 1e-4)) ++g_fail;
+    }
+    // the next loops compare against layer NL - 1's h
+    { auto e = gpu.begin(); gu(*e, g0, h0, NL - 1, I / 16, 256); e->commit_and_wait(); }
+    for (const char* kn : {"moex_down_r4"}) {
+      const uint32_t rows = kn[11] - '0';
+      const double t = x_time(NL, [&](Encoder& e, uint32_t l) { dn(e, kn, h0, y1, l, D / (2 * rows), 64); });
+      memset(y0.f(), 0, y0.n * 4), memset(y1.f(), 0, y1.n * 4);
+      auto e = gpu.begin();
+      dn(*e, d0, h0, y0, 0, D / 16, 256), dn(*e, kn, h0, y1, 0, D / (2 * rows), 64);
+      e->commit_and_wait();
+      const double err = x_diff(y0, y1, y0.n);
+      printf("   %s %.1f us  diff %.1e (tptg %u)\n", kn, t, err, gpu.pipeline(kn).max_threads);
+      if (!(err < 1e-4)) ++g_fail;
+    }
+  }
+}
+void test_x_qmv() {
+  for (const auto& nk : {std::pair<uint32_t, uint32_t>{12288, 2048}, {2048, 4096}, {515, 2048}}) {
+    const uint32_t N = nk.first, K = nk.second, NL = 12;
+    std::vector<std::unique_ptr<Buf>> W, S, B;
+    for (uint32_t l = 0; l < NL; ++l) {
+      W.emplace_back(new Buf(size_t(N) * K / 4)); S.emplace_back(new Buf(size_t(N) * K / 64, 2)); B.emplace_back(new Buf(size_t(N) * K / 64, 2));
+      x_weights(*W[l], *S[l], *B[l], 0.0005f, 8);
+    }
+    for (uint32_t R = 1; R <= 6; ++R) {
+      Buf x(R * K), y0(R * N), y1(R * N);
+      x.fill(-2, 2);
+      struct { uint32_t K, R, nseg, x_ld, N[4], tg_begin[5], bits[4], y_ld[4], add[4]; } q{};
+      q.K = K, q.R = R, q.nseg = 1, q.x_ld = K, q.N[0] = N, q.bits[0] = 8, q.y_ld[0] = N;
+      auto go = [&](Encoder& e, const std::string& kn, Buf& y, uint32_t l, uint32_t rows, bool perrow) {
+        e.use(Gpu::get().pipeline(kn));
+        for (int i = 0; i < 4; ++i) { e.buf(i * 4, W[l]->b); e.buf(i * 4 + 1, S[l]->b); e.buf(i * 4 + 2, B[l]->b); e.buf(i * 4 + 3, y.b); }
+        q.tg_begin[1] = (N + 2 * rows - 1) / (2 * rows);
+        e.buf(16, x.b); e.val(17, q);
+        if (perrow) e.dispatch(R, q.tg_begin[1], 1, 64); else e.dispatch(q.tg_begin[1], 1, 1, 64);
+      };
+      const double t0 = x_time(NL, [&](Encoder& e, uint32_t l) { go(e, "qmvs_multi", y0, l, 4, true); });
+      const std::string kn = "qmvx_multi_t" + std::to_string(R);
+      const double t1 = x_time(NL, [&](Encoder& e, uint32_t l) { go(e, kn, y1, l, R > 4 ? 3 : 4, false); });
+      const double err = x_diff(y0, y1, y0.n);
+      printf("qmv %ux%u R=%u: qmvs %.1f  qmvx %.1f us  diff %.1e\n", N, K, R, t0, t1, err);
+      if (!(err < 1e-4)) ++g_fail;
+    }
+  }
+}
+void test_x_time() {
+  const char* o = getenv("FN_X");
+  auto on = [&](const char* n) { return !o || !strcmp(o, n); };
+  if (on("qmv")) test_x_qmv();
+  if (on("hc")) test_x_hc();
+  if (on("moe")) test_x_moe();
+  printf("%s\n", g_fail ? "FAILED" : "all kernels agree");
+}
+
 int kernels() {
   if (getenv("FN_WFMT")) {
     test_wfmt6();
@@ -1356,6 +1585,7 @@ int main(int argc, char** argv) {
   if (cmd == "selftest") return selftest();
   if (cmd == "kernels") return kernels();
   if (cmd == "--qsa-time" || cmd == "qsa-time") { test_qsa_timing(); return g_fail ? 1 : 0; }
+  if (cmd == "x-time") { test_x_time(); return g_fail ? 1 : 0; }
   if (cmd == "hc-time") { test_hc_timing(); return g_fail ? 1 : 0; }
   if (cmd == "ngram" && argc >= 3) {
     const std::vector<int> tok = read_ids(argv[2]);

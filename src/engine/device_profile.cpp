@@ -180,6 +180,12 @@ const DefaultRow kDefaults[] = {
     // +20-22%, prefill +8-16%; 192 step rows 1 flip, mean KL 2.0e-3 (within the fast fallback bar).
     {"ink2_q8_fast", Knob::kInk2Q8Fast, ModelClass::kOther, DefaultScope::kAll, nullptr, "on", 20, 29, false,
      "Mac mini M6 (+29.2%, -1.04 GB), M5 Pro (+20-22%); fast profile only", true},
+    // Qwen4's narrow-lane decode and verify kernels (src/kernels/zqwen4x.metal, NI_NX): the 8-bit projections, the gated
+    // residual and the 4-bit experts with one word of weights a lane, each read once for every token row. Qwen4-35B-A3B
+    // 4-bit, MTP depth 2, ni_run, 5 prompts, interleaved A B A B: M2 Max (30 cores) +47 to +49%, M4 Pro (16 cores) +32 to
+    // +36%, M5 Max (40 cores, NI_NX=0 against 1) +14 to +19%. Plain decode on the M5 Max: -0.2 to -0.4%.
+    {"narrow_lanes", Knob::kNarrowLanes, ModelClass::kOther, DefaultScope::kAll, nullptr, "on", 14, 49, false,
+     "M2 Max (+47-49%), M4 Pro (+32-36%), M5 Max (+14-19%)", true},
 };
 
 bool guard_matches(const char* id, const DeviceProfile& dev) {
