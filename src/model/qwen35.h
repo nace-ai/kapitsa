@@ -611,6 +611,9 @@ class Qwen35 : public Model {
   // prefill
   void enc_rows_half(Encoder& e, const Buffer& x, const Tensor* norm, const Buffer& y, int T, int D);
   void enc_qmm(Encoder& e, const QLinear& L, const Buffer& xh, const Buffer& y, int M, bool add);
+  // Whether enc_qmm(L, M) runs exactly enc_qmm_large's qmtf_*_m128_n64 branch (not the short-prefill enc_proj detour,
+  // not another tile): Qwen4Exp's 8-bit mix fold (qmtf8_mix_m128_n64) replaces only that dispatch.
+  bool qmm_takes_qmtf(const QLinear& L, int M) const;
   // the large-prefill kernel choice (qmr, else the original qmm tiles), no short-prefill paths
   void enc_qmm_large(Encoder& e, const QLinear& L, const Buffer& xh, const Buffer& y, int M, bool add);
   // the prefill GEMM of wfmt.metal for formats without a specialized one (qrf_*)

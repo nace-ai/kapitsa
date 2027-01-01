@@ -1,6 +1,7 @@
 // The two Flash-Next prefill fusions against the dispatches they replace, bitwise, on small shapes (meant to run
 // under the Metal validation layer too: MTL_SHADER_VALIDATION=1 MTL_DEBUG_LAYER=1):
 //   NI_HC_FUSE     qmt6_mix_m64_n64  vs  qmt6_m64_n64 (the up GEMM into fp32 m [T, S*D]) + hc_mix_h
+//                  qmtf8_mix_m128_n64 vs qmtf_f8g64_m128_n64 + hc_mix_h (8-bit group-64 hyper-connections)
 //   NI_HC_PRECOMB  hc_pre_comb_h     vs  moe_combine (into a zeroed yb) + hc_pre_h, the shared rows ys separate
 //                                        or the shared fold's tail of y
 // Binds, params, grids and threads are src/model/qwen4_exp.cpp's enc_gr_prefill and qwen35.cpp's enc_qmm_large
@@ -136,6 +137,38 @@ bool check_mix(uint32_t T, uint32_t D, uint32_t rank) {
   return report(shape, diff<_Float16>("u", u_ref, u_fused, size_t(T) * D));
 }
 
+// The 8-bit fold: the same u from the 8-bit group-64 up weights on qmtf.metal's 128 x 64 tile
+bool check_mix8(uint32_t T, uint32_t D, uint32_t rank) {
+  Gpu& g = Gpu::get();
+  Arena a{T * 1000003ull + D * 7919ull + rank + 8};
+  const uint32_t N = S * D;
+  const Buffer h = a.f16(size_t(T) * rank, -0.3f, 1.0f), w = a.codes6(size_t(N) * rank / 4),
+               sc = a.bf16(size_t(N) * rank / 64, -0.002f, 0.002f), bi = a.bf16(size_t(N) * rank / 64, -0.1f, 0.1f),
+               xn = a.f16(size_t(T) * N, -2.0f, 2.0f);
+  const Buffer m = a.filled(size_t(T) * N * 4, 0xff), u_ref = a.filled(size_t(T) * D * 2, 0xff),
+               u_fused = a.filled(size_t(T) * D * 2, 0xff);
+  auto e = g.begin();
+  e->use(g.pipeline("qmtf_f8g64_m128_n64"));
+  const kp::Qmm qp{T, N, rank, rank, N, 0, 64, 0, 0};
+  e->buf(0, h); e->buf(1, w); e->buf(2, sc); e->buf(3, bi); e->buf(4, m);
+  e->val(5, qp);
+  e->dispatch((N + 63) / 64, (T + 127) / 128, 1, 128);
+  e->use(g.pipeline("hc_mix_h"));
+  const HcParams hp{T, D, S, 1, 1, 1e-6f};
+  e->buf(0, m); e->buf(1, xn); e->buf(2, u_ref);
+  e->val(3, hp); e->val(4, D);
+  e->dispatch((D + 255) / 256, T, 1, 256);
+  e->use(g.pipeline("qmtf8_mix_m128_n64"));
+  const MixParams mp{T, N, rank, rank, D, S, D};
+  e->buf(0, h); e->buf(1, w); e->buf(2, sc); e->buf(3, bi); e->buf(4, xn); e->buf(5, u_fused);
+  e->val(6, mp);
+  e->dispatch(D / 64, (T + 127) / 128, 1, 128);
+  e->commit_and_wait();
+  char shape[96];
+  snprintf(shape, sizeof(shape), "qmtf8_mix_m128_n64 T=%u D=%u rank=%u", T, D, rank);
+  return report(shape, diff<_Float16>("u", u_ref, u_fused, size_t(T) * D));
+}
+
 // NI_HC_PRECOMB: the gated residual's first part on X [T, S*D] with the previous MoE's combine sum over the k
 // routed rows per token of y [T*k (+ T shared rows under the fold), D]
 std::string check_precomb_case(uint32_t T, uint32_t D, uint32_t k, bool fold, bool has_inj) {
@@ -209,6 +242,9 @@ int main() {
   for (uint32_t T : {64u, 65u, 100u, 127u, 129u, 256u})
     for (uint32_t D : {64u, 128u})
       for (uint32_t rank : {64u, 320u}) fails += !check_mix(T, D, rank);
+  for (uint32_t T : {64u, 65u, 100u, 127u, 129u, 256u, 300u})
+    for (uint32_t D : {64u, 128u})
+      for (uint32_t rank : {64u, 128u, 256u}) fails += !check_mix8(T, D, rank);
   for (uint32_t T : {64u, 65u, 100u, 127u})
     for (uint32_t D : {64u, 3968u})
       for (bool fold : {false, true}) fails += !check_precomb(T, D, fold);
