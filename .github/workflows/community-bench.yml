@@ -1,14 +1,11 @@
 # Community benchmark results (bench/community): checks the `kapitsa bench` results a pull request adds, labels it, and
 # keeps bench/community/RESULTS.md up to date once results reach main.
 #
-# The check runs on pull_request_target so that it can label pull requests from forks. That event runs with this
-# repository's token, so it never runs the pull request's code: it checks out the base branch, whose
-# tools/community_check.py reads the pull request's result files as data through the API (contents at the head commit)
-# and never executes anything from them. Untrusted text (file names, titles) is never put into a run: line.
+# Fork checks are read-only. community-labels.yml recomputes labels on the default branch.
 name: Community benchmark results
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
     paths: ["bench/community/results/**"]
   push:
@@ -24,18 +21,17 @@ concurrency:
 
 jobs:
   check:
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: write
-      issues: write
+      pull-requests: read
     steps:
-      # pull_request_target checks out the base branch as it is now (its newest checker), never the pull request
       - name: Check out the base branch
         uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -47,9 +43,10 @@ jobs:
       - name: Install jsonschema
         run: python -m pip install --disable-pip-version-check jsonschema==4.23.0
 
-      - name: Check the results and label the pull request
+      - name: Check the results without changing labels
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: python tools/community_check.py --github
 
