@@ -1,6 +1,6 @@
 #include "common.h"
 
-// ---- Narrow-lane kernels for GPUs without matrix units (M1 to M4): 1 to 6 token rows ----
+// ---- Narrow-lane kernels: 1 to 6 token rows ----
 // (Sorts after zqwen4v.metal: uses QmvtParams, HcFoldParams, MoeParams and bf_dot4.)
 // The kernels of zqwen4v.metal / qwen4.metal / wfmt.metal keep 16 inputs and 16 unpacked weights a lane per token row,
 // and some stage their input in threadgroup memory. Before family 9 a pipeline's peak register count fixes how many

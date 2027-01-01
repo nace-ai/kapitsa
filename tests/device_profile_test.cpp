@@ -106,11 +106,12 @@ int main() {
   const ni::DefaultRow* i2q8 = row("ink2_q8_fast");
   CHECK(i2q8 && i2q8->scope == ni::DefaultScope::kAll && i2q8->live && !i2q8->exclusive && i2q8->win_pct == 20 &&
         i2q8->win_pct_hi == 29);
-  // the narrow-lane kernels: every Mac without matrix units (M1 to M4)
+  // the narrow-lane kernels: every Mac
   CHECK(ni::default_on(ni::Knob::kNarrowLanes, ni::resolve_device(mac(7, 32, "Apple M1 Max", 64L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kNarrowLanes, ni::resolve_device(mac(8, 30, "Apple M2 Max", 64L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kNarrowLanes, ni::resolve_device(mac(9, 16, "Apple M4 Pro", g48)), {}));
-  CHECK(!ni::default_on(ni::Knob::kNarrowLanes, ni::resolve_device(mac(10, 40, "Apple M5 Max", 64L << 30)), {}));
+  CHECK(ni::default_on(ni::Knob::kNarrowLanes, ni::resolve_device(mac(10, 40, "Apple M5 Max", 64L << 30)), {}));
+  CHECK(ni::default_on(ni::Knob::kNarrowLanes, ni::resolve_device(mac(11, 12, "Apple M6", 32L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kInk2Q8Fast, ni::resolve_device(mac(11, 12, "Apple M6", 32L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kInk2Q8Fast, ni::resolve_device(mac(10, 20, "Apple M5 Pro", g48)), {}));
   CHECK(ni::default_on(ni::Knob::kInk2Q8Fast, ni::resolve_device(mac(9, 20, "Apple M4 Pro", g48)), {}));
