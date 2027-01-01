@@ -10,8 +10,8 @@ reviewer, not a way for the author to skip the check: HAS_OVERRIDE_LABEL ("true"
 which only people with triage rights can add) together with a `Size override: <why>` line in PR_BODY.
 GITHUB_STEP_SUMMARY is written when set. Exit 1 when over the cap without an override, 2 on an error.
 
-The script reads the diff as data (git diff --numstat) and runs from the base branch (the workflow is
-pull_request_target), so a PR cannot edit its own check.
+The pull_request workflow checks out the base SHA explicitly. This script reads the head as Git data
+(git diff --numstat). Changes to the workflow itself require review.
 """
 import fnmatch
 import os
