@@ -362,6 +362,8 @@ kernel void m5_dense_mm(device const uchar2* w, device const float* x, device fl
 
 // Four SIMD groups share a 64x64 output tile. Contiguous 16-byte reads replace
 // the strided activation loads of the 32x32 reference.
+// Loads and stores all 64 rows without checking s.z. Dispatch only for multiples of 64 rows.
+// Use m5_dense_mm for partial row tiles.
 kernel void m5_mm64(device const uchar4* w, device const float4* x, device float* out, constant uint4& s,
                     uint t [[thread_index_in_threadgroup]], uint2 g [[threadgroup_position_in_grid]]) {
   threadgroup half at[64*40],bt[64*40];
@@ -440,6 +442,8 @@ inline void m5_micro16(device const uchar4* w, device const float* x, device flo
 }
 
 
+// Loads and stores all 32 rows without checking s.z. Dispatch only for multiples of 32 rows.
+// Use m5_dense_mm for partial row tiles.
 kernel void m5_mm16k(device const uchar4* w, device const float* x, device float* out, constant uint4& s,
                      uint lane [[thread_index_in_simdgroup]], uint2 gid [[threadgroup_position_in_grid]]) {
   m5_micro16(w,x,out,s,lane,gid);
