@@ -500,10 +500,24 @@ struct Qwen35::DraftVocab {
   Buffer w, sc, bi, table;    // gathered output-layer rows (the output layer's format) and their ids
   Tensor tw, ts, tb;
   QLinear L;                  // the gathered rows as a linear of N = ids.size() rows
+  // draft_pages_: of the last n scanned tokens, those outside the static rows, in all and per page of kPage ids (all
+  // halved at 2 kPageHalf tokens), and the pages gathered whole
+  std::vector<uint16_t> hits;
+  std::vector<uint8_t> whole;
+  int n = 0, outside = 0;
+  void recount() {
+    n = outside = 0;
+    std::fill(hits.begin(), hits.end(), uint16_t(0));
+  }
 };
+// A script outside the static rows (Chinese: ids 95K-131K of Qwen's vocabulary) is drafted from whole pages: a page
+// with kPageHits of the last few hundred tokens is gathered at once, next to the ids seen one by one. Only while
+// 1 / kPageShare of those tokens are outside the static rows: English and code (3-7%) would fill the set with pages
+// that hardly help, and leave no room when the conversation turns to another script.
+static constexpr int kPage = 4096, kPageHits = 8, kPageHalf = 256, kPageShare = 5;
 
 // NI_DRAFT_CTX (read once; default 1) and NI_DRAFT_CTX_ROWS (row capacity per conversation, default 8192: 11.8 MB
-// for the 4B's 4-bit output layer)
+// for the 4B's 4-bit output layer; with draft_pages_ 28672, seven pages: 62 MB for Qwen4-35B-A3B's 8-bit one)
 static bool draft_ctx_on() {
   static const bool v = env_int("NI_DRAFT_CTX", 1) != 0;
   return v;
@@ -518,7 +532,11 @@ Qwen35::DraftVocab* Qwen35::draft_vocab_update(Seq& s, int upto) {
   if (!s.draft_vocab) {
     auto v = std::make_shared<DraftVocab>();
     const uint32_t outside = draft_special0_ - std::min(draft_split_, draft_special0_);
-    v->cap = std::min<uint32_t>(uint32_t(std::clamp(env_int("NI_DRAFT_CTX_ROWS", 8192), 64, 65536)), outside);
+    v->cap = std::min<uint32_t>(uint32_t(std::clamp(env_int("NI_DRAFT_CTX_ROWS", draft_pages_ ? 28672 : 8192), 64, 65536)), outside);
+    if (draft_pages_) {
+      v->hits.assign(size_t(cfg_.vocab) / kPage + 1, 0);
+      v->whole.assign(v->hits.size(), 0);
+    }
     if (v->cap == 0) return nullptr;
     Gpu& g = Gpu::get();
     const QLinear& H = draft_head_[0];  // the draft head's format (the output layer's, or its 4-bit copy)
@@ -544,12 +562,33 @@ Qwen35::DraftVocab* Qwen35::draft_vocab_update(Seq& s, int upto) {
     s.draft_vocab = v;
   }
   DraftVocab& v = *static_cast<DraftVocab*>(s.draft_vocab.get());
-  if (upto < v.scanned) v.scanned = 0;  // rewound below what was scanned: look again
+  if (upto < v.scanned) {  // rewound below what was scanned: look again
+    v.scanned = 0;
+    v.recount();
+  }
   const int* t = s.tokens();
   for (int i = v.scanned; i < upto; ++i) {
     const int id = t[i];
+    if (!v.hits.empty()) {
+      if (++v.n >= 2 * kPageHalf) {
+        v.n /= 2;
+        v.outside /= 2;
+        for (uint16_t& h : v.hits) h /= 2;
+      }
+      if (id >= int(draft_split_) && id < int(draft_special0_)) {
+        ++v.outside;
+        const size_t pg = size_t(id) / kPage;
+        const int lo = std::max(int(pg) * kPage, int(draft_split_)), hi = std::min(int(pg + 1) * kPage, int(draft_special0_));
+        if (++v.hits[pg] >= kPageHits && v.outside * kPageShare >= v.n && !v.whole[pg] &&
+            v.ids.size() + size_t(hi - lo) <= v.cap) {
+          v.whole[pg] = 1;
+          for (int k = lo; k < hi; ++k)
+            if (!v.in[size_t(k)]) draft_vocab_add(v, k);
+        }
+      }
+    }
     if (id < int(draft_split_) || id >= int(draft_special0_) || v.in[size_t(id)]) continue;
-    if (!draft_vocab_add(v, id)) break;
+    if (!draft_vocab_add(v, id) && v.hits.empty()) break;
   }
   v.scanned = std::max(v.scanned, upto);
   v.L.N = uint32_t(v.ids.size());
@@ -580,6 +619,14 @@ bool Qwen35::draft_vocab_add(DraftVocab& v, int id) {
   return true;
 }
 
+uint32_t Qwen35::draft_vocab_rows(Seq& s, int upto, QLinear* L, Buffer* table) {
+  DraftVocab* v = upto >= 0 ? draft_vocab_update(s, upto) : static_cast<DraftVocab*>(s.draft_vocab.get());
+  if (!v || !v->L.N) return 0;
+  *L = v->L;
+  *table = v->table;
+  return v->L.N;
+}
+
 std::vector<uint32_t> Qwen35::draft_vocab_ids(const Seq& s, int* scanned) const {
   *scanned = 0;
   if (!s.draft_vocab) return {};
@@ -607,6 +654,8 @@ void Qwen35::draft_vocab_rewind(Seq& s, int pos0) {
   if (pos0 <= 0) {
     for (uint32_t id : v.ids) v.in[id] = 0;
     v.ids.clear();
+    v.recount();
+    std::fill(v.whole.begin(), v.whole.end(), uint8_t(0));
     v.L.N = 0;
     v.scanned = 0;
   } else {

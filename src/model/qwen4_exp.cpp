@@ -579,7 +579,9 @@ void Qwen4Exp::load_mtp4() {
   draft_head_[0] = rows_view(lm_head_, 0, draft_split_);
   draft_head_[1] = rows_view(lm_head_, draft_special0_, uint32_t(cfg_.vocab) - draft_special0_);
   mtp_loaded_ = true;
-  logi("MTP head loaded in %.0f ms (drafts over %s)", now_ms() - t0, full_draft_ ? "the full vocabulary" : "ids < 32768 + specials");
+  draft_pages_ = true;
+  logi("MTP head loaded in %.0f ms (drafts over %s)", now_ms() - t0,
+       full_draft_ ? "the full vocabulary" : "ids < 32768, the specials and the conversation's own ids and pages");
 }
 
 // Buffers beside Qwen35's (alloc_state): the 4-stream residual replaces x_, the mix's scratch, the indexer's rows,
