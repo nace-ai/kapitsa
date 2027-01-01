@@ -377,6 +377,31 @@ void check_o200k_pretokenizer() {
                                   ttok.find(byte_level("1")),  ttok.find(byte_level("2")),  ttok.find(byte_level("3")),
                                   ttok.find(byte_level("4"))};
   check(tgot == twant, "Tekken split keeps single digits and separates contractions", "ids " + ids_str(tgot));
+
+  // Nano groups digits from the right. Include longer spans in the vocabulary
+  // so a wrong boundary cannot pass by falling back to individual bytes.
+  const std::string nano =
+      "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|"
+      "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|"
+      "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+  for (const auto* piece : {"234", "345", "234567", "567", "12345", "123456", "4567",
+                            "\u0661", "\u0662\u0663\u0664", "\u0661\u0662\u0663\u0664"}) add(piece);
+  tj["model"]["vocab"] = vocab;
+  tj["pre_tokenizer"] = make_pt(nano);
+  ni::Tokenizer mtok;
+  load(mtok, tj);
+  auto digits = [&](const std::string& text, std::vector<std::string> pieces) {
+    std::vector<int> want;
+    for (const auto& piece : pieces) want.push_back(mtok.find(byte_level(piece)));
+    auto got = mtok.encode(text);
+    check(got == want, "Nano digit split " + text, "ids " + ids_str(got) + ", want " + ids_str(want));
+  };
+  digits("1234", {"1", "234"});
+  digits("12345", {"12", "345"});
+  digits("123456", {"123", "456"});
+  digits("1234567", {"1", "234", "567"});
+  digits("\u0661\u0662\u0663\u0664", {"\u0661", "\u0662\u0663\u0664"});
+  digits("1234.12345", {"1", "234", ".", "12", "345"});
 }
 
 }  // namespace
