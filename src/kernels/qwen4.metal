@@ -414,6 +414,39 @@ struct QsaSelParams {
   score[r * p.s_ld + j] = acc * metal::precise::rsqrt(float(p.HD));
 }
 
+// qsa_score for a prefill chunk (NI_QSA_TILE, default on): one thread per key block j as in qsa_score, but for
+// QSA_TR consecutive rows at once. The rows' queries sit in threadgroup memory and the block's key float4 is read
+// once per (head, i) for all of them instead of once per row. Every score is qsa_score's expression with its order:
+// per head d sums dot(q4[i], k4[i]) over i ascending from 0, acc adds max(d, 0) over the heads in order, times the
+// same scale; a row skips the blocks past its own causal limit. Static threadgroup memory: QSA_TR * NH * HD floats,
+// 16,384 B at 8 rows of 4 heads of 128 (the validation layer's doubled count sits at the 32,768 B cap).
+// grid: (ceil(nb_last / 256), ceil(R / QSA_TR)) x 256
+constant constexpr uint QSA_TR = 8;
+[[kernel]] void qsa_score_tile(const device float* iq [[buffer(0)]], const device float* bk [[buffer(1)]],
+                               device float* score [[buffer(2)]], constant QsaSelParams& p [[buffer(3)]],
+                               uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float4 q4[QSA_TR * 4 * 32];  // QSA_TR rows x NH <= 4 heads x HD <= 128
+  const uint H4 = p.HD / 4, r0 = tg.y * QSA_TR, nr = min(QSA_TR, p.R - r0), j = tg.x * 256 + tid;
+  const device float4* iq4 = (const device float4*)(iq + r0 * p.NH * p.HD);
+  for (uint i = tid; i < nr * p.NH * H4; i += 256) q4[i] = iq4[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (j >= (p.pos0 + r0 + nr) / p.ratio) return;  // past the last row's blocks
+  const device float4* k4 = (const device float4*)(bk + j * p.HD);
+  float acc[QSA_TR];
+  for (uint r = 0; r < QSA_TR; ++r) acc[r] = 0.0f;
+  for (uint h = 0; h < p.NH; ++h) {
+    float d[QSA_TR];
+    for (uint r = 0; r < QSA_TR; ++r) d[r] = 0.0f;
+    for (uint i = 0; i < H4; ++i) {
+      const float4 kv = k4[i];
+      for (uint r = 0; r < QSA_TR; ++r) d[r] += dot(q4[(r * p.NH + h) * H4 + i], kv);
+    }
+    for (uint r = 0; r < QSA_TR; ++r) acc[r] += max(d[r], 0.0f);
+  }
+  for (uint r = 0; r < nr; ++r)
+    if (j < (p.pos0 + r0 + r + 1) / p.ratio) score[(r0 + r) * p.s_ld + j] = acc[r] * metal::precise::rsqrt(float(p.HD));
+}
+
 // The same scores for four rows per threadgroup, in one pass over the key blocks (NI_QSA_ROWFUSE). The four rows'
 // query matrices sit in threadgroup memory and each sub-chunk of QSA_SUB key blocks is staged once, so a block's bytes
 // are read once instead of once per row: at a verify pass of 8 rows two threadgroups cover them, which reads the key
