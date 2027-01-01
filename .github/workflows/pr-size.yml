@@ -2,13 +2,13 @@
 # above LIMIT. Not a required check until an admin makes it one. The override is for a reviewer to give: the
 # `size/override` label (needs triage rights) and a `Size override: <why>` line in the PR description.
 #
-# pull_request_target, so the script that counts is the base branch's and a PR cannot change its own check. It never
-# runs the PR's code: the PR's commits are fetched as git objects and only `git diff --numstat` reads them. The
-# PR description goes in through an environment variable, never into a run: line.
+# Use the ordinary read-only PR event. Explicitly check out the base revision
+# so the count uses its script and reads the proposed changes only as Git data.
+# Changes to the workflow itself require review like other pull_request jobs.
 name: PR size
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited, labeled, unlabeled]
     branches: [main]
 
@@ -26,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5  # the base branch: the script is trusted
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0  # a shallow checkout miscounts
       - name: Fetch the PR's commits (as data)
         env:

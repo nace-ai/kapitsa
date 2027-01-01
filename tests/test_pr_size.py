@@ -36,6 +36,15 @@ def run(repo, base, head, **env):
     return p.returncode, p.stdout + p.stderr
 
 
+# The default pull_request checkout is the proposed merge. Keep the counter
+# on the base revision even when a PR edits the script itself.
+with open(os.path.join(HERE, "..", ".github", "workflows", "pr-size.yml"), encoding="utf-8") as f:
+    workflow = {line.partition("#")[0].strip() for line in f}
+check("pull_request:" in workflow and "pull_request_target:" not in workflow, "use the ordinary PR event")
+check("ref: ${{ github.event.pull_request.base.sha }}" in workflow, "check out the base revision explicitly")
+check("contents: read" in workflow and "fetch-depth: 0" in workflow, "read-only contents and full history")
+
+
 with tempfile.TemporaryDirectory() as repo:
     git(repo, "init", "-q", "-b", "main")
     write(repo, "src/a.cpp", 10)
