@@ -39,10 +39,29 @@ def run(repo, base, head, **env):
 # The default pull_request checkout is the proposed merge. Keep the counter
 # on the base revision even when a PR edits the script itself.
 with open(os.path.join(HERE, "..", ".github", "workflows", "pr-size.yml"), encoding="utf-8") as f:
-    workflow = {line.partition("#")[0].strip() for line in f}
+    lines = [line.partition("#")[0].rstrip() for line in f]
+workflow = {line.strip() for line in lines}
+
+
+def read_only(lines):
+    # Require exactly one top-level block. Reject job overrides and inline grants.
+    grants = [i for i, line in enumerate(lines) if line.lstrip().startswith("permissions:")]
+    if len(grants) != 1 or lines[grants[0]] != "permissions:":
+        return False
+    block = []
+    for line in lines[grants[0] + 1:]:
+        if line and not line.startswith(" "):
+            break
+        if line:
+            block.append(line.strip())
+    return block == ["contents: read"]
+
+
+check(read_only(lines), "only contents: read is granted")
+check("persist-credentials: false" in workflow, "checkout does not persist credentials")
 check("pull_request:" in workflow and "pull_request_target:" not in workflow, "use the ordinary PR event")
 check("ref: ${{ github.event.pull_request.base.sha }}" in workflow, "check out the base revision explicitly")
-check("contents: read" in workflow and "fetch-depth: 0" in workflow, "read-only contents and full history")
+check("fetch-depth: 0" in workflow, "fetch full history")
 
 
 with tempfile.TemporaryDirectory() as repo:

@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@v5  # the base branch: the script is trusted
         with:
           ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
           fetch-depth: 0  # a shallow checkout miscounts
       - name: Fetch the PR's commits (as data)
         env:
