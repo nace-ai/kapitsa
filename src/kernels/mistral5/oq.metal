@@ -334,14 +334,22 @@ kernel void m5_dense_mm(device const uchar2* w, device const float* x, device fl
     #pragma unroll
     for (int j=0;j<4;j++) {
       simdgroup_half8x8 b;
+      uint row=m+8*j+c;
       if (s.w) {
-        half2 v=((device const half2*)x)[((k+r)*s.z+m+8*j+c)/2];
-        b.thread_elements()[0]=v.x;
-        b.thread_elements()[1]=v.y;
+        // Packed transposes have no padding. Odd strides can start on a high half.
+        uint base=(k+r)*s.z;
+        if ((s.z&31u)==0) {
+          half2 v=((device const half2*)x)[(base+row)/2];
+          b.thread_elements()[0]=v.x;
+          b.thread_elements()[1]=v.y;
+        } else {
+          device const half* xt=(device const half*)x;
+          b.thread_elements()[0]=xt[base+min(row,s.z-1)];
+          b.thread_elements()[1]=xt[base+min(row+1,s.z-1)];
+        }
       } else {
-      uint idx=min(m+8*j+c,s.z-1)*s.y+k+r;
-      b.thread_elements()[0]=half(x[idx]/64.f);
-      b.thread_elements()[1]=half(x[min(m+8*j+c+1,s.z-1)*s.y+k+r]/64.f);
+        b.thread_elements()[0]=half(x[min(row,s.z-1)*s.y+k+r]/64.f);
+        b.thread_elements()[1]=half(x[min(row+1,s.z-1)*s.y+k+r]/64.f);
       }
       for (int i=0;i<4;i++) simdgroup_multiply_accumulate(acc[i][j],a[i],b,acc[i][j]);
     }

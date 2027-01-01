@@ -10,13 +10,84 @@
 
 using namespace ni;
 
+// Undo the packet transpose before walking a circular bitstream, one quad at a time.
+static void reference(const uint32_t* src, const float* x, float* dst, int n, int k, int bits2) {
+  constexpr uint32_t mul[] = {0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded};
+  int words = bits2 * 4;
+  std::fill_n(dst, n, 0.f);
+  for (int r = 0; r < n; r += 16) {
+    for (int col = 0; col < k; col += 512) {
+      int count = std::min(k - col, 512) / 16;
+      for (int t = 0; t < count; ++t) {
+        uint32_t tile[24];
+        for (int i = 0; i < words; ++i) {
+          int group = i / bits2, j = i % bits2;
+          int p = j < 4 ? 4 * group + j : 16 + (bits2 - 4) * group + j - 4;
+          tile[i] = src[(p / 4 * count + t) * 4 + p % 4];
+        }
+        uint64_t window = tile[words - 1];
+        int left = 0, pos = 0;
+        for (int q = 0; q < 64; ++q) {
+          if (left < 2 * bits2) {
+            window = (window << 32) | tile[pos++];
+            left += 32;
+          }
+          left -= 2 * bits2;
+          uint32_t v = uint32_t(window >> left) * mul[q % 4];
+          v += (v & 0x87878787u) * 17;
+          for (int b = 0; b < 4; ++b)
+            dst[r + q / 4] += (float((v >> (8 * b)) & 255) - 32347.f / 256) * x[col + 16 * t + 4 * (q % 4) + b];
+        }
+      }
+      src += count * words;
+    }
+  }
+}
+
+static void expert_check(const SafetensorsIndex& idx, const mistral5::Projection& d) {
+  auto& g = Gpu::get();
+  const auto& w = idx.get(d.prefix + "tq_words");
+  constexpr int n = 32, slots = 2;
+  int k = d.k, bytes = n * k * d.bits2 / 16;
+  auto weights = g.alloc(slots * bytes), x = g.alloc(slots * k * 4), y = g.alloc(slots * n * 4), ids = g.alloc(8);
+  std::mt19937 rng(123);
+  for (int i = 0; i < slots; i++) {
+    idx.read(w, i * (w.len / 512), weights.as<char>() + i * bytes, bytes);
+    ids.as<int>()[i] = 1 - i;
+  }
+  for (int i = 0; i < slots * k; i++) x.as<float>()[i] = (int(rng() % 3) - 1) / 64.f;
+  std::string bits = std::to_string(d.bits2 * 5);
+  for (int rows : {1, 2, 4, 0}) {
+    std::string name = rows ? "m5_t" + bits + "_r" + std::to_string(rows) : "m5_route" + bits;
+    std::fill_n(y.as<float>(), slots * n, NAN);
+    auto e = g.begin();
+    e->use(g.pipeline(name));
+    e->buf(0, weights);
+    e->buf(1, x);
+    e->buf(2, y);
+    if (!rows) e->buf(3, ids);
+    e->val(rows ? 3 : 4, std::array<int, 2>{n, k});
+    e->dispatch(n / (rows ? rows : 4), slots, 1, 32);
+    e->commit_and_wait();
+    for (int i = 0; i < slots; i++) {
+      float expected[n];
+      int expert = rows ? i : 1 - i;
+      reference(weights.as<uint32_t>() + expert * bytes / 4, x.as<float>() + i * k, expected, n, k, d.bits2);
+      if (!std::equal(expected, expected + n, y.as<float>() + i * n))
+        throw std::runtime_error(name + " mismatch at width " + std::to_string(k));
+    }
+  }
+  for (auto buf : {weights, x, y, ids}) g.release(buf);
+  printf("T%.1f width %d passed r1/r2/r4 and reversed routing\n", d.bits2 * .5, k);
+}
+
 // Exact, non-constant binary fractions keep the two accumulation orders comparable.
 static void dense_check(const SafetensorsIndex& idx) {
   auto& g = Gpu::get();
   for (auto& [key, w] : idx.all()) {
     if (!key.ends_with("wqkv_gate.tq_words") || w.shape.size() != 2) continue;
     constexpr int n = 128, k = 3072, m = 64;
-    auto packed = g.alloc(n * k * 3 / 4), unpacked = g.alloc(n * k), x = g.alloc(m * k * 4), xt = g.alloc(m * k * 2);
+    auto packed = g.alloc(n * k * 3 / 4), unpacked = g.alloc(n * k), x = g.alloc(m * k * 4);
     auto ref = g.alloc(n * m * 4), y = g.alloc(n * m * 4);
     idx.read(w, 0, packed.ptr(), packed.size);
     std::mt19937 rng(37);
@@ -24,7 +95,6 @@ static void dense_check(const SafetensorsIndex& idx) {
       for (int j = 0; j < k; j++) {
         float v = (int(rng() % 17) - 8) / 64.f;
         x.as<float>()[i * k + j] = v;
-        xt.as<_Float16>()[j * m + i] = v / 64.f;
       }
     auto enc = g.begin();
     std::array<int, 2> shape{n, k};
@@ -40,12 +110,17 @@ static void dense_check(const SafetensorsIndex& idx) {
     enc->val(3, shape);
     enc->dispatch(n / 4, m, 1, 32);
     enc->commit_and_wait();
-    for (int mode = 0; mode < 6; mode++) {
-      int rows = mode == 4 ? 41 : m;
+    for (auto [mode, rows] : {std::pair{0, m}, {1, m}, {2, m}, {3, m}, {1, 41}, {5, m}, {2, 41}, {2, 42}, {2, 1}}) {
+      auto input = x;
+      if (mode == 2) {
+        input = g.alloc(rows * k * 2);
+        for (int j = 0; j < k; j++)
+          for (int i = 0; i < rows; i++) input.as<_Float16>()[j * rows + i] = x.as<float>()[i * k + j] / 64.f;
+      }
       auto e = g.begin();
       e->use(g.pipeline(mode == 0 ? "m5_dense_vec" : mode == 3 ? "m5_mm64" : mode == 5 ? "m5_mm16k" : "m5_dense_mm"));
       e->buf(0, unpacked);
-      e->buf(1, mode == 2 ? xt : x);
+      e->buf(1, input);
       e->buf(2, y);
       if (mode == 0)
         e->val(3, shape);
@@ -57,15 +132,16 @@ static void dense_check(const SafetensorsIndex& idx) {
       else if (mode == 3)
         e->dispatch(n / 64, 1, 1, 128);
       else
-        e->dispatch(n / 32, 2, 1, 32);
+        e->dispatch(n / 32, (rows + 31) / 32, 1, 32);
       e->commit_and_wait();
+      if (mode == 2) g.release(input);
       for (int i = 0; i < n * m; i++) {
         if (i < n * rows ? ref.as<float>()[i] != y.as<float>()[i] : !std::isnan(y.as<float>()[i]))
-          throw std::runtime_error("T6 projection mismatch, mode " + std::to_string(mode));
+          throw std::runtime_error("T6 projection mismatch, mode " + std::to_string(mode) + ", rows " + std::to_string(rows));
       }
     }
     printf("T6 decode, MM32, transposed, MM64 and partial tile passed\n");
-    for (auto b : {packed, unpacked, x, xt, ref, y}) g.release(b);
+    for (auto b : {packed, unpacked, x, ref, y}) g.release(b);
     return;
   }
   throw std::runtime_error("No T6 fixture");
@@ -113,6 +189,12 @@ int main(int argc, char** argv) try {
   if (!bench::GpuLock::held_by_caller() && !lock.acquire()) throw std::runtime_error("cannot acquire GPU lock");
   compile_mistral5_kernels();
   transform_check();
+  for (int bits : {5, 6})
+    for (int k : {768, 4096}) {
+      auto it = std::find_if(all.begin(), all.end(), [&](auto& d) { return d.bits2 == bits && d.k == k; });
+      if (it == all.end()) throw std::runtime_error("Missing expert fixture");
+      expert_check(idx, *it);
+    }
   dense_check(idx);
   return 0;
 } catch (const std::exception& e) {
