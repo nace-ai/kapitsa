@@ -120,8 +120,9 @@ not ask for abstractions, interfaces or configuration the change does not need.
 ## Security and workflows (.github/**)
 
 - `pull_request_target` workflows must not check out or run the PR's code (checkout the base branch; read the PR as data).
-  `.github/workflows/community-bench.yml` and `pr-size.yml` are the pattern. Flag `actions/checkout` with
-  `ref: ${{ github.event.pull_request.head.* }}` under that trigger.
+  Flag `actions/checkout` with `ref: ${{ github.event.pull_request.head.* }}` under that trigger.
+- `.github/workflows/pr-size.yml` uses `pull_request`. Keep the explicit base SHA, read-only permissions and
+  `persist-credentials: false`. Review changes to the workflow itself as part of the PR.
 - Never interpolate PR-controlled text (title, body, branch name, file names, commit messages, labels) into a `run:` line
   with `${{ }}`; it must go through `env:`.
 - No new secrets, broader `permissions:`, or new third-party actions that are not pinned to a major version or a SHA.
