@@ -814,7 +814,7 @@ class Qwen35 : public Model {
   // the gathered rows and their ids after scanning the tokens [0, upto) (upto < 0: as the last scan left them); 0: none
   uint32_t draft_vocab_rows(Seq& s, int upto, QLinear* L, Buffer* table);
   bool draft_pages_ = false;  // also gather whole pages of ids the recent tokens fall in often (Qwen4Exp)
-  bool draft_vocab_add(DraftVocab& v, int id);  // gathers id's row (false: the set is full)
+  void draft_vocab_gather(DraftVocab& v, size_t first);  // the rows of its ids from index first on
   uint32_t draft_split_ = 0, draft_special0_ = 0;
   bool full_draft_ = false;  // draft over the whole vocabulary (see load_mtp; NI_FULL_DRAFT=0/1 overrides)
   const CaptureHook* cap_ = nullptr;
