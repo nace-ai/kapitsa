@@ -116,6 +116,7 @@ int main() {
   CHECK(ni::default_on(ni::Knob::kDraftPages, ni::resolve_device(mac(7, 32, "Apple M1 Max", 64L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kDraftPages, ni::resolve_device(mac(8, 30, "Apple M2 Max", 64L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kDraftPages, ni::resolve_device(mac(9, 16, "Apple M4 Pro", g48)), {}));
+  CHECK(ni::default_on(ni::Knob::kDraftPages, ni::resolve_device(mac(10, 40, "Apple M5 Max", 128L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kDraftPages, ni::resolve_device(mac(11, 12, "Apple M6", 32L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kInk2Q8Fast, ni::resolve_device(mac(11, 12, "Apple M6", 32L << 30)), {}));
   CHECK(ni::default_on(ni::Knob::kInk2Q8Fast, ni::resolve_device(mac(10, 20, "Apple M5 Pro", g48)), {}));

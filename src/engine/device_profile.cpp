@@ -189,9 +189,10 @@ const DefaultRow kDefaults[] = {
     // Qwen4's MTP drafts (Qwen35::draft_vocab_update, NI_DRAFT_CTX): a conversation in a script outside the reduced draft
     // vocabulary gathers that script's ids in pages of 4,096, and up to 28,672 ids where the other models take 8,192
     // (NI_DRAFT_CTX_ROWS). Qwen4-35B-A3B 4-bit, MTP depth 2, ni_run, interleaved A B A B, M2 Max and M4 Pro: Chinese +20
-    // to +62%, Arabic, Korean, Japanese and Russian +10 to +27%, English and code 0 to +4%.
-    {"draft_pages", Knob::kDraftPages, ModelClass::kOther, DefaultScope::kAll, nullptr, "on", 10, 62, false,
-     "M2 Max, M4 Pro (text outside the reduced draft vocabulary)", true},
+    // to +62%, Arabic, Korean, Japanese and Russian +11 to +27%, English and code -1 to +4%. M5 Max: three Chinese
+    // prompts +1, +23 and +34%, Japanese +5%, English +1%, code +9%, reasoning and a 17,901-token prompt 0 to -1%.
+    {"draft_pages", Knob::kDraftPages, ModelClass::kOther, DefaultScope::kAll, nullptr, "on", 1, 62, false,
+     "M2 Max, M4 Pro (+11-62%), M5 Max (+1-34%) on text outside the reduced draft vocabulary", true},
 };
 
 bool guard_matches(const char* id, const DeviceProfile& dev) {

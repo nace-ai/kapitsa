@@ -117,28 +117,86 @@ static void capacity() {
   CHECK(page.ids.size() == size_t(kPage));
 }
 
-// A slot is used again: nothing of the text that is gone stays, or its pages would leave no room for the new text's
+// The set holds every id a new conversation with the same tokens gets, and may hold older ones as long as it is stale
+static void covers(const DraftIds& d, const Text& t) {
+  if (!d.stale) return as_new(d, t);
+  DraftIds f = make(d.pages, d.cap);
+  scan(f, t);
+  sound(d);
+  for (uint32_t id : f.ids) CHECK(d.in[id]);
+  CHECK(d.scanned == f.scanned && d.hits == f.hits && d.n == f.n && d.outside == f.outside);
+}
+
+// A slot is used again: the ids of the text that is gone stay until the new text has no room for its own
 static void used_again() {
   const Text system = text(4, 600, 33000, 90000, 0.01), ko = system + korean(5, 1500), zh = system + chinese(6, 1500);
+  const Text ja = system + text(7, 60, 96000, 97000, 0.6);  // a short text, on a page the Chinese one has
   DraftIds d = make();
-  scan(d, ko);
-  d.rewind(0);  // a new conversation
-  CHECK(d.ids.empty() && d.scanned == 0);
-  CHECK(scan(d, zh) == 0);
-  as_new(d, zh);
-  d.rewind(600);  // the same system prompt, another conversation (or an edited turn)
-  scan(d, ko);
+  scan(d, zh);
+  size_t had = d.ids.size();
+  d.rewind(0);  // a new conversation, with room for it: nothing is gathered twice
+  CHECK(d.ids.size() == had && d.scanned == 0 && d.stale);
+  CHECK(scan(d, ja) == had && d.stale);
+  covers(d, ja);
+  d.rewind(0);  // one without: the set starts over
+  CHECK(scan(d, ko) == 0 && !d.stale);
   as_new(d, ko);
-  CHECK(scan(d, Text(zh.begin(), zh.begin() + 900)) == 0);  // a scan below the last one, without a rewind
-  as_new(d, Text(zh.begin(), zh.begin() + 900));
+  d.rewind(600);  // the same system prompt, another conversation (or an edited turn)
+  CHECK(d.scanned == 0 && scan(d, zh) == 0);
+  as_new(d, zh);
+  const Text five = system + text(8, 900, 24 * kPage, 29 * kPage, 0.6), part(five.begin(), five.begin() + 900);
+  d = make();
+  scan(d, five);
+  had = d.ids.size();
+  CHECK(scan(d, part) == had && d.stale);  // a scan below the last one, without a rewind
+  covers(d, part);
+  // the room runs out while the new conversation goes on, in the middle of its reply
+  const Text on = part + korean(10, 900);
+  size_t first = had;
+  for (int p = 901; p <= int(on.size()) && first; ++p) first = d.scan(on.data(), p);
+  CHECK(first == 0 && !d.stale);
+  scan(d, on);
+  as_new(d, on);
   // the next turn of a conversation: the rows stay, only new ones are gathered
-  const Text next = ko + chinese(7, 400);
+  const Text next = ko + chinese(9, 400);
   DraftIds turn = make();
   scan(turn, ko);
-  const size_t had = turn.ids.size();
+  had = turn.ids.size();
   turn.rewind(int(ko.size()));
-  CHECK(turn.ids.size() == had && scan(turn, next) == had);
+  CHECK(turn.ids.size() == had && !turn.stale && scan(turn, next) == had);
   as_new(turn, next);
+}
+
+// One slot through many conversations, edits and turns. rows is what Qwen35 copies: from scan's index on
+static void many_conversations() {
+  const int at[] = {33000, 60000, 95000, 110000, 131072, 150000, 180000, 200000};
+  for (int seed = 0; seed < 4; ++seed) {
+    std::mt19937 rng{unsigned(seed)};
+    DraftIds d = make(true, seed % 2 ? kCap : 2 * kPage + 100);
+    std::vector<uint32_t> rows;
+    Text t;
+    int kept = 0, over = 0;
+    for (int k = 0; k < 120; ++k) {
+      const int keep = rng() % 3 == 0 ? 0 : int(rng() % (t.size() + 1)), a = at[rng() % 8];
+      const int n = 20 + int(rng() % 600), width = 200 + int(rng() % 9000);
+      t.resize(size_t(keep));
+      t = t + text(int(rng() % 100000), n, a, a + width, rng() % 4 ? 0.6 : 0.05);
+      d.rewind(keep);
+      for (int p = keep; p < int(t.size());) {
+        p = std::min(int(t.size()), p + (p == keep ? n / 2 : 1 + int(rng() % 40)));
+        const bool was = d.stale;
+        const size_t first = d.scan(t.data(), p);
+        CHECK(first <= std::min(rows.size(), d.ids.size()));  // the rows before it are there already
+        rows.resize(d.ids.size());
+        std::copy(d.ids.begin() + long(first), d.ids.end(), rows.begin() + long(first));
+        CHECK(rows == d.ids);
+        over += was && !d.stale;
+      }
+      kept += d.stale;
+      covers(d, t);
+    }
+    CHECK(kept > 5 && over > 5);  // both ways are taken
+  }
 }
 
 // The set depends on the tokens alone, not on how many a scan takes
@@ -176,6 +234,7 @@ int main() {
   whole_pages();
   capacity();
   used_again();
+  many_conversations();
   any_steps();
   without_pages();
   std::printf("draft_ids_test: ok\n");

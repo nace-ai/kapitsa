@@ -517,7 +517,9 @@ uint32_t Qwen35::draft_ctx_rows(bool pages, uint32_t split, uint32_t special0) {
 // Scans the Seq's tokens [scanned, upto) (all final: written by the host or by command buffers that completed) and
 // gathers the output-layer rows of ids outside the static draft rows. Rows already gathered are never rewritten while
 // the set grows, so a command buffer still reading the first N rows is unaffected by appending row N. A prefill from
-// position 0 (a new conversation in this slot) starts the set over; one from p > 0 rescans from p.
+// position 0 (a new conversation in this slot) starts the set over; one from p > 0 rescans from p. With draft_pages_
+// either rescans from 0, and that scan may start the set over (DraftIds::rewind) and write the rows from 0 on: nothing
+// of this Seq that reads them is in flight then, as a cycle completes before the next one's first pass is encoded.
 Qwen35::DraftVocab* Qwen35::draft_vocab_update(Seq& s, int upto) {
   if (!draft_ctx_on() || full_draft_ || !mtp_loaded_) return nullptr;
   if (!s.draft_vocab) {
@@ -593,7 +595,7 @@ std::vector<uint32_t> Qwen35::draft_vocab_ids(const Seq& s, int* scanned) const 
 }
 
 void Qwen35::draft_vocab_restore(Seq& s, const std::vector<uint32_t>& ids, int scanned) {
-  draft_vocab_rewind(s, 0);  // (the set starts over)
+  draft_vocab_rewind(s, 0);  // (the set starts over; draft_pages_: the tokens are looked at again)
   if (draft_pages_ || (ids.empty() && !s.draft_vocab)) return;
   DraftVocab* v = draft_vocab_update(s, 0);
   if (!v) return;
