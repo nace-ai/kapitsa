@@ -25,7 +25,6 @@ constexpr int kMaxNodes = 200000;
 constexpr int kMaxSchemaDepth = 64;
 constexpr uint32_t kOff = 0xffffffffu;  // a key or a parameter name off the declared names' trie
 constexpr uint32_t kAdd = 0xffffffffu;  // the property being written is an additional one (Frame::a)
-constexpr uint16_t kAddN = 0xffff;      // the same for a tool parameter (Frame::n)
 
 // ---- lexical states of free text: a JSON string's content, a raw tool argument, plain text ----
 enum Lexer : int { kLexNone = 0, kLexStr = 1, kLexRaw = 2, kLexFree = 3, kLexName = 4 };
@@ -150,20 +149,35 @@ struct LitTrie {
       if (x.val >= 0) return false;
     return true;
   }
-  // the values ending in each node's subtree (the first 64; `big`: one past them), for names: a key that can only
+  // The values ending in each node's subtree (the first 64), for names: a key that can only
   // become a name already written is given up at once instead of at its closing quote
   std::vector<uint64_t> sub;
-  std::vector<char> big;
-  void finish() {
+  std::vector<std::pair<size_t, size_t>> ranges;
+  std::vector<int> values;
+  void finish(bool wide_names) {
     sub.assign(n.size(), 0);
-    big.assign(n.size(), 0);
     for (size_t i = n.size(); i-- > 0;) {  // children are created after their parent
-      if (n[i].val >= 0) (n[i].val < 64 ? sub[i] |= uint64_t(1) << n[i].val : big[i] = 1);
-      for (const auto& [b, c] : n[i].next) sub[i] |= sub[size_t(c)], big[i] |= big[size_t(c)];
+      if (n[i].val >= 0 && n[i].val < 64) sub[i] |= uint64_t(1) << n[i].val;
+      for (const auto& [b, c] : n[i].next) sub[i] |= sub[size_t(c)];
+    }
+    if (!wide_names) return;
+    ranges.resize(n.size());
+    values.clear();
+    std::vector<std::pair<int, size_t>> stack{{0, 0}};
+    while (!stack.empty()) {
+      const int at = stack.back().first;
+      size_t& next = stack.back().second;
+      if (next == 0 && n[size_t(at)].val >= 64) values.push_back(n[size_t(at)].val);
+      if (next < n[size_t(at)].next.size()) {
+        const int child = n[size_t(at)].next[next++].second;
+        ranges[size_t(child)].first = values.size();
+        stack.push_back({child, 0});
+      } else {
+        ranges[size_t(at)].second = values.size();
+        stack.pop_back();
+      }
     }
   }
-  // a name not in `seen` (and allowed) can still be completed from node s
-  bool open(int s, uint64_t seen, uint64_t allowed) const { return big[size_t(s)] || (sub[size_t(s)] & ~seen & allowed); }
 };
 
 enum class NK : uint8_t { Any, Never, Null, Bool, Int, Num, Str, Lit, Obj, Arr, Alt };
@@ -625,7 +639,7 @@ class Compiler {
         }
       }
     }
-    // required properties first (the matcher counts the first 64 properties it sees)
+    // required properties first
     for (int pass = 0; pass < 2; ++pass)
       for (size_t i = 0; i < names.size(); ++i)
         if (req[i] == (pass == 0)) {
@@ -756,7 +770,10 @@ void finish_nodes(Grammar& g) {
       for (size_t p = 0; p < n.vals.size() && p < 64; ++p)
         if (n.vals[p] != Grammar::kNever) n.allowed |= uint64_t(1) << p;
   }
-  for (LitTrie& t : g.tries) t.finish();
+  std::vector<bool> wide_names(g.tries.size(), false);
+  for (const GNode& n : g.nodes)
+    if (n.keys >= 0 && n.names.size() > 64) wide_names[size_t(n.keys)] = true;
+  for (size_t i = 0; i < g.tries.size(); ++i) g.tries[i].finish(wide_names[i]);
   // first bytes (a fixpoint over alternatives)
   for (size_t i = 0; i < N; ++i) {
     GNode& n = g.nodes[i];
@@ -918,7 +935,7 @@ namespace gram {
 using Frame = GrammarState::Frame;
 using Thread = std::vector<Frame>;
 
-enum FK : uint8_t { F_PROG, F_OBJ, F_KEY, F_ARR, F_STR, F_NUM, F_LIT, F_CALL, F_PARAMS, F_RAW };
+enum FK : uint8_t { F_PROG, F_OBJ, F_KEY, F_ARR, F_STR, F_NUM, F_LIT, F_CALL, F_PARAMS, F_RAW, F_SEEN };
 enum : uint8_t { P_START, P_DONE };
 enum : uint8_t { O_OPEN, O_FIRST, O_COLON, O_VALUE, O_AFTER, O_NEXT };
 enum : uint8_t { A_OPEN, A_FIRST, A_AFTER, A_ITEM };
@@ -967,11 +984,44 @@ inline uint64_t req_mask(const GNode& n) {
   const int r = std::min(n.nreq, 64);
   return r == 64 ? ~uint64_t(0) : (uint64_t(1) << r) - 1;
 }
-inline bool required_ok(const GNode& n, uint64_t seen) { return (seen & req_mask(n)) == req_mask(n); }
-inline bool more_keys(const GNode& n, uint64_t seen) {
-  if (n.additional >= 0 || n.names.size() > 64) return true;
-  for (size_t p = 0; p < n.names.size(); ++p)
-    if (!(seen >> p & 1) && n.vals[p] != Grammar::kNever) return true;
+// Overflow words sit immediately before their owner, so a thread copy also copies its seen state.
+inline size_t extra_words(const GNode& n) { return n.names.size() <= 64 ? 0 : (n.names.size() - 1) / 64; }
+inline bool seen_key(const Thread& w, size_t owner, size_t p) {
+  return (w[owner - p / 64].x >> (p % 64)) & 1;
+}
+inline void mark_key(Thread& w, size_t owner, size_t p) {
+  w[owner - p / 64].x |= uint64_t(1) << (p % 64);
+}
+inline void push_owner(Thread& w, const GNode& n, Frame f) {
+  for (size_t i = 0; i < extra_words(n); ++i) {
+    Frame extra;
+    extra.kind = F_SEEN;
+    w.push_back(extra);
+  }
+  w.push_back(f);
+}
+inline void pop_owner(Thread& w, const GNode& n) { w.resize(w.size() - 1 - extra_words(n)); }
+inline bool required_ok(const GNode& n, const Thread& w, size_t owner) {
+  if ((w[owner].x & req_mask(n)) != req_mask(n)) return false;
+  for (size_t p = 64; p < size_t(n.nreq); ++p)
+    if (!seen_key(w, owner, p)) return false;
+  return true;
+}
+inline bool more_keys(const GNode& n, const Thread& w, size_t owner) {
+  if (n.additional >= 0) return true;
+  if (n.allowed & ~w[owner].x) return true;
+  for (size_t p = 64; p < n.names.size(); ++p)
+    if (!seen_key(w, owner, p) && n.vals[p] != Grammar::kNever) return true;
+  return false;
+}
+inline bool name_open(const LitTrie& t, int node, const GNode& n, const Thread& w, size_t owner) {
+  if (t.sub[size_t(node)] & ~w[owner].x & n.allowed) return true;
+  if (t.ranges.empty()) return false;
+  const auto [begin, end] = t.ranges[size_t(node)];
+  for (size_t i = begin; i < end; ++i) {
+    const size_t p = size_t(t.values[i]);
+    if (n.vals[p] != Grammar::kNever && !seen_key(w, owner, p)) return true;
+  }
   return false;
 }
 
@@ -1030,7 +1080,8 @@ void begin_value(const Grammar& g, TSet& out, int i, int node, int sym, int alt_
     return;
   }
   Thread& w = out.t[size_t(i)];
-  if (int(w.size()) >= kMaxDepth) {
+  if (int(w.size()) >= kMaxDepth &&
+      std::count_if(w.begin(), w.end(), [](const Frame& frame) { return frame.kind != F_SEEN; }) >= kMaxDepth) {
     w.clear();
     return;
   }
@@ -1044,7 +1095,8 @@ void begin_value(const Grammar& g, TSet& out, int i, int node, int sym, int alt_
     case NK::Arr: f.kind = F_ARR, f.st = A_OPEN; break;
     default: w.clear(); return;
   }
-  w.push_back(f);
+  if (nd.kind == NK::Obj) push_owner(w, nd, f);
+  else w.push_back(f);
   feed(g, out, i, sym);
 }
 
@@ -1158,7 +1210,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
             x.kind = F_PARAMS;
             x.node = uint32_t(p);
             x.st = X_NEXT;
-            w.push_back(x);
+            push_owner(w, g.nodes[size_t(p)], x);
             return;
           }
           case C_BODY:
@@ -1184,8 +1236,8 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
             else dead();
             return;
           case X_LT:
-            if (sym == 'p' && more_keys(nd, f.x)) f.st = X_PLIT, f.a = 2;
-            else if (sym == '/' && required_ok(nd, f.x)) f.st = X_FLIT, f.a = 2;
+            if (sym == 'p' && more_keys(nd, w, w.size() - 1)) f.st = X_PLIT, f.a = 2;
+            else if (sym == '/' && required_ok(nd, w, w.size() - 1)) f.st = X_FLIT, f.a = 2;
             else dead();
             return;
           case X_PLIT:
@@ -1200,15 +1252,15 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
               const LitTrie& t = g.tries[size_t(nd.keys)];
               const int c = t.child(int(f.a), sym);
               if (c >= 0) {
-                if (nd.additional < 0 && !t.open(c, f.x, nd.allowed)) {  // only names written already
+                if (nd.additional < 0 && !name_open(t, c, nd, w, w.size() - 1)) {  // only names written already
                   dead();
                   return;
                 }
                 f.a = uint32_t(c);
                 const int p = t.n[size_t(c)].val;
                 if (p >= 0) {  // a declared name, '>' included
-                  if ((p < 64 && (f.x >> p & 1)) || nd.vals[size_t(p)] == Grammar::kNever) dead();
-                  else f.n = uint16_t(p), f.st = X_NL;
+                  if (seen_key(w, w.size() - 1, size_t(p)) || nd.vals[size_t(p)] == Grammar::kNever) dead();
+                  else f.a = uint32_t(p), f.st = X_NL;
                 }
                 return;
               }
@@ -1219,7 +1271,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
               }
               if (sym == '>') {
                 if (f.a == 0) dead();  // (an empty name)
-                else f.n = kAddN, f.st = X_NL;
+                else f.a = kAdd, f.st = X_NL;
                 return;
               }
               const int r = sym > 255 ? kLexDead : lex_name(0, sym);
@@ -1235,7 +1287,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
           }
           case X_PFREE: {  // (f.a: the name's UTF-8 state)
             const int r = sym > 255 ? kLexDead : lex_name(int(f.a), sym);
-            if (r == kLexExit) f.n = kAddN, f.st = X_NL;
+            if (r == kLexExit) f.a = kAdd, f.st = X_NL;
             else if (r < 0) dead();
             else f.a = uint32_t(r);
             return;
@@ -1249,8 +1301,8 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
               dead();
               return;
             }
-            const int p = f.n == kAddN ? -1 : int(f.n);
-            if (p >= 0 && p < 64) f.x |= uint64_t(1) << p;
+            const int p = f.a == kAdd ? -1 : int(f.a);
+            if (p >= 0) mark_key(w, w.size() - 1, size_t(p));
             const uint8_t raw = p < 0 ? 1 : nd.raw[size_t(p)];
             if (raw == 1) {  // raw text (another parameter's value too: the output parser reads it as a string)
               f.st = X_NEXT;
@@ -1284,7 +1336,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
               dead();
               return;
             }
-            if (++f.a == sizeof kFnClose - 1) w.pop_back();
+            if (++f.a == sizeof kFnClose - 1) pop_owner(w, nd);
             return;
         }
         dead();
@@ -1371,7 +1423,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
           const LitTrie* t = on.keys >= 0 ? &g.tries[size_t(on.keys)] : nullptr;
           const int p = t && f.x != kOff ? t->n[size_t(f.x)].val : -1;
           if (p >= 0) {
-            if ((p < 64 && (parent.x >> p & 1)) || on.vals[size_t(p)] == Grammar::kNever) {
+            if (seen_key(w, w.size() - 2, size_t(p)) || on.vals[size_t(p)] == Grammar::kNever) {
               dead();
               return;
             }
@@ -1392,7 +1444,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
           const int c = t.child(int(f.x), sym);
           f.x = c < 0 ? kOff : uint64_t(c);
           // a closed object: the key must still be able to become a name not written yet
-          if (on.additional < 0 && (c < 0 || !t.open(c, w[w.size() - 2].x, on.allowed))) dead();
+          if (on.additional < 0 && (c < 0 || !name_open(t, c, on, w, w.size() - 2))) dead();
         }
         return;
       }
@@ -1405,14 +1457,14 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
           case O_FIRST:
           case O_NEXT:
             if (gap()) return;
-            if (sym == '"' && more_keys(nd, f.x)) {
+            if (sym == '"' && more_keys(nd, w, w.size() - 1)) {
               f.st = O_COLON;
               f.n = 0;
               push_key(nd, w, f.node);
               return;
             }
-            if (sym == '}' && f.st == O_FIRST && required_ok(nd, f.x)) {
-              w.pop_back();
+            if (sym == '}' && f.st == O_FIRST && required_ok(nd, w, w.size() - 1)) {
+              pop_owner(w, nd);
               return;
             }
             dead();
@@ -1425,7 +1477,7 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
           case O_VALUE: {
             if (gap()) return;
             const int p = f.a == kAdd ? -1 : int(f.a);
-            if (p >= 0 && p < 64) f.x |= uint64_t(1) << p;
+            if (p >= 0) mark_key(w, w.size() - 1, size_t(p));
             f.st = O_AFTER;
             f.n = 0;
             begin_value(g, out, i, p < 0 ? nd.additional : nd.vals[size_t(p)], sym);
@@ -1433,8 +1485,8 @@ void feed(const Grammar& g, TSet& out, int i, int sym) {
           }
           case O_AFTER:
             if (gap()) return;
-            if (sym == ',' && more_keys(nd, f.x)) f.st = O_NEXT, f.n = 0;
-            else if (sym == '}' && required_ok(nd, f.x)) w.pop_back();
+            if (sym == ',' && more_keys(nd, w, w.size() - 1)) f.st = O_NEXT, f.n = 0;
+            else if (sym == '}' && required_ok(nd, w, w.size() - 1)) pop_owner(w, nd);
             else dead();
             return;
         }
@@ -1663,7 +1715,7 @@ void leave_text(const Grammar& g, Thread& w) {
       return;
     }
     case F_RAW: f.st = 1; return;
-    case F_PARAMS: f.n = kAddN, f.st = X_NL; return;  // (a parameter name: at its '>')
+    case F_PARAMS: f.a = kAdd, f.st = X_NL; return;  // (a parameter name: at its '>')
     default: w.clear(); return;  // (free text never ends on a byte)
   }
 }

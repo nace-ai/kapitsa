@@ -274,6 +274,100 @@ void schema_cases(std::vector<std::pair<std::string, std::shared_ptr<const Gramm
   check(output_grammar(OutputSpec{}, ojson::array()) == nullptr, "no format, no tools: no grammar");
 }
 
+void wide_cases() {
+  for (int count : {64, 65, 129}) {
+    ojson schema = {{"type", "object"}, {"properties", ojson::object()}, {"required", ojson::array()},
+                    {"additionalProperties", false}};
+    for (int i = 0; i < count; ++i) {
+      const std::string key = "field" + std::to_string(i);
+      schema["properties"][key] = {{"type", "integer"}};
+      schema["required"].push_back(key);
+    }
+    auto object = [&](int missing, bool reverse, int duplicate) {
+      std::string text = "{";
+      for (int j = 0; j < count; ++j) {
+        int i = reverse ? count - 1 - j : j;
+        if (i == missing) continue;
+        if (text.size() > 1) text += ",";
+        text += "\"field" + std::to_string(i) + "\":0";
+      }
+      if (duplicate >= 0) text += ",\"field" + std::to_string(duplicate) + "\":0";
+      return text + "}";
+    };
+    GrammarMatcher m(json_grammar(schema), nullptr);
+    const std::string label = "wide " + std::to_string(count);
+    check(feed_text(m, object(-1, true, -1)) == Fed::kAccepted, label + " accepts reverse order");
+    check(feed_text(m, object(0, false, -1)) != Fed::kAccepted, label + " rejects missing first");
+    check(feed_text(m, object(count - 1, false, -1)) != Fed::kAccepted, label + " rejects missing last");
+    check(feed_text(m, object(-1, false, count - 1)) == Fed::kRejected, label + " rejects duplicate last");
+    GrammarState state = m.start();
+    check(m.advance_text(state, "{\"field" + std::to_string(count - 1) + "\":0,"), label + " fork prefix");
+    GrammarState fork = state;
+    check(!m.advance_text(fork, "\"field" + std::to_string(count - 1) + "\""), label + " prunes duplicate prefix");
+    check(m.advance_text(state, "\"field0\":0"), label + " fork stays independent");
+    if (count > 64) {
+      GrammarState before = m.start();
+      check(m.advance_text(before, "{"), label + " fork starts object");
+      GrammarState other = before;
+      const std::string key = "\"field" + std::to_string(count - 1) + "\":0";
+      check(m.advance_text(before, key), label + " fork marks overflow key");
+      check(m.advance_text(other, key), label + " other fork may mark same key");
+    }
+  }
+  ojson wide = {{"type", "object"}, {"properties", ojson::object()}, {"additionalProperties", false}};
+  for (int i = 0; i < 129; ++i)
+    wide["properties"]["key" + std::to_string(i)] = i == 128 ? ojson(false) : ojson{{"type", "integer"}};
+  ojson nested = {{"type", "object"}, {"properties", {{"outer", wide}}}, {"required", ojson::array({"outer"})},
+                  {"additionalProperties", false}};
+  GrammarMatcher nested_match(json_grammar(nested), nullptr);
+  check(feed_text(nested_match, R"({"outer":{"key127":0,"key0":1}})") == Fed::kAccepted,
+        "nested wide optional keys accept");
+  check(feed_text(nested_match, R"({"outer":{"key128":0}})") == Fed::kRejected,
+        "nested wide impossible key rejects");
+  wide["additionalProperties"] = true;
+  GrammarMatcher extra_match(json_grammar(wide), nullptr);
+  check(feed_text(extra_match, R"({"key127":0,"extra":1})") == Fed::kAccepted, "wide additional key accepts");
+  check(feed_text(extra_match, R"({"key127":0,"key127":1})") == Fed::kRejected, "wide open object rejects duplicate");
+  // Each wide owner adds an auxiliary word, but only actual frames count toward the depth limit.
+  ojson deep = {{"type", "array"}};
+  for (int level = 0; level < 50; ++level) {
+    ojson obj = {{"type", "object"}, {"properties", {{"child", deep}}},
+                 {"required", ojson::array({"child"})}, {"additionalProperties", false}};
+    for (int i = 0; i < 64; ++i) obj["properties"]["optional" + std::to_string(i)] = {{"type", "integer"}};
+    deep = std::move(obj);
+  }
+  GrammarMatcher depth_match(json_grammar(deep), nullptr);
+  auto depth_text = [](int arrays) {
+    std::string text;
+    for (int i = 0; i < 50; ++i) text += R"({"child":)";
+    text += std::string(size_t(arrays), '[') + std::string(size_t(arrays), ']');
+    return text + std::string(50, '}');
+  };
+  check(feed_text(depth_match, depth_text(50)) == Fed::kAccepted, "wide auxiliary words do not consume depth");
+  check(feed_text(depth_match, depth_text(130)) == Fed::kRejected, "wide nesting still enforces depth limit");
+  ojson params = {{"type", "object"}, {"properties", ojson::object()}, {"required", ojson::array()},
+                  {"additionalProperties", false}};
+  for (int i = 0; i < 65; ++i) {
+    std::string key = "p" + std::to_string(i);
+    params["properties"][key] = {{"type", "string"}};
+    params["required"].push_back(key);
+  }
+  ojson tools = ojson::array({{{"type", "function"}, {"function", {{"name", "wide"}, {"parameters", params}}}}});
+  OutputSpec spec;
+  spec.tools = OutputSpec::Tools::kRequired;
+  GrammarMatcher m(output_grammar(spec, tools), nullptr);
+  auto call = [](int missing, int duplicate) {
+    std::string s = "<tool_call>\n<function=wide>\n";
+    for (int i = 0; i < 65; ++i)
+      if (i != missing) s += "<parameter=p" + std::to_string(i) + ">\nx\n</parameter>\n";
+    if (duplicate >= 0) s += "<parameter=p" + std::to_string(duplicate) + ">\nx\n</parameter>\n";
+    return s + "</function>\n</tool_call>";
+  };
+  check(feed_text(m, call(-1, -1)) == Fed::kAccepted, "wide tool accepts all parameters");
+  check(feed_text(m, call(64, -1)) != Fed::kAccepted, "wide tool rejects missing last parameter");
+  check(feed_text(m, call(-1, 64)) == Fed::kRejected, "wide tool rejects duplicate last parameter");
+}
+
 void refused() {
   const char* bad[] = {
       R"({"$ref":"http://example.com/s.json"})",
@@ -620,6 +714,7 @@ int main(int argc, char** argv) {
   std::vector<std::pair<std::string, std::string>> instances;
   schema_cases(&grammars, &instances);
   refused();
+  wide_cases();
   tool_cases(&grammars, &instances);
   {
     // Duplicate-byte token IDs in a vocabulary: fill_mask must unmask every duplicate ID that advance() accepts,
@@ -669,6 +764,32 @@ int main(int argc, char** argv) {
       GrammarState st_enum = gm_enum.start();
       gm_enum.advance(st_enum, 0);  // opening '"' -> walk_thread on literal '?'
       check_all_match(gm_enum, st_enum, "duplicate-byte tokens: fill_mask matches advance() on a literal walk (walk_thread)");
+      ojson wide_schema = {{"type", "object"}, {"properties", ojson::object()}, {"required", ojson::array()},
+                           {"additionalProperties", false}};
+      for (int i = 0; i < 64; ++i) {
+        const std::string name = "key" + std::to_string(i);
+        wide_schema["properties"][name] = {{"type", "integer"}};
+        wide_schema["required"].push_back(name);
+      }
+      wide_schema["properties"]["?"] = {{"type", "integer"}};
+      GrammarMatcher gm_wide(json_grammar(wide_schema), dtt);
+      auto check_question = [&](const GrammarState& state, bool expected, const char* label) {
+        std::vector<uint32_t> mask(size_t(dtt->words()), 0);
+        gm_wide.fill_mask(state, mask.data());
+        bool ok = true;
+        for (int id : {4, 5}) {
+          GrammarState copy = state;
+          ok &= bit(mask, id) == expected && gm_wide.advance(copy, id) == expected;
+        }
+        check(ok, label);
+      };
+      GrammarState st_wide = gm_wide.start();
+      check(gm_wide.advance_text(st_wide, R"({")"), "wide unseen key: prefix advances");
+      check_question(st_wide, true, "wide unseen key: both question tokens allowed");
+      check_all_match(gm_wide, st_wide, "wide unseen key: fill_mask matches advance()");
+      check(gm_wide.advance_text(st_wide, R"(?":0,")"), "wide seen key: prefix advances");
+      check_question(st_wide, false, "wide seen key: both question tokens rejected");
+      check_all_match(gm_wide, st_wide, "wide seen key: fill_mask matches advance()");
     }
   }
   if (!model.empty()) mask_tests(model, quick, grammars, instances);
