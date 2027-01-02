@@ -99,6 +99,7 @@ const char* fmt_name(NhFmt f) {
     case NhFmt::BF16: return "BF16";
     case NhFmt::F32: return "F32";
     case NhFmt::FP8: return "FP8";
+    case NhFmt::MlxAffine: return "MLX affine";
   }
   return "?";
 }

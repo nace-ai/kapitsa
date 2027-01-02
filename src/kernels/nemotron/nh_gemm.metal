@@ -23,7 +23,7 @@ constant constexpr int kGBM = 64, kGBN = 64, kGBK = 32, kGLD = kGBK + 8;
 // through the constant tables of nh_iq2_fill_tables2 (grid points as halves ^ sign masks).
 template <int FMT>
 NI_INLINE void nh_dq16(const device uchar* q, const device uchar* s, uint K, uint n, uint k, constant uchar* tab,
-                       threadgroup half* dst) {
+                       threadgroup half* dst, uint mlx_bits = 0) {
   if (FMT == 0) {  // Q8
     const uint4 c = *(const device uint4*)(q + size_t(n) * K + k);
     const float sc = float(((const device half*)s)[size_t(n) * (K / 32) + k / 32]);
@@ -65,6 +65,12 @@ NI_INLINE void nh_dq16(const device uchar* q, const device uchar* s, uint K, uin
       dst[2 * m + 1] = b.x;
       dst[2 * m + 9] = b.y;
     }
+  } else if (FMT == 7) {  // MLX affine: unsigned codes, BF16 scale and bias per group of 64
+    const device uint32_t* row = (const device uint32_t*)(q + size_t(n) * (K * mlx_bits / 8));
+    const device bfloat* params = (const device bfloat*)s + size_t(n) * (K / 64) * 2 + (k / 64) * 2;
+    const float scale = float(params[0]), bias = float(params[1]);
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 16; ++i) dst[i] = half(float(nh_mlx_affine_code(row, k + uint(i), mlx_bits)) * scale + bias);
   } else {  // IQ2: half of a 32-element sub-block (grid points l0, l0 + 1)
     const uint k32 = k & ~31u, l0 = (k & 16u) ? 2u : 0u;
     const uint2 aux = *(const device uint2*)(q + size_t(n) * (K / 4) + k32 / 4);
@@ -94,7 +100,7 @@ NI_INLINE void nh_gemm_impl(const device half* X, const device uchar* Wq, const 
   uint m0 = tg.y * BM, M = p.M, n0 = tg.x * kGBN;
   const device uchar* q = Wq;
   const device uchar* s = Ws;
-  float gs = p.gs;
+  float gs = FMT == 7 ? 1.0f : p.gs;
   if (MODE != 0) {
     if (tg.y >= ntiles[0]) return;
     const uint4 t = tiles[tg.y];
@@ -134,7 +140,7 @@ NI_INLINE void nh_gemm_impl(const device half* X, const device uchar* Wq, const 
       const uint2 x0 = xm < M ? *(const device uint2*)(X + size_t(xrow) * p.x_ld + k0 + xk) : uint2(0);
       *(threadgroup uint2*)(xs + xr_ * kGLD + xk) = x0;
     }
-    nh_dq16<FMT>(q, s, p.K, wn, k0 + tk, tab, ws + tr * kGLD + tk);
+    nh_dq16<FMT>(q, s, p.K, wn, k0 + tk, tab, ws + tr * kGLD + tk, FMT == 7 ? uint(p.gs) : 0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     NI_UNROLL for (int kk = 0; kk < kGBK / 8; ++kk) {
       simdgroup_half8x8 a[FM], b[4];
@@ -204,6 +210,9 @@ NH_GEMM(nh_gemm_fp8_m16, 5, 0, 16)
 NH_GEMM(nh_gemm_bf16w_m64, 4, 0, 64)
 NH_GEMM(nh_gemm_bf16w_m32, 4, 0, 32)
 NH_GEMM(nh_gemm_bf16w_m16, 4, 0, 16)
+NH_GEMM(nh_gemm_mlx_m64, 7, 0, 64)
+NH_GEMM(nh_gemm_mlx_m32, 7, 0, 32)
+NH_GEMM(nh_gemm_mlx_m16, 7, 0, 16)
 
 // NVFP4 expert stacks: the experts' tensor scales gse (buffer 9)
 #define NH_GEMM_GS(NAME, FMT, MODE, BM)                                                                          \
@@ -230,6 +239,12 @@ NH_GEMM_GS(nh_gemm_fp4l2_moe_up_m16, 6, 1, 16)
 NH_GEMM_GS(nh_gemm_fp4l2_moe_dn_m64, 6, 2, 64)
 NH_GEMM_GS(nh_gemm_fp4l2_moe_dn_m32, 6, 2, 32)
 NH_GEMM_GS(nh_gemm_fp4l2_moe_dn_m16, 6, 2, 16)
+NH_GEMM(nh_gemm_mlx_moe_up_m64, 7, 1, 64)
+NH_GEMM(nh_gemm_mlx_moe_up_m32, 7, 1, 32)
+NH_GEMM(nh_gemm_mlx_moe_up_m16, 7, 1, 16)
+NH_GEMM(nh_gemm_mlx_moe_dn_m64, 7, 2, 64)
+NH_GEMM(nh_gemm_mlx_moe_dn_m32, 7, 2, 32)
+NH_GEMM(nh_gemm_mlx_moe_dn_m16, 7, 2, 16)
 
 // ---- F32 GEMM (the router: Y[M, N] = X[M, K] W[N, K]^T, X fp32, W fp32 or bf16, fp32 products) ----
 // grid: (ceil(N / 32), ceil(M / 32)) x 128 threads; 4 simdgroups of 16 x 16 (2 x 2 fragments)

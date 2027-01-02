@@ -26,7 +26,8 @@ struct NhMvParams {
 // FMT: 0 Q8 (SPAN 32), 1 FP4 (SPAN 32), 2 IQ2 (SPAN 32), 3 F32 (SPAN 8), 4 BF16 (SPAN 8), 5 FP8 (SPAN 16).
 template <int FMT, int NR, int RMAX>
 NI_INLINE void nh_mv_dot(const device uchar* q, const device uchar* s, const device float* x, uint K, uint xs, uint R,
-                         uint row0, uint N, uint lane, threadgroup const ulong* tgrid, thread float (&acc)[NR][RMAX]) {
+                         uint row0, uint N, uint lane, threadgroup const ulong* tgrid,
+                         thread float (&acc)[NR][RMAX], uint mlx_bits = 0) {
   constexpr uint SPAN = FMT == 5 ? 16 : FMT >= 3 ? 8 : 32;
   uint rows[NR];
   for (int j = 0; j < NR; ++j) rows[j] = min(row0 + j, N - 1);
@@ -92,6 +93,12 @@ NI_INLINE void nh_mv_dot(const device uchar* q, const device uchar* s, const dev
             w[2 * m] = float(c ? a.y : a.x);
             w[2 * m + 1] = float(c ? b.y : b.x);
           }
+        } else if (FMT == 6) {
+          const uint bits = mlx_bits;
+          const device uint32_t* row = (const device uint32_t*)(q + size_t(rows[j]) * (K * bits / 8));
+          const device bfloat* params = (const device bfloat*)s + size_t(rows[j]) * (K / 64) * 2 + ((k0 + c * 8) / 64) * 2;
+          const float scale = float(params[0]), bias = float(params[1]);
+          for (int i = 0; i < 8; ++i) w[i] = float(nh_mlx_affine_code(row, k0 + c * 8 + uint(i), bits)) * scale + bias;
         } else if (FMT == 3) {
           const device float4* wp = (const device float4*)((const device float*)q + size_t(rows[j]) * K + k0);
           const float4 a = wp[0], b = wp[1];
@@ -144,8 +151,9 @@ NI_INLINE void nh_mv_store(thread float (&acc)[NR][RMAX], device float* y, uint 
     float acc[NR][RMAX];                                                                                        \
     for (int j = 0; j < NR; ++j)                                                                                \
       for (int r = 0; r < RMAX; ++r) acc[j][r] = 0.0f;                                                          \
-    if (row0 < p.N) nh_mv_dot<FMT, NR, RMAX>(q, s, x, p.K, p.x_stride, p.R, row0, p.N, lane, tgrid, acc);       \
-    nh_mv_store<NR, RMAX, EPI>(acc, y, p.N, p.y_stride, p.R, p.gs, row0, lane);                                 \
+    if (row0 < p.N)                                                                                             \
+      nh_mv_dot<FMT, NR, RMAX>(q, s, x, p.K, p.x_stride, p.R, row0, p.N, lane, tgrid, acc, FMT == 6 ? uint(p.gs) : 0u); \
+    nh_mv_store<NR, RMAX, EPI>(acc, y, p.N, p.y_stride, p.R, FMT == 6 ? 1.0f : p.gs, row0, lane);             \
   }
 
 // name: nh_mv_<fmt>_r<rows>[_add|_relu2]; rows per simdgroup: 4 (1-2 activation rows), 2 (4), 1 (8)
@@ -168,6 +176,7 @@ NH_MV_FMT(iq2, 2)
 NH_MV_FMT(f32, 3)
 NH_MV_FMT(bf16, 4)
 NH_MV_FMT(fp8, 5)
+NH_MV_FMT(mlx, 6)
 // one BF16 row at 2 weight rows per simdgroup (twice the threadgroups; each row's sums as nh_mv_bf16_r1's)
 NH_MV(nh_mv_bf16_r1_n2, 4, 2, 1, 0)
 NH_MV(nh_mv_bf16_r1_add_n2, 4, 2, 1, 1)
@@ -253,4 +262,5 @@ struct NhMoeParams {
   uint up_q_stride, up_s_stride;    // bytes between experts' up codes / scales
   uint dn_q_stride, dn_s_stride;
   uint h_stride;     // floats between (row, slot) hidden vectors (>= I)
+  uint up_bits, dn_bits;  // MLX affine experts; unused by the other formats
 };

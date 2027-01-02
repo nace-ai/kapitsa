@@ -23,6 +23,14 @@ NI_INLINE float nh_ue4m3(uint b) {
   return (b == 0x7Fu) ? 0.0f : float(as_type<half>(ushort(b << 7))) * 128.0f;
 }
 
+// MLX affine row codes: low-bit-first codes, with BF16 scale and bias for each 64-value group.
+NI_INLINE uint nh_mlx_affine_code(const device uint32_t* row, uint k, uint bits) {
+  const uint bit = k * bits, shift = bit & 31u;
+  uint v = row[bit >> 5] >> shift;
+  if (shift + bits > 32) v |= row[(bit >> 5) + 1] << (32u - shift);
+  return v & ((1u << bits) - 1u);
+}
+
 
 NI_INLINE void nh_iq2_grid_to_tg(threadgroup ulong* tgrid, uint tid, uint ntg) {
   for (uint i = tid; i < 256; i += ntg) tgrid[i] = nh_iq2xxs_grid[i];

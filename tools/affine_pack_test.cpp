@@ -9,6 +9,7 @@
 //   affine_pack_test      (no model, no GPU)
 #include "model/affine_pack.h"
 #include "model/affine_coeff_fixed.h"
+#include "model/nh_mlx_affine.h"
 
 #include <bit>
 #include <cmath>
@@ -78,6 +79,35 @@ int main() {
   check(affine_bits(961, 80, 64) == 0, "words that fit no width");
   check(affine_bits(0, 80, 64) == 0 && affine_bits(960, 0, 64) == 0 && affine_bits(960, 80, 0) == 0, "empty shapes");
   check(affine_bits(8000, 80, 64) == 0, "more than 8 bits");
+
+  NhMlxAffineShape mlx;
+  check(nh_mlx_affine_shape(std::vector<int64_t>{131072, 672}, std::vector<int64_t>{131072, 42},
+                            std::vector<int64_t>{131072, 42}, mlx) && mlx.bits == 8 && mlx.columns == 2688,
+        "MLX affine embedding shape");
+  check(nh_mlx_affine_shape(std::vector<int64_t>{128, 1856, 504}, std::vector<int64_t>{128, 1856, 42},
+                            std::vector<int64_t>{128, 1856, 42}, mlx) && mlx.experts == 128 &&
+            mlx.bits == 6,
+        "stacked MLX affine expert shape");
+  check(!nh_mlx_affine_shape(std::vector<int64_t>{2, 9}, std::vector<int64_t>{2, 1}, std::vector<int64_t>{2, 1}, mlx),
+        "MLX affine rejects a fractional width");
+  uint8_t code_row[8] = {0};
+  code_row[0] = 0x39;  // 8-bit codes 0x39, 0, ...
+  check(nh_mlx_affine_code(code_row, 0, 8) == 0x39, "MLX affine code extraction");
+  for (uint8_t bits : {uint8_t(4), uint8_t(6), uint8_t(8)}) {
+    constexpr uint32_t columns = 64;
+    const uint32_t mask = (1u << bits) - 1u;
+    std::vector<uint32_t> words(size_t(columns) * bits / 32);
+    std::vector<uint32_t> expected(columns);
+    for (uint32_t k = 0; k < columns; ++k) {
+      expected[k] = (k * 37u + 11u) & mask;
+      const uint32_t bit = k * uint32_t(bits);
+      for (uint32_t b = 0; b < bits; ++b)
+        if ((expected[k] >> b) & 1u) words[(bit + b) / 32] |= 1u << ((bit + b) % 32);
+    }
+    for (uint32_t k = 0; k < columns; ++k)
+      check(nh_mlx_affine_code(reinterpret_cast<const uint8_t*>(words.data()), k, bits) == expected[k],
+            "MLX affine extracts codes across packed-word boundaries");
+  }
 
   check(affine_bits(8, int64_t(1) << 58, 64) == 0, "group product overflow");
   check(affine_bits(std::numeric_limits<int64_t>::max(), 1, 64) == 0, "packed word product overflow");
