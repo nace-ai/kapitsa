@@ -578,6 +578,134 @@ NI_INLINE void qsa_select_impl(const device float* score, device uint* idx, devi
 NI_QSA_SELECT(qsa_select, false)
 NI_QSA_SELECT(qsa_select_mask, true)
 
+// All 256 histogram bins get a lane. A two-level SIMD scan finds the threshold digit.
+NI_INLINE void qsa_select_threshold_simd(const device uint* key, uint nb, uint topb, uint tid, uint lane, uint sg,
+                                         threadgroup atomic_uint* hist, threadgroup uint* sel, threadgroup uint* sums,
+                                         thread uint& prefix, thread uint& rank) {
+  prefix = 0;
+  rank = topb;
+  if (rank == 0) {
+    prefix = ~0u;
+    return;
+  }
+  uint pmask = 0;
+  const uint digit = 255 - tid;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = tid; j < nb; j += 256) {
+      const uint k = key[j];
+      if ((k & pmask) == prefix) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint count = atomic_load_explicit(&hist[digit], memory_order_relaxed);
+    const uint subtotal = simd_sum(count);
+    if (lane == 0) sums[sg] = subtotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint before = simd_sum(lane < sg ? sums[lane] : 0u) + simd_prefix_exclusive_sum(count);
+    if (before < rank && rank <= before + count) {
+      sel[0] = digit;
+      sel[1] = rank - before;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    prefix |= sel[0] << shift;
+    pmask |= 255u << shift;
+    rank = sel[1];
+  }
+}
+
+// The lane prefix accounts for entries in this SIMD group. The first eight lanes
+// also sum the earlier groups' totals so the result follows increasing thread index.
+NI_INLINE uint qsa_list_prefix(uint count, uint lane, uint sg, threadgroup uint* sums) {
+  const uint total = simd_sum(count);
+  if (lane == 0) sums[sg] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return simd_prefix_exclusive_sum(count) + simd_sum(lane < sg ? sums[lane] : 0u);
+}
+
+template <bool BITSET>
+NI_INLINE void qsa_select_list_impl(const device float* score, device uint* idx, device uint* cnt,
+                                    constant QsaSelParams& p, uint r, uint tid, uint lane, uint sg,
+                                    threadgroup atomic_uint* hist, threadgroup uint* threshold,
+                                    threadgroup uint* tie_sums, threadgroup uint* keep_sums) {
+  constexpr uint Threads = 256;
+  const uint ratio = p.ratio;
+  const uint n = p.pos0 + r + 1, nb = n / ratio;
+  device uint* out = idx + r * p.i_ld;
+  if (nb <= p.topb) {
+    for (uint i = tid; i < n; i += Threads) out[i] = i;
+    if (tid == 0) cnt[r] = n;
+    return;
+  }
+  const device uint* key = (const device uint*)(score + r * p.s_ld);
+  uint prefix, rank;
+  qsa_select_threshold_simd(key, nb, p.topb, tid, lane, sg, hist, threshold, tie_sums, prefix, rank);
+
+  // Each thread owns a contiguous range of blocks so the two scans preserve index order.
+  const uint per = (nb + Threads - 1) / Threads;
+  const uint first = tid * per, last = min(first + per, nb);
+  uint above = 0, equal = 0, above_bits = 0, equal_bits = 0;
+  for (uint j = first; j < last; ++j) {
+    const uint k = key[j];
+    if constexpr (BITSET) {
+      const uint bit = 1u << (j - first);
+      if (k > prefix) above_bits |= bit;
+      if (k == prefix) equal_bits |= bit;
+    } else {
+      above += k > prefix;
+      equal += k == prefix;
+    }
+  }
+  if constexpr (BITSET) {
+    above = popcount(above_bits);
+    equal = popcount(equal_bits);
+  }
+  // The radix pass used tie_sums, so its last reads must finish before this scan overwrites it.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint before = qsa_list_prefix(equal, lane, sg, tie_sums);
+  uint ties = rank > before ? min(rank - before, equal) : 0u;
+  const uint keep = above + ties;
+  uint offset = qsa_list_prefix(keep, lane, sg, keep_sums) * ratio;
+
+  if constexpr (BITSET) {
+    while (ties) {
+      above_bits |= equal_bits & (0u - equal_bits);
+      equal_bits &= equal_bits - 1;
+      --ties;
+    }
+    while (above_bits) {
+      const uint j = first + ctz(above_bits);
+      for (uint k = 0; k < ratio; ++k) out[offset + k] = j * ratio + k;
+      offset += ratio;
+      above_bits &= above_bits - 1;
+    }
+  } else {
+    for (uint j = first; j < last; ++j) {
+      const uint k = key[j];
+      if (k < prefix || (k == prefix && !ties)) continue;
+      if (k == prefix) --ties;
+      for (uint t = 0; t < ratio; ++t) out[offset + t] = j * ratio + t;
+      offset += ratio;
+    }
+  }
+  const uint tail = n - nb * ratio, base = p.topb * ratio;
+  for (uint i = tid; i < tail; i += Threads) out[base + i] = nb * ratio + i;
+  if (tid == 0) cnt[r] = base + tail;
+}
+
+#define NI_QSA_LIST(NAME, BITSET)                                                                             \
+  [[kernel]] void NAME(const device float* score [[buffer(0)]], device uint* idx [[buffer(1)]],               \
+                       device uint* cnt [[buffer(2)]], constant QsaSelParams& p [[buffer(3)]],                \
+                       uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],     \
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup atomic_uint hist[256];                                                                        \
+    threadgroup uint threshold[2], tie_sums[8], keep_sums[8];                                                 \
+    qsa_select_list_impl<BITSET>(score, idx, cnt, p, r, tid, lane, sg, hist, threshold, tie_sums, keep_sums); \
+  }
+NI_QSA_LIST(qsa_select_list_simd, false)
+NI_QSA_LIST(qsa_select_list_bits, true)
+#undef NI_QSA_LIST
+
 // ---- The fused QSA chain (NI_QSA_FUSE): qsa_prep + qsa_block + qsa_score + qsa_select in one dispatch ----
 // One threadgroup of 1024 threads per row; grid: R x 1024. It computes what the four-dispatch chain computes (the
 // argument below), but not bit for bit: fn_check kernels' test_qsa_all (#574) finds the re-derived block keys a few
