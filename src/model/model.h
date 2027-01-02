@@ -118,7 +118,8 @@ struct MemPlan {
   // and never pays. A pre-load fit number that must carry the reservation adds the predicted charge
   // (ni::planned_group_world); Qwen4Exp::init_store decides live.
   size_t group_slots = 0;
-  size_t slot_state = 0;   // per slot: recurrent state, its two checkpoints and the verify tape
+  size_t slot_state = 0;   // per slot: recurrent state, its two checkpoints, the verify tape and draft_rows
+  size_t draft_rows = 0;   // of slot_state: the output-layer rows the MTP head's drafts gather (Qwen4Exp: NI_DRAFT_CTX)
   size_t kv_per_pos = 0;   // per slot and position
   size_t decode_bytes = 0; // weights one plain decode step reads (MoE: the routed share of the experts)
   size_t head_row_bytes = 0;  // one vocabulary row of the draft head (the output layer's, or its 8-bit copy)

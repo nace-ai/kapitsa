@@ -6,6 +6,7 @@
 #include "loader/safetensors.h"
 #include "model/affine_pack.h"
 #include "model/dflash2.h"
+#include "model/draft_ids.h"
 #include "model/kparams.h"
 #include "model/qwen35.h"
 #include "util/bf16.h"
@@ -493,50 +494,55 @@ int Qwen35::mtp_head_bits(bool moe) {
 // ---- the draft head's per-conversation rows ----
 
 struct Qwen35::DraftVocab {
-  std::vector<uint8_t> in;    // per vocabulary id: already gathered
-  std::vector<uint32_t> ids;  // gathered ids in order of appearance (row i of the buffers)
-  int scanned = 0;            // tokens [0, scanned) of the Seq have been looked at
-  uint32_t cap = 0;
-  Buffer w, sc, bi, table;    // gathered output-layer rows (the output layer's format) and their ids
+  explicit DraftVocab(DraftIds s) : set(std::move(s)) {}
+  DraftIds set;             // the gathered ids: row i of the buffers is set.ids[i]'s
+  Buffer w, sc, bi, table;  // gathered output-layer rows (the output layer's format) and their ids
   Tensor tw, ts, tb;
-  QLinear L;                  // the gathered rows as a linear of N = ids.size() rows
+  QLinear L;                // the gathered rows as a linear of N = set.ids.size() rows
 };
 
-// NI_DRAFT_CTX (read once; default 1) and NI_DRAFT_CTX_ROWS (row capacity per conversation, default 8192: 11.8 MB
-// for the 4B's 4-bit output layer)
+// NI_DRAFT_CTX (read once; default 1)
 static bool draft_ctx_on() {
   static const bool v = env_int("NI_DRAFT_CTX", 1) != 0;
   return v;
 }
 
+// NI_DRAFT_CTX_ROWS, default 8192: 11.8 MB for the 4B's 4-bit output layer; with draft_pages_ 28672, six pages and the
+// ids seen one by one, or seven: 62 MB for Qwen4-35B-A3B's 8-bit one
+uint32_t Qwen35::draft_ctx_rows(bool pages, uint32_t split, uint32_t special0) {
+  if (!draft_ctx_on() || split >= special0) return 0;
+  return std::min(uint32_t(std::clamp(env_int("NI_DRAFT_CTX_ROWS", pages ? 28672 : 8192), 64, 65536)), special0 - split);
+}
+
 // Scans the Seq's tokens [scanned, upto) (all final: written by the host or by command buffers that completed) and
 // gathers the output-layer rows of ids outside the static draft rows. Rows already gathered are never rewritten while
 // the set grows, so a command buffer still reading the first N rows is unaffected by appending row N. A prefill from
-// position 0 (a new conversation in this slot) starts the set over; one from p > 0 rescans from p.
+// position 0 (a new conversation in this slot) starts the set over; one from p > 0 rescans from p. With draft_pages_
+// either rescans from 0, and that scan may start the set over (DraftIds::rewind) and write the rows from 0 on: nothing
+// of this Seq that reads them is in flight then, as a cycle completes before the next one's first pass is encoded.
 Qwen35::DraftVocab* Qwen35::draft_vocab_update(Seq& s, int upto) {
   if (!draft_ctx_on() || full_draft_ || !mtp_loaded_) return nullptr;
   if (!s.draft_vocab) {
-    auto v = std::make_shared<DraftVocab>();
-    const uint32_t outside = draft_special0_ - std::min(draft_split_, draft_special0_);
-    v->cap = std::min<uint32_t>(uint32_t(std::clamp(env_int("NI_DRAFT_CTX_ROWS", 8192), 64, 65536)), outside);
-    if (v->cap == 0) return nullptr;
+    const uint32_t cap = draft_ctx_rows(draft_pages_, draft_split_, draft_special0_);
+    if (cap == 0) return nullptr;
+    auto v = std::make_shared<DraftVocab>(
+        DraftIds(cfg_.vocab, int(draft_split_), int(draft_special0_), cap, draft_pages_));
     Gpu& g = Gpu::get();
     const QLinear& H = draft_head_[0];  // the draft head's format (the output layer's, or its 4-bit copy)
-    v->w = g.alloc(size_t(v->cap) * H.row_bytes(), "draft_ctx_w", false);
+    v->w = g.alloc(size_t(cap) * H.row_bytes(), "draft_ctx_w", false);
     if (!H.dense()) {
-      v->sc = g.alloc(size_t(v->cap) * H.group_row_bytes(), "draft_ctx_s", false);
-      v->bi = g.alloc(size_t(v->cap) * H.group_row_bytes(), "draft_ctx_b", false);
+      v->sc = g.alloc(size_t(cap) * H.group_row_bytes(), "draft_ctx_s", false);
+      v->bi = g.alloc(size_t(cap) * H.group_row_bytes(), "draft_ctx_b", false);
     }
-    v->table = g.alloc(size_t(v->cap) * 4, "draft_ctx_ids", false);
-    v->in.assign(size_t(cfg_.vocab), 0);
-    v->tw = Tensor{v->w, H.w->dtype, {int64_t(v->cap), int64_t(H.dense() ? H.K : H.row_bytes() / 4)}};
+    v->table = g.alloc(size_t(cap) * 4, "draft_ctx_ids", false);
+    v->tw = Tensor{v->w, H.w->dtype, {int64_t(cap), int64_t(H.dense() ? H.K : H.row_bytes() / 4)}};
     v->L = H;
     v->L.w = &v->tw;
     if (H.dense()) {
       v->L.s = v->L.b = v->L.w;
     } else {
-      v->ts = Tensor{v->sc, H.s->dtype, {int64_t(v->cap), int64_t(H.K / H.gs)}};
-      v->tb = Tensor{v->bi, H.b->dtype, {int64_t(v->cap), int64_t(H.K / H.gs)}};
+      v->ts = Tensor{v->sc, H.s->dtype, {int64_t(cap), int64_t(H.K / H.gs)}};
+      v->tb = Tensor{v->bi, H.b->dtype, {int64_t(cap), int64_t(H.K / H.gs)}};
       v->L.s = &v->ts;
       v->L.b = &v->tb;
     }
@@ -544,74 +550,68 @@ Qwen35::DraftVocab* Qwen35::draft_vocab_update(Seq& s, int upto) {
     s.draft_vocab = v;
   }
   DraftVocab& v = *static_cast<DraftVocab*>(s.draft_vocab.get());
-  if (upto < v.scanned) v.scanned = 0;  // rewound below what was scanned: look again
-  const int* t = s.tokens();
-  for (int i = v.scanned; i < upto; ++i) {
-    const int id = t[i];
-    if (id < int(draft_split_) || id >= int(draft_special0_) || v.in[size_t(id)]) continue;
-    if (!draft_vocab_add(v, id)) break;
-  }
-  v.scanned = std::max(v.scanned, upto);
-  v.L.N = uint32_t(v.ids.size());
+  draft_vocab_gather(v, v.set.scan(s.tokens(), upto));
   return &v;
 }
 
-bool Qwen35::draft_vocab_add(DraftVocab& v, int id) {
-  if (v.ids.size() >= v.cap) return false;
+// Copies the output-layer rows of set.ids from index first on
+void Qwen35::draft_vocab_gather(DraftVocab& v, size_t first) {
   const QLinear& H = lm_head_;
   const size_t wrow = H.row_bytes(), srow = H.group_row_bytes();
-  const size_t r = v.ids.size();
-  if (draft_q4_) {  // the draft head's 4-bit copy of this row
-    std::vector<uint16_t> row(H.K);
-    dfl_row_bf16(H, uint32_t(id), row.data());
-    const uint32_t gpr = H.K / 64;
-    dfl_quantize_cpu({row.data()}, H.K, 4, false, v.w.as<uint32_t>() + r * (H.K / 8), v.sc.as<uint16_t>() + r * gpr,
-                     v.bi.as<uint16_t>() + r * gpr);
-  } else {
-    memcpy(v.w.as<uint8_t>() + r * wrow, H.w->buf.as<uint8_t>() + size_t(id) * wrow, wrow);
-    if (!H.dense()) {
-      memcpy(v.sc.as<uint8_t>() + r * srow, H.s->buf.as<uint8_t>() + size_t(id) * srow, srow);
-      memcpy(v.bi.as<uint8_t>() + r * srow, H.b->buf.as<uint8_t>() + size_t(id) * srow, srow);
+  for (size_t r = first; r < v.set.ids.size(); ++r) {
+    const uint32_t id = v.set.ids[r];
+    if (draft_q4_) {  // the draft head's 4-bit copy of this row
+      std::vector<uint16_t> row(H.K);
+      dfl_row_bf16(H, id, row.data());
+      const uint32_t gpr = H.K / 64;
+      dfl_quantize_cpu({row.data()}, H.K, 4, false, v.w.as<uint32_t>() + r * (H.K / 8), v.sc.as<uint16_t>() + r * gpr,
+                       v.bi.as<uint16_t>() + r * gpr);
+    } else {
+      memcpy(v.w.as<uint8_t>() + r * wrow, H.w->buf.as<uint8_t>() + size_t(id) * wrow, wrow);
+      if (!H.dense()) {
+        memcpy(v.sc.as<uint8_t>() + r * srow, H.s->buf.as<uint8_t>() + size_t(id) * srow, srow);
+        memcpy(v.bi.as<uint8_t>() + r * srow, H.b->buf.as<uint8_t>() + size_t(id) * srow, srow);
+      }
     }
+    v.table.as<uint32_t>()[r] = id;
   }
-  v.table.as<uint32_t>()[r] = uint32_t(id);
-  v.in[size_t(id)] = 1;
-  v.ids.push_back(uint32_t(id));
-  return true;
+  v.L.N = uint32_t(v.set.ids.size());
+}
+
+uint32_t Qwen35::draft_vocab_rows(Seq& s, int upto, QLinear* L, Buffer* table) {
+  DraftVocab* v = upto >= 0 ? draft_vocab_update(s, upto) : static_cast<DraftVocab*>(s.draft_vocab.get());
+  if (!v || !v->L.N) return 0;
+  *L = v->L;
+  *table = v->table;
+  return v->L.N;
 }
 
 std::vector<uint32_t> Qwen35::draft_vocab_ids(const Seq& s, int* scanned) const {
   *scanned = 0;
-  if (!s.draft_vocab) return {};
+  if (!s.draft_vocab || draft_pages_) return {};  // (draft_pages_: gathered again from the tokens)
   const DraftVocab& v = *static_cast<const DraftVocab*>(s.draft_vocab.get());
-  *scanned = v.scanned;
-  return v.ids;
+  *scanned = v.set.scanned;
+  return v.set.ids;
 }
 
 void Qwen35::draft_vocab_restore(Seq& s, const std::vector<uint32_t>& ids, int scanned) {
-  draft_vocab_rewind(s, 0);  // (the set starts over)
-  if (ids.empty() && !s.draft_vocab) return;
+  draft_vocab_rewind(s, 0);  // (the set starts over; draft_pages_: the tokens are looked at again)
+  if (draft_pages_ || (ids.empty() && !s.draft_vocab)) return;
   DraftVocab* v = draft_vocab_update(s, 0);
   if (!v) return;
   for (uint32_t id : ids)
-    if (id < uint32_t(cfg_.vocab) && !v->in[id] && !draft_vocab_add(*v, int(id))) break;
-  v->scanned = std::max(0, scanned);
-  v->L.N = uint32_t(v->ids.size());
+    if (id < uint32_t(cfg_.vocab) && !v->set.in[id] && !v->set.add(int(id))) break;
+  draft_vocab_gather(*v, 0);
+  v->set.scanned = std::max(0, scanned);
 }
 
-// A prefill at pos0 may replace the tokens from pos0 on: the next scan starts there (pos0 == 0: a new conversation in
-// this slot, the gathered set starts over). Nothing of this Seq that reads the rows is in flight during a prefill.
+// A prefill at pos0 may replace the tokens from pos0 on (DraftIds::rewind). Nothing of this Seq that reads the rows is
+// in flight during a prefill.
 void Qwen35::draft_vocab_rewind(Seq& s, int pos0) {
   if (!s.draft_vocab) return;
   DraftVocab& v = *static_cast<DraftVocab*>(s.draft_vocab.get());
-  if (pos0 <= 0) {
-    for (uint32_t id : v.ids) v.in[id] = 0;
-    v.ids.clear();
-    v.L.N = 0;
-    v.scanned = 0;
-  } else {
-    v.scanned = std::min(v.scanned, pos0);
-  }
+  v.set.rewind(pos0);
+  v.L.N = uint32_t(v.set.ids.size());
 }
 
 // ---- small-batch encoders ----

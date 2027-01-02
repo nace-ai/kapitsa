@@ -525,7 +525,8 @@ void Qwen4Exp::encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const 
   enc_gr_rows(e, mtp_mix_, 1, mtpX_, size_t(R - 1), false, injM_, injA_, xrn_, D);
   // with --suppress-tokens the draft reads the full vocabulary under the same mask, as Qwen35::encode_mtp does
   const bool full_vocab = full_draft_ || bool(s.suppression);
-  uint32_t n0 = draft_head_[0].N, n1 = draft_head_[1].N;
+  uint32_t n0 = draft_head_[0].N, n1 = draft_head_[1].N, n2 = 0;
+  Buffer n2_ids;
   if (full_vocab) {
     enc_one(e, {{&lm_head_, dlog_}}, xrn_);
     n0 = lm_head_.N;
@@ -533,18 +534,24 @@ void Qwen4Exp::encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const 
   } else {
     enc_one(e, {{&draft_head_[0], dlog_}}, xrn_);
     enc_one(e, {{&draft_head_[1], dlog_.view(size_t(n0) * 4, size_t(n1) * 4)}}, xrn_);
+    // the conversation's own ids and pages beyond the static rows (draft_vocab_update), gathered on a cycle's first pass
+    QLinear ctx;
+    n2 = draft_vocab_rows(s, h_trunk ? tok0 + R : -1, &ctx, &n2_ids);
+    if (n2) enc_one(e, {{&ctx, dlog_.view(size_t(n0 + n1) * 4, size_t(n2) * 4)}}, xrn_);
   }
-  const uint32_t V = n0 + n1, chunk = 2048, ntg = (V + chunk - 1) / chunk;
+  const uint32_t V = n0 + n1 + n2, chunk = 2048, ntg = (V + chunk - 1) / chunk;
   enc_token_suppression(e, s, dlog_, 1, int(V), int(V));
   kp::TopkStage ts{V, 1, chunk};
   e.use(pipe4("topk_stage1_rows"));
   e.buf(0, dlog_); e.buf(1, cand_v_); e.buf(2, cand_i_);
   e.val(3, ts);
   e.dispatch(ntg, 1, 1, 256);
-  kp::SampleRows sr{ntg, 1, 0.0f, 1.0f, 0, 0, uint32_t(draft_out), full_vocab ? 0u : n0, draft_special0_};
+  kp::SampleRows sr{ntg, 1, 0.0f, 1.0f, 0, 0, uint32_t(draft_out), full_vocab ? 0u : n0, draft_special0_,
+                    n2 ? n0 + n1 : 0u};
   e.use(pipe4("sample_stage2_rows"));
   e.buf(0, cand_v_); e.buf(1, cand_i_); e.buf(2, s.tok);
   e.val(3, sr);
+  e.buf(4, n2 ? n2_ids : cand_i_);
   e.dispatch(1, 1, 1, 1024);
 }
 

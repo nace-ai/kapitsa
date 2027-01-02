@@ -158,6 +158,8 @@ add_executable(weight_files_test tests/weight_files_test.cpp)  # src/loader/weig
 target_include_directories(weight_files_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(kv_grow_test tests/kv_grow_test.cpp)  # src/model/kv_grow.h: how far a KV cache grows in the budget
 target_include_directories(kv_grow_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_executable(draft_ids_test tests/draft_ids_test.cpp)  # src/model/draft_ids.h: the ids a conversation's MTP drafts score
+target_include_directories(draft_ids_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(device_profile_test tests/device_profile_test.cpp src/engine/device_profile.cpp src/ane/default_share.cpp)
 target_include_directories(device_profile_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(profile_test tests/profile_test.cpp src/engine/profile.cpp src/engine/device_profile.cpp src/ane/default_share.cpp)
@@ -177,6 +179,7 @@ add_test(NAME nh_quant_q8_test COMMAND nh_quant_q8_test)
 set_tests_properties(nh_quant_q8_test PROPERTIES TIMEOUT 30)
 add_test(NAME gemm_slices_test COMMAND gemm_slices_test)
 add_test(NAME kv_grow_test COMMAND kv_grow_test)
+add_test(NAME draft_ids_test COMMAND draft_ids_test)
 add_test(NAME weight_files_test COMMAND weight_files_test)
 add_test(NAME device_profile_test COMMAND device_profile_test)
 add_test(NAME catalog_profile_test COMMAND catalog_profile_test)
