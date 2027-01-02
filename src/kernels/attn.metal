@@ -2053,6 +2053,20 @@ NI_INLINE void attn_prefill11_impl(const device float* q, const device half* kc,
                                                            mwords, tflag);
 }
 
+// One lane examines a key tile. The bitset is shared by every attention head in this query block.
+[[kernel, max_total_threads_per_threadgroup(32)]] void attn_mask_tiles(
+    const device uint* mask [[buffer(0)]], device uint* tiles [[buffer(1)]], constant uint& rows [[buffer(2)]],
+    constant uint& mwords [[buffer(3)]], constant uint& query_rows [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint key_tile = tg.x * 32 + lane;
+  const uint begin = tg.y * query_rows;
+  uint any = 0;
+  if (key_tile < mwords)
+    for (uint r = begin; r < min(begin + query_rows, rows); ++r) any |= mask[r * mwords + key_tile];
+  const uint bits = simd_or(any ? 1u << lane : 0u);
+  if (lane == 0) tiles[tg.y * ((mwords + 31) / 32) + tg.x] = bits;
+}
+
 // attn_prefill11r (NI_ATTN=attn_prefill11r): v11 with the O rescale skipped when corr == 1 for all rows
 [[kernel, max_total_threads_per_threadgroup(256)]] void attn_prefill11r(
     const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]], const device half* vc [[buffer(2)]],

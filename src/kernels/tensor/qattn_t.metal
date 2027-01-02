@@ -180,10 +180,11 @@ QATTN_T(qattn_t_g8s4k16, 4, 16, 256, 8)
 // in the other: the same value), so both run the same online softmax; each multiplies P by its half of V.
 // NS simdgroups = NS / 2 pairs x 16 rows per threadgroup (8 NS (token, head) rows). Buffers and result as qattn_t_impl.
 // grid: (ceil(T * G / (8 NS)), Hkv) x 32 NS threads.
-template <int NS, int G, bool BIDI = false>
+template <int NS, int G, bool BIDI = false, bool MASK = false>
 NI_INLINE void qattn_t_d2_impl(const device float* q, const device half* kc, const device half* vc, const device float* qg,
                                device float* out, constant QaParams& p, uint2 tg, uint sg, ushort lane, threadgroup half* kt,
-                               threadgroup half* vt, threadgroup float* xs) {
+                               threadgroup half* vt, threadgroup float* xs, const device uint* mask = nullptr,
+                               uint mwords = 0, const device uint* tiles = nullptr) {
   constexpr int D = 256, DH = 128, BK = 16, LD = 256, NP = NS / 2;
   const uint pi = sg >> 1, d0 = (sg & 1) * DH;
   // rows run over (token, head) pairs of the KV head, token-major: row R = token * G + head. A pair takes 16 rows from
@@ -222,7 +223,13 @@ NI_INLINE void qattn_t_d2_impl(const device float* q, const device half* kc, con
   const device half* vb = (const device half*)((const device char*)vc + size_t(kvh) * p.max_seq * KVQ_ROW);
   threadgroup float4* xme = (threadgroup float4*)(xs + sg * 256) + lane * 2;
   const threadgroup float4* xpa = (const threadgroup float4*)(xs + (sg ^ 1) * 256) + lane * 2;
+  uint tile_bits = 0;
   for (uint k0 = 0; k0 <= tgl; k0 += BK) {
+    if constexpr (MASK) {
+      const uint tile = k0 / 32;
+      if ((k0 & 1023u) == 0) tile_bits = tiles[tg.x * ((mwords + 31) / 32) + tile / 32];
+      if ((tile_bits & (1u << (tile & 31))) == 0) continue;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < BK * 32; i += 32 * NS) {
       const uint r = i >> 5, c = (i & 31) * 8;
@@ -256,11 +263,15 @@ NI_INLINE void qattn_t_d2_impl(const device float* q, const device half* kc, con
     float corr[2];
     _Pragma("clang loop unroll(full)")
     for (short i = 0; i < 2; ++i) {
+      uint selected = 0;
+      if constexpr (MASK) selected = mask[min(tk[i], p.T - 1) * mwords + k0 / 32];
       float mx = -1e30f;
       _Pragma("clang loop unroll(full)")
       for (short j = 0; j < 4; ++j) {
         float v = s[4 * i + j] * M_LOG2E_F;
         if (diag && k0 + fn + j > lim[i]) v = BIDI ? -INFINITY : -1e30f;
+        if constexpr (MASK)
+          if (((selected >> ((k0 + fn + j) & 31u)) & 1u) == 0) v = -1e30f;
         s[4 * i + j] = v;
         mx = max(mx, v);
       }
@@ -286,11 +297,17 @@ NI_INLINE void qattn_t_d2_impl(const device float* q, const device half* kc, con
         for (short e = 0; e < 8; ++e) o[id][e] *= corr[e >> 2];
     }
     const nhf_h8 pf = nhf_h8(s);
+    nhf_h8 pl;
+    if constexpr (MASK) {
+      _Pragma("clang loop unroll(full)")
+      for (short e = 0; e < 8; ++e) pl[e] = half(s[e] - float(pf[e]));
+    }
     _Pragma("clang loop unroll(full)")
     for (short id = 0; id < DH / 16; id += 2) {
       const nhf_h8 v0 = qa_load_kv<LD>(vt, 0, d0 + id * 16, fm, fn);
       const nhf_h8 v1 = qa_load_kv<LD>(vt, 0, d0 + id * 16 + 16, fm, fn);
       nhf_mma<half, half, false>(o[id], o[id + 1], pf, v0, v1);
+      if constexpr (MASK) nhf_mma<half, half, false>(o[id], o[id + 1], pl, v0, v1);
     }
   }
   _Pragma("clang loop unroll(full)")
@@ -340,6 +357,27 @@ NI_INLINE void qattn_t_d2_impl(const device float* q, const device half* kc, con
 // (1.82x / 1.76x); 4 simdgroups 30.65 / 58.69, 16 simdgroups 26.90 / 47.25. Error against the fp64 reference
 // 2.58e-4 / 3.09e-4 (g8s4k16: 2.60e-4 / 3.08e-4).
 QATTN_TD2(qattn_t_g8d2s8, 8, 8, false)
+
+// GQA prefill over the original per-query key masks. Q uses the baseline's half rounding.
+// P uses two half products, keeping the softmax accumulation in float.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qattn_t_mask_g8d2s8(
+    const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
+    const device half* vc [[buffer(2)]], const device float* qg [[buffer(3)]],
+    device float* out [[buffer(4)]], constant QaParams& p [[buffer(5)]],
+    const device uint* mask [[buffer(6)]], constant uint& mwords [[buffer(7)]],
+    const device uint* tiles [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half vt[16 * 256];
+#if NI_QATTN_T_VALIDATION_SCRATCH
+  threadgroup float xs[2048];
+  threadgroup half* kt = (threadgroup half*)xs;
+#else
+  threadgroup half kt[16 * 256];
+  threadgroup float xs[2048];
+#endif
+  qattn_t_d2_impl<8, 8, false, true>(q, kc, vc, qg, out, p, tg, sg, ushort(lane), kt, vt, xs, mask, mwords, tiles);
+}
+
 // The 27B (G = 6): 4 pairs x 16 rows = 64 (token, head) rows per threadgroup. bench_attn on the M5 Pro, the 27B's heads
 // (24 over 4), T 141 / 512 / 2048 against 16141 / 16512 / 16384 keys: s6 4.10 / 13.74 / 53.33 ms, s8 4.16 / 12.76 /
 // 44.23, s12 3.90 / 13.86 / 45.72, s16 5.11 / 13.00 / 48.65 against attn_prefill11r's 10.93 / 30.77 / 111.64.
