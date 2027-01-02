@@ -25,6 +25,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 
 namespace ni {
@@ -499,6 +500,16 @@ void Qwen4Exp::load(const std::string& dir) {
        store_ ? store_->describe().c_str() : "");
 }
 
+// The drafts gather whole pages of the conversation's ids (Qwen35::draft_vocab_update), the device profile's draft_pages
+static bool draft_pages_on() { return default_on(Knob::kDraftPages, ModelFacts{}); }
+
+// The draft head's static rows: the ids [0, first), the lowest 32768 (BPE merge order, a frequency proxy), and those from
+// second on, the added / special tokens
+static std::pair<uint32_t, uint32_t> draft_static_ids(const Qwen35Config& c) {
+  return {std::min<uint32_t>(32768, uint32_t(c.vocab)),
+          uint32_t(c.eos.empty() ? c.vocab : *std::min_element(c.eos.begin(), c.eos.end()))};
+}
+
 void Qwen4Exp::load_mtp4() {
   // the head's tensors: mtp.* in mtp.safetensors (Nace AI's packs) or in the model's own shards (community packs),
   // or language_model.mtp.* (the EXL3 packs)
@@ -555,9 +566,7 @@ void Qwen4Exp::load_mtp4() {
              moe_rows_kernel(false, L.ed, L.sd, moe_wide()).empty())
     fatal("MTP head: no MoE kernels for %s experts with a %s shared expert", format_name(L.eg.bits, L.eg.gs).c_str(),
           format_name(L.sg.bits, L.sg.gs).c_str());
-  // the draft head: the lowest 32768 token ids (BPE merge order, a frequency proxy) plus the added / special tokens
-  draft_split_ = std::min<uint32_t>(32768, uint32_t(cfg_.vocab));
-  draft_special0_ = uint32_t(cfg_.eos.empty() ? cfg_.vocab : *std::min_element(cfg_.eos.begin(), cfg_.eos.end()));
+  std::tie(draft_split_, draft_special0_) = draft_static_ids(cfg_);
   full_draft_ = getenv("NI_FULL_DRAFT") && *getenv("NI_FULL_DRAFT") ? env_on("NI_FULL_DRAFT") : false;
   auto rows_view = [&](const QLinear& src, uint32_t r0, uint32_t n) {
     QLinear v = src;
@@ -579,9 +588,12 @@ void Qwen4Exp::load_mtp4() {
   draft_head_[0] = rows_view(lm_head_, 0, draft_split_);
   draft_head_[1] = rows_view(lm_head_, draft_special0_, uint32_t(cfg_.vocab) - draft_special0_);
   mtp_loaded_ = true;
-  draft_pages_ = true;
+  draft_pages_ = draft_pages_on();
   logi("MTP head loaded in %.0f ms (drafts over %s)", now_ms() - t0,
-       full_draft_ ? "the full vocabulary" : "ids < 32768, the specials and the conversation's own ids and pages");
+       full_draft_ ? "the full vocabulary"
+       : draft_ctx_rows(draft_pages_, draft_split_, draft_special0_)
+           ? "ids < 32768, the specials and the conversation's own ids and pages"
+           : "ids < 32768 + specials");
 }
 
 // Buffers beside Qwen35's (alloc_state): the 4-stream residual replaces x_, the mix's scratch, the indexer's rows,
@@ -674,6 +686,7 @@ std::unique_ptr<Seq> Qwen4Exp::new_seq(int limit, int initial) {
     fatal("the other Macs of this split have no room for a %d-token conversation%s", cap,
           remote_->lost().empty() ? "" : (": " + remote_->lost()).c_str());
   if (cap > 0) grow_kv(*s, cap);
+  draft_vocab_update(*s, 0);  // the MTP head's gathered rows, now: plan() reserves the same, no growth on a request
   return s;
 }
 
@@ -804,6 +817,7 @@ bool Qwen4Exp::copy_prefix(Encoder& e, const Seq& src, Seq& dst, int n) {
     copy_bytes(src.mtp_ixk, dst.mtp_ixk, kbytes);
     copy_bytes(src.mtp_ixb, dst.mtp_ixb, bbytes);
   }
+  draft_vocab_rewind(dst, 0);  // dst's tokens [0, n) are src's now
   return true;
 }
 
@@ -1887,6 +1901,7 @@ void Qwen4Exp::encode_prefill(Encoder& e, Seq& s, int pos0, int T, const Samplin
   if (pos0 + T >= s.cap) fatal("context full (%d)", s.cap);
   if (snap && (!can_snapshot() || snap_row <= 0 || snap_row >= T)) fatal("prefill snapshot at row %d of %d", snap_row, T);
   const GroupedPass gp(e, grouped_prefill());
+  draft_vocab_rewind(s, pos0);  // tokens from pos0 on may be new
   const int D = cfg_.hidden;
   // the chunk's n-gram rows (the tokens are known): gathered while the GPU runs the previous chunk
   Buffer rows;
@@ -1936,6 +1951,7 @@ void Qwen4Exp::encode_prefill_group(Encoder& e, Seq& s, int pos0, const int* Ts,
     total += Ts[c];
   }
   if (pos0 + total >= s.cap) fatal("context full (%d)", s.cap);
+  draft_vocab_rewind(s, pos0);  // tokens from pos0 on may be new
   // the two-sided evidence: a pass logs either the chunker's "prefill chunk of ..." or this line, so an engine log
   // shows which path ran every chunk of the prompt (grep both; an absent line is as loud as a present one)
   logd("prefill group of %d chunks (%d rows) over layers %d..%d", nc, total, lo_, hi_ - 1);
@@ -2245,7 +2261,12 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
   const size_t pconv = size_t(kRing) * c4.hc * c.hidden * 4;
   const size_t state = size_t(lin) * (3 * C * 4 + size_t(c.lin_hv) * c.lin_dv * c.lin_dk * 4) + pconv;
   const size_t tape = size_t(lin) * kMaxVerify * (C + size_t(c.lin_hv) * c.lin_dk + c.lin_hv + size_t(c.lin_hv) * c.lin_dv) * 4;
-  m.slot_state = 3 * state + tape;
+  // the rows the MTP head's drafts gather for a conversation and their ids (new_seq)
+  if (m.mtp && !env_on("NI_FULL_DRAFT")) {
+    const auto [split, special0] = draft_static_ids(c);
+    m.draft_rows = size_t(draft_ctx_rows(draft_pages_on(), split, special0)) * (m.head_row_bytes + 4);
+  }
+  m.slot_state = 3 * state + tape + m.draft_rows;
   // attention rows are int8-packed (kernels/kv_int8.h), the index cache as before; +16 is the row's scale
   const size_t arow = kv_row_bytes(c.head_dim);
   m.kv_per_pos = size_t(att + (m.mtp ? 1 : 0)) *

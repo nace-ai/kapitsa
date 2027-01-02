@@ -809,6 +809,8 @@ class Qwen35 : public Model {
   struct DraftVocab;
   DraftVocab* draft_vocab_update(Seq& s, int upto);
   void draft_vocab_rewind(Seq& s, int pos0);
+  // the most rows a Seq gathers (NI_DRAFT_CTX_ROWS) of the ids [split, special0), which the static rows leave out
+  static uint32_t draft_ctx_rows(bool pages, uint32_t split, uint32_t special0);
   // the gathered rows and their ids after scanning the tokens [0, upto) (upto < 0: as the last scan left them); 0: none
   uint32_t draft_vocab_rows(Seq& s, int upto, QLinear* L, Buffer* table);
   bool draft_pages_ = false;  // also gather whole pages of ids the recent tokens fall in often (Qwen4Exp)

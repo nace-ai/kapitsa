@@ -86,10 +86,10 @@ Placement plan_split(const std::string& dir, std::vector<Member> members, int ch
   for (const auto& l : lb) (l.linear ? lin : att) += 1;
   const int mtp = mp.mtp > 0 ? 1 : 0;
   const double kv = double(mp.kv_per_pos) * 65536 / std::max(att + mtp, 1);  // a full-attention layer's caches
-  const double state = 2.0 * double(mp.slot_state) / std::max(lin, 1);       // a linear-attention layer's states
+  const double state = 2.0 * double(mp.slot_state - mp.draft_rows) / std::max(lin, 1);  // a linear-attention layer's states
   std::vector<LayerCost> layers;
   for (const auto& l : lb) layers.push_back({l.weights + (l.linear ? state : kv), l.decode});
-  const LayerCost head{hb.weights + mtp * kv, hb.decode};
+  const LayerCost head{hb.weights + mtp * kv + 2.0 * double(mp.draft_rows), hb.decode};
   for (Member& m : members) m.mem -= double(mp.activations) + (mp.streamed ? 0.5e9 : 0);
   // the n-gram block's layer and the ones before it stay with the head (it reads the tokens)
   int min_head = 1;
