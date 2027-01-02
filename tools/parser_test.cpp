@@ -2,6 +2,7 @@
 // can take inside or after Qwen's think block, with NI_THINK_TOOLCALLS off and on; GLM-4.5's call markup (Flint's,
 // CallFormat::Glm) as the tokenizer encodes it, a token per byte and cut at odd places.
 //   parser_test <model_dir>   (reads <model_dir>/tokenizer.json; exit status 1 if any check fails)
+#include "engine/grammar.h"
 #include "engine/output_parser.h"
 #include "tokenizer/tokenizer.h"
 
@@ -203,6 +204,86 @@ int main(int argc, char** argv) {
     const std::string body = "<function=run_shell>\n<parameter=command>\nls -la\n</parameter>\n</function>\n";
     const std::string valid = body + "</tool_call>";
     const std::string want_call = R"([run_shell{"command":"ls -la"}])";
+    // Exercise the grammar's actual token mask before passing the same IDs to the parser.
+    OutputSpec spec;
+    spec.parallel = false;
+    const int eos = tok.find("<|im_end|>");
+    const std::vector<int> eos_ids = eos >= 0 ? std::vector<int>{eos} : std::vector<int>{};
+    auto table = std::make_shared<TokenTable>(tok, tok.vocab_size(), eos_ids,
+                                              tok.find("<tool_call>"), tok.find("</tool_call>"));
+    GrammarMatcher matcher(output_grammar(spec, kTools), table);
+    auto state = matcher.start();
+    auto ids = tok.encode(" \n" + body);
+    bool prefix_ok = true;
+    std::vector<uint32_t> mask(table->words());
+    for (int id : ids) {
+      matcher.fill_mask(state, mask.data());
+      prefix_ok = prefix_ok && ((mask[id >> 5] >> (id & 31)) & 1) && matcher.advance(state, id);
+    }
+    matcher.fill_mask(state, mask.data());
+    const int close = tok.find("</tool_call>");
+    bool close_ok = (mask[close >> 5] >> (close & 31)) & 1;
+    if (close_ok) close_ok = matcher.advance(state, close);
+    ids.push_back(close);
+    Out recovered = run_ids(tok, ids, false, false, true, kTools, false, CallFormat::QwenXml);
+    check(prefix_ok && close_ok && recovered.content.empty() && calls_str(recovered.calls) == want_call,
+          "grammar permits missing opener and parser recovers call");
+    auto masked = [&](const GrammarMatcher& m, const GrammarState& st, int id) {
+      m.fill_mask(st, mask.data());
+      return bool((mask[id >> 5] >> (id & 31)) & 1);
+    };
+    auto feed = [&](const GrammarMatcher& m, GrammarState& st, const std::string& text) {
+      for (int id : tok.encode(text)) {
+        if (!masked(m, st, id) || !m.advance(st, id)) return false;
+      }
+      return true;
+    };
+    bool terminal = close_ok && feed(matcher, state, " \n") && matcher.accepting(state) &&
+                    (eos < 0 || masked(matcher, state, eos)) &&
+                    !masked(matcher, state, tok.find("<tool_call>"));
+    auto second = state;
+    terminal = terminal && !feed(matcher, second, "<function=read_file>");
+    check(terminal, "recovered call permits whitespace and refuses another call");
+    auto rejects_close = [&](const OutputSpec& option, const std::string& text) {
+      auto grammar = output_grammar(option, kTools);
+      if (!grammar) return false;
+      GrammarMatcher m(grammar, table);
+      auto st = m.start();
+      return feed(m, st, text) && !masked(m, st, close) && !m.advance(st, close);
+    };
+    check(rejects_close(spec, "prose " + body) &&
+              rejects_close(spec, "<function=unknown>\n</function>\n") &&
+              rejects_close(spec, body + body) && rejects_close(spec, "<function=run_shell>\n"),
+          "missing opener rejects prose, unknown name, two calls and incomplete body");
+    OutputSpec strict = spec;
+    strict.strict_tools = {"run_shell"};
+    OutputSpec allowed = spec;
+    allowed.allowed = {"run_shell"};
+    check(rejects_close(strict, body) && rejects_close(allowed, body),
+          "missing opener does not bypass strict or allowed tools");
+    auto prose = matcher.start();
+    check(feed(matcher, prose, "A normal reply with <function=unknown> and more text.") && matcher.accepting(prose),
+          "ordinary text remains unrestricted after a mismatching lead");
+    OutputSpec required = spec;
+    required.tools = OutputSpec::Tools::kRequired;
+    GrammarMatcher rm(output_grammar(required, kTools), table);
+    auto rs = rm.start();
+    check(!feed(rm, rs, body), "required call does not accept a missing opener");
+    OutputSpec parallel = spec;
+    parallel.parallel = true;
+    check(!output_grammar(parallel, kTools), "parallel non-strict auto remains unconstrained");
+    OutputSpec formatted = spec;
+    formatted.format = OutputSpec::Format::kJsonObject;
+    GrammarMatcher fm(output_grammar(formatted, kTools), table);
+    auto fs = fm.start();
+    check(!feed(fm, fs, body), "formatted reply does not accept missing opener as text");
+    auto explicit_state = matcher.start();
+    const int open = tok.find("<tool_call>");
+    bool explicit_ok = masked(matcher, explicit_state, open) && matcher.advance(explicit_state, open) &&
+                       feed(matcher, explicit_state, "\n" + body) && masked(matcher, explicit_state, close) &&
+                       matcher.advance(explicit_state, close) && !masked(matcher, explicit_state, open);
+    check(explicit_ok, "explicit call remains accepted and single");
+
     auto rtrim = [](std::string t) {
       t.resize(t.find_last_not_of(" \n\r\t") + 1);
       return t;

@@ -46,10 +46,12 @@ struct OutputSpec {
 
 class Grammar;
 // The grammar a reply must follow for `spec`, with the request's tools (ChatRequest::tools: OpenAI functions as the
-// prompt declares them), or null when nothing constrains it (plain text, tool_choice auto without strict tools).
+// prompt declares them), or null when nothing constrains it.
 // tool_choice required or named: the reply is one call or more (one without `parallel`), each to an offered tool (the
-// named one), with arguments following its parameters' schema. Auto with strict tools: text, or calls; a strict tool's
-// arguments follow its schema, another's are free. A format with tools and tool_choice auto: the JSON, or calls.
+// named one), with arguments following its parameters' schema. Auto without a format is unconstrained (null) only
+// when parallel calls are allowed and there are no strict or allowed-tool constraints, or when no callable tools
+// remain. Otherwise it holds text or calls, with strict arguments constrained and other tool arguments free. A format
+// with tools and tool_choice auto holds the JSON or calls.
 // Throws GrammarError.
 std::shared_ptr<const Grammar> output_grammar(const OutputSpec& spec, const ojson& tools);
 // A JSON value following `schema` (strict: as OutputSpec::strict); tests and tools
