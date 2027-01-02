@@ -4,6 +4,7 @@
 
 #include <mutex>
 #include <set>
+#include <vector>
 
 namespace ni::api {
 
@@ -138,6 +139,7 @@ struct Prompt {
   ojson messages = ojson::array();  // after the leading system message
   ojson tools = ojson::array();
   ojson deferred = ojson::array();  // the tools marked "defer_loading" (ChatRequest::deferred_tools)
+  std::vector<std::string> strict_tools;
 };
 
 // A tool out of the list it is in, declared or deferred
@@ -146,6 +148,7 @@ void remove_tool(Prompt& pr, const std::string& name) {
     for (size_t i = 0; i < list->size(); ++i)
       if ((*list)[i]["function"]["name"] == name) {
         list->erase(list->begin() + long(i));
+        std::erase(pr.strict_tools, name);
         return;
       }
 }
@@ -159,13 +162,17 @@ void add_tool(Prompt& pr, const ojson& t) {
     return;
   }
   ojson& list = deferred(t) ? pr.deferred : pr.tools;
+  const bool strict = t.contains("strict") && t["strict"].is_boolean() && t["strict"].get<bool>();
   for (auto& have : list)
     if (have["function"]["name"] == name) {
       have = function_of(t);
+      std::erase(pr.strict_tools, name);
+      if (strict) pr.strict_tools.push_back(name);
       return;
     }
   remove_tool(pr, name);  // (one of its name in the other list: the definition moves)
   list.push_back(function_of(t));
+  if (strict) pr.strict_tools.push_back(name);
 }
 
 // System text (a string or text blocks) without Claude Code's billing header block, which changes with every
@@ -269,9 +276,7 @@ ojson tool_input(const std::string& arguments) {
   return j.is_object() ? j : ojson::object();
 }
 
-}  // namespace
-
-ChatRequest messages_prompt(const ojson& body, bool* show_thinking) {
+ChatRequest messages_prompt_impl(const ojson& body, bool* show_thinking, std::vector<std::string>* strict_tools) {
   if (!body.is_object()) bad("the request body must be a JSON object");
   if (!body.contains("messages") || !body["messages"].is_array()) bad("messages: Field required (an array of messages)");
   Prompt pr;
@@ -284,8 +289,11 @@ ChatRequest messages_prompt(const ojson& body, bool* show_thinking) {
   for (auto& m : pr.messages) r.messages.push_back(std::move(m));
   r.tools = pr.tools;
   r.deferred_tools = pr.deferred;
-  if (body.contains("tool_choice") && str(body["tool_choice"], "type") == "none")
+  if (body.contains("tool_choice") && str(body["tool_choice"], "type") == "none") {
     r.tools = r.deferred_tools = ojson::array();
+    pr.strict_tools.clear();
+  }
+  if (strict_tools) *strict_tools = std::move(pr.strict_tools);
 
   // Thinking: on for "enabled" and "adaptive" (Claude Code's main loop), off for "disabled" and when absent, as
   // Anthropic's API does: Claude Code leaves it out of its short side requests (titles, classifiers), which then
@@ -320,16 +328,21 @@ ChatRequest messages_prompt(const ojson& body, bool* show_thinking) {
     for (auto& [k, v] : body["chat_template_kwargs"].items()) r.template_kwargs[k] = v;
   return r;
 }
+}  // namespace
+
+ChatRequest messages_prompt(const ojson& body, bool* show_thinking) {
+  return messages_prompt_impl(body, show_thinking, nullptr);
+}
 
 MessagesRequest messages_request(const ojson& body) {
   MessagesRequest q;
-  q.chat = messages_prompt(body, &q.show_thinking);
+  OutputSpec spec;
+  q.chat = messages_prompt_impl(body, &q.show_thinking, &spec.strict_tools);
   ChatRequest& r = q.chat;
   // Structured output (src/engine/grammar.h): tool_choice any (one call or more) or tool (that one's), with
   // disable_parallel_tool_use (one call); strict tools ("strict": true); output_format / output_config.format, a JSON
   // schema whose objects take no keys they do not declare (Anthropic's rule) unless they say otherwise
   {
-    OutputSpec spec;
     if (body.contains("tool_choice") && !body["tool_choice"].is_null()) {
       const ojson& tc = body["tool_choice"];
       if (!tc.is_object()) bad("tool_choice must be an object");
@@ -347,11 +360,6 @@ MessagesRequest messages_request(const ojson& body) {
         spec.parallel = !tc["disable_parallel_tool_use"].get<bool>();
     }
     const ojson call_tools = r.call_tools();
-    if (!call_tools.empty() && body.contains("tools") && body["tools"].is_array())
-      for (const auto& t : body["tools"])
-        if (t.is_object() && t.contains("strict") && t["strict"].is_boolean() && t["strict"].get<bool>() &&
-            !str(t, "name").empty())
-          spec.strict_tools.push_back(str(t, "name"));
     const ojson* of = nullptr;
     if (body.contains("output_format") && !body["output_format"].is_null()) of = &body["output_format"];
     else if (body.contains("output_config") && body["output_config"].is_object() && body["output_config"].contains("format") &&

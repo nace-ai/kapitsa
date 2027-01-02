@@ -60,6 +60,17 @@ def cli_checks(build, model):
 
     tools = [WEATHER, SHELL]
     schema_rf = {"type": "json_schema", "json_schema": {"name": "person", "schema": SCHEMA, "strict": True}}
+    def messages_body(system=None, tools=None, tool_choice=None, messages=None):
+        body = {"max_tokens": 64, "messages": messages or [{"role": "user", "content": "hi"}]}
+        if system is not None: body["system"] = system
+        if tools is not None: body["tools"] = tools
+        if tool_choice is not None: body["tool_choice"] = tool_choice
+        return body
+    def tool_addition(definition):
+        return {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": definition}}
+    weather_tool = {"name": "get_weather", "input_schema": WEATHER["function"]["parameters"]}
+    strict_weather = dict(weather_tool, strict=True)
+    deferred_weather = dict(strict_weather, defer_loading=True)
     cases = [
         # (name, api, body, expected grammar summary prefix (None: no grammar) or ("error", param))
         ("chat: json_object", "chat", {"response_format": {"type": "json_object"}}, "JSON"),
@@ -189,6 +200,49 @@ def cli_checks(build, model):
         ("messages: a strict tool", "messages",
          {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}],
           "tools": [{"name": "get_weather", "strict": True, "input_schema": WEATHER["function"]["parameters"]}]},
+         "text or tool calls (get_weather)"),
+        ("messages: strict tool added to system", "messages",
+         messages_body(system=[tool_addition(strict_weather)]),
+         "text or tool calls (get_weather)"),
+        ("messages: replacement makes tool strict", "messages",
+         messages_body(tools=[weather_tool], system=[tool_addition(strict_weather)]),
+         "text or tool calls (get_weather)"),
+        ("messages: replacement clears strict", "messages",
+         messages_body(tools=[strict_weather], system=[tool_addition(weather_tool)]), None),
+        ("messages: replacement clears strict false", "messages",
+         messages_body(tools=[strict_weather], system=[tool_addition(dict(weather_tool, strict=False))]), None),
+        ("messages: deferred strict tool added", "messages",
+         messages_body(system=[tool_addition(deferred_weather)]),
+         "text or tool calls (get_weather)"),
+        ("messages: mid-conversation system adds strict tool", "messages",
+         messages_body(messages=[{"role": "user", "content": "before"},
+                                {"role": "system", "content": [tool_addition(strict_weather)]},
+                                {"role": "user", "content": "after"}]),
+         "text or tool calls (get_weather)"),
+        ("messages: strict tool moved to deferred", "messages",
+         messages_body(tools=[strict_weather], system=[tool_addition(deferred_weather)]),
+         "text or tool calls (get_weather)"),
+        ("messages: removed strict tool clears strict", "messages",
+         messages_body(tools=[strict_weather], system=[{"type": "tool_removal", "tool": {"name": "get_weather"}}]), None),
+        ("messages: none disables strict tools", "messages",
+         messages_body(tools=[strict_weather], tool_choice={"type": "none"}), None),
+        ("messages: invalid strict tool schema", "messages",
+         {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}],
+          "tools": [{"name": "broken", "strict": True,
+                     "input_schema": {"type": "object", "properties": {"x": {"$ref": "#/missing"}}}}]},
+         ("error", "tools")),
+        ("messages: invalid strict tool schema added dynamically", "messages",
+         {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}],
+          "system": [{"type": "tool_addition", "tool": {"type": "tool_definition", "definition":
+              {"name": "broken", "strict": True,
+               "input_schema": {"type": "object", "properties": {"x": {"$ref": "#/missing"}}}}}}]},
+         ("error", "tools")),
+        ("messages: strict marker on invalid server tool is ignored", "messages",
+         {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}],
+          "tools": [{"name": "web_search", "type": "web_search", "strict": True}]}, None),
+        ("messages: invalid same-name server replacement preserves tool", "messages",
+         messages_body(tools=[strict_weather],
+                       system=[tool_addition({"name": "get_weather", "type": "web_search", "strict": False})]),
          "text or tool calls (get_weather)"),
         ("messages: tool_choice none", "messages",
          {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}],
