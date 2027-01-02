@@ -17,6 +17,16 @@ Changes: each file cut to its first 20,000 characters under a "### FILE: <name>"
 cut to 650,000 characters. Used only as prompt text, never executed. Details: bench/harness/corpus/NOTICE.md.
 
 ================================================================================
+FITQ weight file format, sections 6 and 7 (Copyright 2026 Morrowmake)
+https://github.com/Morrowmake/fitq/blob/f0a569c5f9b9fc00ccc2c8fc5b3060abab9e5a5e/FORMAT.md
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+Kapitsa adapts the SyAv coefficients, bit windows and rotation conventions for Nano's packed weights in
+src/model/mistral5_oq.h, src/kernels/mistral5/oq.metal and the CPU checker in tools/mistral5_check.cpp.
+The specification's C reference decoder in section 6.6 is separately licensed under Apache-2.0.
+
+================================================================================
 Splash (Inco), Apache License 2.0
 https://github.com/incoai/splash
 

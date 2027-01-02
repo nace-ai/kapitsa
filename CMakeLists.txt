@@ -78,6 +78,16 @@ add_custom_command(
           ${CMAKE_SOURCE_DIR}/cmake/embed_kernels_hy4.cmake
   COMMENT "Embedding the Hy4-flash Metal kernels")
 
+file(GLOB NI_M5_KERNELS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/kernels/mistral5/*.metal)
+set(NI_M5_EMBED ${CMAKE_BINARY_DIR}/generated/mistral5_kernels_embed.cpp)
+add_custom_command(
+  OUTPUT ${NI_M5_EMBED}
+  COMMAND ${CMAKE_COMMAND} -DOUT=${NI_M5_EMBED} -DSRC_DIR=${CMAKE_SOURCE_DIR}/src/kernels
+          -P ${CMAKE_SOURCE_DIR}/cmake/embed_kernels_mistral5.cmake
+  DEPENDS ${NI_M5_KERNELS} ${CMAKE_SOURCE_DIR}/src/kernels/common.h
+          ${CMAKE_SOURCE_DIR}/cmake/embed_kernels_mistral5.cmake
+  COMMENT "Embedding Mistral 5 Nano kernels")
+
 # Inkling-2 kernels: compiled only when an Inkling-2 model loads (src/model/inkling2_kernels.h).
 file(GLOB NI_INK2_KERNELS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/kernels/inkling2/*.metal ${CMAKE_SOURCE_DIR}/src/kernels/inkling2/*.h)
 set(NI_INK2_EMBED ${CMAKE_BINARY_DIR}/generated/ink2_kernels_embed.cpp)
@@ -125,7 +135,7 @@ list(FILTER NI_SOURCES EXCLUDE REGEX ".*/src/server/.*")
 # server's 100. Kapitsa's clients (bench, the router, remote) send requests as before, with no extra round trip.
 add_compile_definitions(CPPHTTPLIB_EXPECT_100_THRESHOLD=0)
 
-add_library(naceinfer STATIC ${NI_SOURCES} ${NI_EMBED} ${NI_NH_EMBED} ${NI_DORY_EMBED} ${NI_FLINT_EMBED} ${NI_HY4_EMBED} ${NI_INK2_EMBED} ${NI_TENSOR_EMBED} ${NI_BENCH_CORPUS} ${NI_MAC_MODELS})
+add_library(naceinfer STATIC ${NI_SOURCES} ${NI_EMBED} ${NI_NH_EMBED} ${NI_DORY_EMBED} ${NI_FLINT_EMBED} ${NI_HY4_EMBED} ${NI_INK2_EMBED} ${NI_M5_EMBED} ${NI_TENSOR_EMBED} ${NI_BENCH_CORPUS} ${NI_MAC_MODELS})
 target_include_directories(naceinfer PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(naceinfer PUBLIC "-framework Metal" "-framework Foundation" "-framework CoreFoundation" "-framework IOSurface"
   "-framework IOKit" "-framework ImageIO" "-framework CoreGraphics" "-framework Security"
