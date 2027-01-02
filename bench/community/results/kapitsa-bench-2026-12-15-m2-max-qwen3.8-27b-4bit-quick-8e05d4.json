@@ -1,0 +1,101 @@
+{
+  "schema": 1,
+  "kind": "kapitsa-bench",
+  "mode": "quick",
+  "time_utc": "2026-12-15T04:15:03Z",
+  "kapitsa": {
+    "version": "0.2.45",
+    "commit": "8c93192"
+  },
+  "mac": {
+    "identifier": "Mac14,5",
+    "name": "MacBook Pro (14-inch, 2023)",
+    "year": 2023,
+    "chip": "Apple M2 Max",
+    "cpu_cores": 12,
+    "gpu_cores": 38,
+    "memory_gb": 32,
+    "macos": "14.5",
+    "macos_build": "23F79"
+  },
+  "model": {
+    "name": "qwen3.8-27b",
+    "title": "Qwen3.8-27B",
+    "variant": "4bit",
+    "precision": "4-bit",
+    "catalog": true,
+    "revision": "d76e1f9",
+    "decoding": "KFlash",
+    "decoding_detail": "KFlash speculative decoding (DFlash2 lattice, tree verify), KFlash (DFlash2)",
+    "drafter": "nace-ai/Qwen3.8-27B-DFlash2-Kapitsa@4f95046",
+    "drafter_kind": "DFlash2",
+    "drafter_source": "dflash2",
+    "drafter_reason": "found in the model's folder"
+  },
+  "protocol": {
+    "corpus_sha256": "58a7756fd94fc48a7b7306d330b2c44663bdf22faa943f82430966c2878081b2",
+    "decode_tokens": 512,
+    "decode_runs": 3,
+    "greedy_runs": 3,
+    "sizes": [
+      4000
+    ],
+    "temperature": 0.6
+  },
+  "results": {
+    "decode": {
+      "median_tps": 50.44,
+      "runs_tps": [
+        54.51,
+        48.56,
+        50.44
+      ],
+      "median_accepted_draft_tps": 41.08,
+      "median_accepted_draft_share": 0.8027
+    },
+    "decode_greedy": {
+      "median_tps": 48.21,
+      "runs_tps": [
+        48.21,
+        48.61,
+        48.05
+      ],
+      "median_accepted_draft_tps": 38.95,
+      "median_accepted_draft_share": 0.8105
+    },
+    "prefill": [
+      {
+        "size": 4000,
+        "prompt_tokens": 4134,
+        "ttft_s": 20.877,
+        "tps": 198.0,
+        "followup_s": [
+          0.2721,
+          0.2916,
+          0.2352
+        ],
+        "followup_median_s": 0.2721,
+        "followup_suffix_tps": 89.3
+      }
+    ],
+    "tool_calls": "pass",
+    "peak_memory_gb": 19.16
+  },
+  "conditions": {
+    "power_source": "battery",
+    "power_mode": "automatic",
+    "low_power_mode": false,
+    "thermal_state": "nominal",
+    "swapouts": 0,
+    "gpu_quiet_wait_s": 18.1,
+    "gpu_other_mean_pct": 0.0,
+    "gpu_other_max_pct": 0.0,
+    "gpu_ambient_mean_pct": 0.3,
+    "gpu_users": [],
+    "contention": []
+  },
+  "flags": [
+    "power: on battery (a Mac on battery may run slower)"
+  ],
+  "invalid": []
+}
